@@ -48,6 +48,8 @@ pub(crate) struct Card {
     pub disconnect: Option<String>,
     pub transfer: Option<TransferCard>,
     pub ticket: String,
+    /// When the notification first appeared (Unix seconds).
+    pub at: i64,
     pub title: String,
     pub body: String,
     pub detail: String,
@@ -224,7 +226,8 @@ pub(super) struct Center {
     worker: worker::Worker,
     targets: HashMap<String, Target>,
     cards: Vec<Card>,
-    keys: HashMap<String, String>,
+    /// Each card's ticket and when it first appeared.
+    keys: HashMap<String, (String, i64)>,
     dismissed: HashSet<String>,
     view: Arc<Mutex<Vec<Card>>>,
     alive: Arc<AtomicBool>,
@@ -380,6 +383,7 @@ impl Center {
                     Card {
                         disconnect: None,
                         ticket: String::new(),
+                        at: 0,
                         title: "远程协助请求".into(),
                         body: clean(&p.name),
                         detail: if p.responding {
@@ -403,6 +407,7 @@ impl Center {
                     Card {
                         disconnect: None,
                         ticket: String::new(),
+                        at: 0,
                         title: "收到远程连接尝试".into(),
                         body: "对方正在申请连接这台电脑。".into(),
                         detail: if a.verifying {
@@ -468,6 +473,7 @@ impl Center {
                     Card {
                         disconnect: disconnect.clone(),
                         ticket: String::new(),
+                at: 0,
                         title: title.into(),
                         body: clean(&caption.source),
                         detail,
@@ -500,6 +506,7 @@ impl Center {
                 Card {
                     disconnect: None,
                     ticket: String::new(),
+                    at: 0,
                     title: "远程协助提示".into(),
                     body: clean(error),
                     detail: "请查看当前请求状态。".into(),
@@ -519,12 +526,13 @@ impl Center {
         let mut cards = Vec::new();
         let mut targets = HashMap::new();
         for (key, mut card, request) in items {
-            let ticket = self
+            let (ticket, at) = self
                 .keys
                 .entry(key)
-                .or_insert_with(|| uuid::Uuid::new_v4().simple().to_string())
+                .or_insert_with(|| (uuid::Uuid::new_v4().simple().to_string(), now))
                 .clone();
             card.ticket = ticket.clone();
+            card.at = at;
             card.busy |= self.claimed.contains(&ticket);
             if card.confirmation && card.busy {
                 card.detail = "正在提交处理结果…".into();
@@ -722,6 +730,7 @@ impl DeviceCenterApp {
                     card: Card {
                         disconnect: None,
                         ticket: String::new(),
+                        at: 0,
                         title: if terminal {
                             "终端连接已结束"
                         } else {
