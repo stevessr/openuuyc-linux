@@ -330,7 +330,11 @@ async fn render(out: &mut tokio::io::Stdout, frame: Frame, id: u32) -> Result<bo
             eprintln!("\n远端 Shell 已退出：{}", code.map_or("?".to_owned(), |c| c.to_string()));
             return Ok(true);
         }
-        ERROR => bail!("remote terminal error: {}", remote_message(&frame.payload)),
+        // 对端报错时把消息留在屏幕上再退出：进程结束窗口即关闭，
+        // 任何只返回 Err 的写法都会让错误被窗口关闭“静音”。
+        ERROR => {
+            bail!("远端返回错误：{}", remote_message(&frame.payload))
+        }
         _ => {}
     }
     Ok(false)
@@ -552,7 +556,28 @@ pub async fn run_saved(
     let client = AuthenticatedClient::from_saved_session()?;
     let result = run_with_client(&client, &target, list_only, attach, handle, pick).await;
     client.close().await;
+    if let Err(error) = &result {
+        // 这个子命令由图形界面在系统终端模拟器里启动：进程一退出窗口就关闭，
+        // 只写日志或直接返回 Err 会让对端的错误被“静音”。先把完整错误链
+        // 打印进窗口，再等用户确认后才退出，错误就一定被看到。
+        eprintln!("\n远程终端出错：{error:#}");
+        hold_window_open();
+    }
     result
+}
+
+/// 失败时让终端窗口停留：stdin 是 TTY 就等一次回车，否则短睡让错误可见。
+fn hold_window_open() {
+    #[cfg(unix)]
+    let interactive = unsafe { libc::isatty(libc::STDIN_FILENO) } == 1;
+    #[cfg(not(unix))]
+    let interactive = false;
+    if interactive {
+        eprintln!("按 Enter 关闭…");
+        let _ = std::io::stdin().read_line(&mut String::new());
+    } else {
+        std::thread::sleep(std::time::Duration::from_secs(5));
+    }
 }
 async fn run_with_client(
     client: &AuthenticatedClient, target: &str, list_only: bool, attach: Option<u32>,
