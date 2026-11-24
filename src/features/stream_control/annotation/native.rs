@@ -1,4 +1,6 @@
 //! Negotiated native edits share the controller's existing history and ownership.
+// UI-driven items are exercised by the Windows viewer; the protocol path stays live on every platform.
+#![cfg_attr(not(windows), allow(dead_code))]
 use super::*;
 use crate::protocol::annotation::{self as protocol, Command, Operation, Packet, Payload};
 use anyhow::Context as _;

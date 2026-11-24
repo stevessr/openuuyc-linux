@@ -1,5 +1,7 @@
 //! Update notification and reconnect for an authenticated Windows target.
 //! Local OpenUUYC installation shares the official ReportError(-6) lifecycle.
+// UI-driven items are exercised by the Windows viewer; the protocol path stays live on every platform.
+#![cfg_attr(not(windows), allow(dead_code))]
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 

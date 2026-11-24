@@ -1,4 +1,6 @@
 //! Per-screen background intent; official pen geometry lives in its adapter.
+// UI-driven items are exercised by the Windows viewer; the protocol path stays live on every platform.
+#![cfg_attr(not(windows), allow(dead_code))]
 use super::*;
 mod official;
 

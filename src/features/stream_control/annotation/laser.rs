@@ -1,4 +1,6 @@
 //! A single transient stroke, matching the original single-colour laser path.
+// UI-driven items are exercised by the Windows viewer; the protocol path stays live on every platform.
+#![cfg_attr(not(windows), allow(dead_code))]
 use super::*;
 
 const MAX_SAMPLES: usize = 32;

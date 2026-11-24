@@ -1,4 +1,6 @@
 //! Typed remote input on UU CONTROL, independent of GUI frame cadence.
+// UI-driven items are exercised by the Windows viewer; the protocol path stays live on every platform.
+#![cfg_attr(not(windows), allow(dead_code))]
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 

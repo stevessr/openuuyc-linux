@@ -1,4 +1,6 @@
 //! Temporary click rings, separate from the following pointer and drawing history.
+// UI-driven items are exercised by the Windows viewer; the protocol path stays live on every platform.
+#![cfg_attr(not(windows), allow(dead_code))]
 use super::*;
 
 const LIFETIME: Duration = Duration::from_millis(450);
