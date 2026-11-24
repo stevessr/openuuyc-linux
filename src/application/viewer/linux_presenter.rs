@@ -2086,8 +2086,10 @@ struct Player {
     pixel_mode: bool,
     /// Whether the window was fullscreen at the last frame.
     fullscreen: bool,
-    /// Content area of the last frame, used to map pointer positions.
+    /// Full video rectangle, used to map pointer positions.
     video_rect: Option<egui::Rect>,
+    /// Visible content rectangle. 1:1 video may extend beyond this and be clipped.
+    video_clip: Option<egui::Rect>,
     pointer_in_video: bool,
     last_position: Option<PhysicalPosition<f64>>,
     modifiers: winit::keyboard::ModifiersState,
@@ -2219,6 +2221,7 @@ impl Player {
             pixel_mode: false,
             fullscreen: false,
             video_rect: None,
+            video_clip: None,
             pointer_in_video: false,
             last_position: None,
             modifiers: winit::keyboard::ModifiersState::empty(),
@@ -2779,6 +2782,7 @@ impl Player {
         // push the first rows of the picture underneath it.
         let content = ui.available_rect_before_wrap();
         self.video_rect = None;
+        self.video_clip = None;
         let fullscreen = window.fullscreen().is_some();
         if self.fullscreen != fullscreen {
             // Entering or leaving fullscreen hands input back and closes the
@@ -2814,22 +2818,11 @@ impl Player {
             let available = content.size();
             let size = if pixel_mode {
                 // 视频尺寸按物理像素给出；除以本地缩放得到 1:1 的逻辑尺寸。
-                // 放不下时退回等比缩小，保证画面完整可见。
-                let native = egui::vec2(
+                // 超出窗口时保持原尺寸并裁切，避免悄悄退回缩放显示。
+                egui::vec2(
                     (width as f32).max(1.0) / scale.max(0.1),
                     (height as f32).max(1.0) / scale.max(0.1),
-                );
-                if native.x <= available.x && native.y <= available.y {
-                    native
-                } else {
-                    let video_aspect = native.x / native.y.max(1.0);
-                    let area_aspect = available.x / available.y.max(1.0);
-                    if video_aspect > area_aspect {
-                        egui::vec2(available.x, available.x / video_aspect)
-                    } else {
-                        egui::vec2(available.y * video_aspect, available.y)
-                    }
-                }
+                )
             } else {
                 let video_aspect = (width as f32).max(1.0) / (height as f32).max(1.0);
                 let area_aspect = available.x / available.y.max(1.0);
@@ -2839,7 +2832,18 @@ impl Player {
                     egui::vec2(available.y * video_aspect, available.y)
                 }
             };
-            let rect = egui::Rect::from_center_size(content.center(), size);
+            let rect = if pixel_mode {
+                // 把视频边界吸附到物理像素网格，避免居中产生半像素位移。
+                let physical_size = egui::vec2(size.x * scale, size.y * scale);
+                let physical_min = egui::pos2(
+                    (content.center().x * scale - physical_size.x * 0.5).round(),
+                    (content.center().y * scale - physical_size.y * 0.5).round(),
+                );
+                egui::Rect::from_min_size(physical_min / scale, size)
+            } else {
+                egui::Rect::from_center_size(content.center(), size)
+            };
+            self.video_clip = Some(rect.intersect(content));
             self.video_rect = Some(rect);
             VideoPlacement {
                 x: rect.min.x * scale,
@@ -4102,7 +4106,7 @@ impl Player {
 
     /// True when this point lands on the picture and not on any UI layer above it.
     fn hit_video_at(&self, context: &egui::Context, point: egui::Pos2) -> bool {
-        self.video_rect.is_some_and(|rect| rect.contains(point))
+        self.video_clip.is_some_and(|rect| rect.contains(point))
             && context
                 .layer_id_at(point)
                 .is_none_or(|layer| layer.order == egui::Order::Background)
@@ -4118,6 +4122,7 @@ impl Player {
     {
         let context = context.clone();
         let rect = self.video_rect;
+        let clip = self.video_clip;
         let screen = self.control().mouse_screen(self.session.track_index);
         move |position, dragging| {
             let rect = rect?;
@@ -4125,7 +4130,8 @@ impl Player {
             let scale = f64::from(context.pixels_per_point().max(0.1));
             let logical = egui::pos2((position.x / scale) as f32, (position.y / scale) as f32);
             if !dragging
-                && !(rect.contains(logical)
+                && !(clip.is_some_and(|clip| clip.contains(logical))
+                    && rect.contains(logical)
                     && context
                         .layer_id_at(logical)
                         .is_none_or(|layer| layer.order == egui::Order::Background))

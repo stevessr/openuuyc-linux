@@ -1105,8 +1105,13 @@ crate::ui::controls::observe_notice(ui.ctx(), "clipboard-error", "剪贴板同�
                             }
                         }
                         section_separator(ui);
+                        let explanation = if aspect == crate::media::geometry::DisplayAspect::Pixel {
+                            "按远端画面像素原尺寸显示；超出窗口的部分会裁切。仅影响本地显示，不修改远端分辨率。"
+                        } else {
+                            "仅调整本地画面比例，不修改远端分辨率。"
+                        };
                         ui.add(egui::Label::new(
-                            RichText::new("仅调整本地画面比例，不修改远端分辨率。")
+                            RichText::new(explanation)
                                 .size(crate::ui::theme::TINY).color(MUTED),
                         ).wrap());
                         let description = if let Some((width, height)) = preferred {
