@@ -20,6 +20,8 @@ use std::{
     thread,
     time::Duration,
 };
+#[cfg(test)]
+use std::time::Instant;
 
 /// A rectangle in global logical pixels: left, top, width, height.
 pub(crate) type Rect = (i32, i32, u32, u32);

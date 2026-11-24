@@ -1129,7 +1129,6 @@ mod window_extension;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use prost::Message as _;
 
     fn connected_handle() -> (
         StreamControlHandle,
