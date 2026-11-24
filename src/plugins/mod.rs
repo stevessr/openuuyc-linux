@@ -1,16 +1,25 @@
 //! Native plugin host. Business/inference/drawing implementations live in DLLs.
+#[cfg_attr(not(windows), allow(dead_code))]
 mod chain;
+#[cfg_attr(not(windows), allow(dead_code))]
 mod editor;
 pub mod graph;
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) mod hotkeys;
+#[cfg_attr(not(windows), allow(dead_code))]
 mod input;
 mod manager;
 mod metadata;
+#[cfg_attr(not(windows), allow(dead_code))]
 mod parameters;
+#[cfg_attr(not(windows), allow(dead_code))]
 mod process;
 mod settings;
+#[cfg_attr(not(windows), allow(dead_code))]
 mod ui;
+#[cfg_attr(not(windows), allow(dead_code))]
 pub mod video;
+#[cfg_attr(not(windows), allow(dead_code))]
 mod watch;
 
 // The node-graph video pipeline is driven by the Windows player only; the
