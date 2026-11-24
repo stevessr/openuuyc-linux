@@ -1357,7 +1357,9 @@ pub fn setting_row(
     };
     (response, apply, cancel)
 }
+#[cfg_attr(not(windows), allow(dead_code))]
 mod annotation;
+#[cfg_attr(not(windows), allow(dead_code))]
 mod annotation_color;
 pub(crate) use annotation::{
     AnnotationIcon, annotation_board, annotation_button, annotation_clear_dialog, annotation_color,
