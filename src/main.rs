@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 #![cfg_attr(windows, windows_subsystem = "windows")]
 #![allow(
     non_snake_case,
