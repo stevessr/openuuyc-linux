@@ -1068,6 +1068,7 @@ impl PerformanceMonitor {
     }
 
 #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn pause_presentation(&self) {
         self.inner
             .presentation_epoch

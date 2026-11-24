@@ -18,6 +18,7 @@ enum Tab {
 pub(super) struct ViewState {
     tab: Tab,
     encoder: Option<(u64, Backend)>,
+    #[cfg_attr(not(windows), allow(dead_code))]
     decoder: usize,
     publication_refresh: Option<std::sync::mpsc::Receiver<Result<(), String>>>,
     publication_error: Option<String>,

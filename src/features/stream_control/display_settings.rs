@@ -361,6 +361,7 @@ impl StreamControlHandle {
             .contains_key(&screen_id)
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn pending_display_resolution(&self, screen_id: i32) -> Option<RemoteDisplayMode> {
         let state = lock(&self.shared);
         state.display_changes.pending.get(&screen_id)?.target_mode

@@ -187,6 +187,7 @@ pub(crate) enum ViewerWindowEvent {
     Playing(Box<NativeViewerSession>),
     Reconnect {
         alias: String,
+        #[cfg_attr(not(windows), allow(dead_code))]
         window: Option<winit::window::WindowId>,
         progress: std_mpsc::Receiver<ConnectionProgress>,
         display: oneshot::Sender<ViewerDisplayHandle>,
@@ -256,6 +257,7 @@ struct DecodedVideoFrame {
     width: u32,
     height: u32,
     surface: RenderSurface,
+    #[cfg_attr(not(windows), allow(dead_code))]
     color: RenderColor,
     received_at: Instant,
     decoded_at: Instant,

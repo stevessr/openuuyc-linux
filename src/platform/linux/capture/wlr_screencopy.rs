@@ -350,6 +350,7 @@ impl Grab {
     /// (format, modifier) pairs the compositor advertised, whether the last
     /// frame offered a buffer, whether one is allocated, and whether the path
     /// was given up. Read by the live session test.
+    #[allow(dead_code)]
     pub fn dmabuf_report(&self) -> (Option<Transform>, u32, usize, usize, bool, bool, bool) {
         (
             self.state.transform,

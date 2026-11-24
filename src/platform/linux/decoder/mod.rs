@@ -107,6 +107,7 @@ impl LinuxVideoDecoder {
         })
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn probe_format(
         _device: GpuDevice,
         codec: VideoCodec,
@@ -118,6 +119,7 @@ impl LinuxVideoDecoder {
         vaapi::probe(codec, width, height, depth, chroma)
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn poll_owned_frame(&mut self) -> Result<Option<PlatformDecodedFrame>, DecodeError> {
         if self.notification.is_cancelled() {
             self.pending.clear();

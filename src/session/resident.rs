@@ -120,6 +120,7 @@ pub(crate) enum Reply {
     },
 }
 impl Reply {
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn from_error(error: anyhow::Error) -> Self {
         match error.downcast::<crate::account::api::ApiFailure>() {
             Ok(error) => Self::ApiError {
@@ -129,6 +130,7 @@ impl Reply {
             Err(error) => Self::Error(format!("{error:#}")),
         }
     }
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn checked(self) -> Result<Self> {
         match self {
             Self::Error(e) => anyhow::bail!(e),

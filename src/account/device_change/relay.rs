@@ -23,6 +23,7 @@ pub(crate) struct Relay {
     bytes: usize,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 impl Relay {
     pub fn new() -> Self {
         Self {

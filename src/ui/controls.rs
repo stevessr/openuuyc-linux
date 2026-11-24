@@ -787,6 +787,7 @@ pub(crate) fn centered_button(label: &str) -> egui::Button<'_> {
         .min_size(vec2(64.0, theme::CONTROL_HEIGHT))
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn centered_primary(label: &str) -> egui::Button<'_> {
     egui::Button::new((
         egui::Atom::grow(),

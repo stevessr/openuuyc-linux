@@ -78,6 +78,7 @@ impl StreamControlHandle {
         self.mouse().touch(owner, phase, id, pressure, spot, native)
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn take_mouse_restore_point(&self, track: i32) -> Option<[f64; 2]> {
         let mut s = lock(&self.shared);
         let screen = s

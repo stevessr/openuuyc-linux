@@ -133,6 +133,8 @@ struct Api {
         unsafe extern "C" fn(*mut c_void, *const c_char, *const BufferAttr, c_int) -> c_int,
     stream_get_state: unsafe extern "C" fn(*mut c_void) -> c_int,
     stream_readable_size: unsafe extern "C" fn(*mut c_void) -> usize,
+    /// Queried only on the Windows loopback for diagnostics; loaded for API parity.
+    #[cfg_attr(not(windows), allow(dead_code))]
     stream_get_buffer_attr: unsafe extern "C" fn(*mut c_void) -> *const BufferAttr,
     stream_peek: unsafe extern "C" fn(*mut c_void, *mut *const c_void, *mut usize) -> c_int,
     stream_drop: unsafe extern "C" fn(*mut c_void) -> c_int,
