@@ -5,6 +5,8 @@
 //! value of them can exist, every branch that would hold one is unreachable,
 //! and every Linux frame takes the CPU path. A real zero-copy path here would
 //! be a dmabuf export from VA-API, with its own ownership rules.
+
+#![allow(dead_code)]
 use anyhow::{Result, bail};
 
 #[derive(Clone)]

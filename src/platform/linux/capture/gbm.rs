@@ -10,6 +10,9 @@
 //! without GBM, without a render node, or with a driver that cannot allocate the
 //! requested format simply reports the error and the caller keeps its
 //! shared-memory path.
+
+// DRM format constants are reserved for the compositor buffer path.
+#![allow(dead_code)]
 use anyhow::{Context, Result, bail, ensure};
 use libloading::Library;
 use std::ffi::c_void;

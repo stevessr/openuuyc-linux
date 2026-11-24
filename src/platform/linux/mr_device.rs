@@ -1,5 +1,8 @@
 //! Local, explicitly ADB-authorized Android/MR device management.
 //! Does not publish a UU host, alter debugging settings or open network ports.
+
+// ADB/scrcpy mirroring has no caller in the current device center page.
+#![allow(dead_code)]
 use anyhow::{Context, Result, ensure};
 use std::{process::Stdio, time::Duration};
 

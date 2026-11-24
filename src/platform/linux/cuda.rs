@@ -2,6 +2,9 @@
 //! the GPU driving the desktop, pitched device buffers, and 2D copies between
 //! host and device memory. `libcuda.so.1` comes with the NVIDIA driver and is
 //! loaded at run time, so machines without it simply have no CUDA path.
+
+// External-memory import is declared for a zero-copy renderer path not yet wired.
+#![allow(dead_code)]
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
 use std::sync::{Arc, OnceLock};
