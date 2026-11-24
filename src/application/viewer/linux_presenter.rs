@@ -2082,6 +2082,8 @@ struct Player {
     /// The device's local display aspect, which stretches the video and the
     /// pointer mapping with it; `None` keeps the picture's own aspect.
     display_aspect: Option<(u32, u32)>,
+    /// 1:1 像素模式：远端像素逐个映射到本地物理像素，不做任何缩放。
+    pixel_mode: bool,
     /// Whether the window was fullscreen at the last frame.
     fullscreen: bool,
     /// Content area of the last frame, used to map pointer positions.
@@ -2214,6 +2216,7 @@ impl Player {
             current: None,
             video_size: None,
             display_aspect: None,
+            pixel_mode: false,
             fullscreen: false,
             video_rect: None,
             pointer_in_video: false,
@@ -2790,23 +2793,51 @@ impl Player {
             .session
             .stream_control
             .display_aspect(self.session.track_index);
-        if self.display_aspect != display_aspect {
+        // 1:1 像素模式：每个远端像素对应一个本地物理像素，不做任何缩放。
+        let pixel_mode = self
+            .session
+            .stream_control
+            .device_preferences()
+            .display_aspect
+            == crate::media::geometry::DisplayAspect::Pixel;
+        if self.display_aspect != display_aspect || self.pixel_mode != pixel_mode {
             // The same point now maps elsewhere on the remote, as on Windows.
             if !self.control().drag_drop().handoff_pending() {
                 self.release_input(window);
             }
             self.display_aspect = display_aspect;
+            self.pixel_mode = pixel_mode;
         }
         let scale = ui.ctx().pixels_per_point();
         self.scale = scale;
         let placement = self.display_size().map(|(width, height)| {
             let available = content.size();
-            let video_aspect = (width as f32).max(1.0) / (height as f32).max(1.0);
-            let area_aspect = available.x / available.y.max(1.0);
-            let size = if video_aspect > area_aspect {
-                egui::vec2(available.x, available.x / video_aspect)
+            let size = if pixel_mode {
+                // 视频尺寸按物理像素给出；除以本地缩放得到 1:1 的逻辑尺寸。
+                // 放不下时退回等比缩小，保证画面完整可见。
+                let native = egui::vec2(
+                    (width as f32).max(1.0) / scale.max(0.1),
+                    (height as f32).max(1.0) / scale.max(0.1),
+                );
+                if native.x <= available.x && native.y <= available.y {
+                    native
+                } else {
+                    let video_aspect = native.x / native.y.max(1.0);
+                    let area_aspect = available.x / available.y.max(1.0);
+                    if video_aspect > area_aspect {
+                        egui::vec2(available.x, available.x / video_aspect)
+                    } else {
+                        egui::vec2(available.y * video_aspect, available.y)
+                    }
+                }
             } else {
-                egui::vec2(available.y * video_aspect, available.y)
+                let video_aspect = (width as f32).max(1.0) / (height as f32).max(1.0);
+                let area_aspect = available.x / available.y.max(1.0);
+                if video_aspect > area_aspect {
+                    egui::vec2(available.x, available.x / video_aspect)
+                } else {
+                    egui::vec2(available.y * video_aspect, available.y)
+                }
             };
             let rect = egui::Rect::from_center_size(content.center(), size);
             self.video_rect = Some(rect);

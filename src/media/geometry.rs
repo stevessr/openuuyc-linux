@@ -9,15 +9,18 @@ pub(crate) enum DisplayAspect {
     WideTen,
     Standard,
     UltraWide,
+    /// 每个远端像素对应一个本地物理像素，不缩放。
+    Pixel,
 }
 impl DisplayAspect {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Video,
         Self::Display,
         Self::Wide,
         Self::WideTen,
         Self::Standard,
         Self::UltraWide,
+        Self::Pixel,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -27,6 +30,7 @@ impl DisplayAspect {
             Self::WideTen => "拉伸至 16:10",
             Self::Standard => "拉伸至 4:3",
             Self::UltraWide => "拉伸至 21:9",
+            Self::Pixel => "1:1 像素",
         }
     }
     pub fn ratio(self, preferred: Option<(u32, u32)>) -> Option<(u32, u32)> {
@@ -37,6 +41,8 @@ impl DisplayAspect {
             Self::WideTen => Some((16, 10)),
             Self::Standard => Some((4, 3)),
             Self::UltraWide => Some((21, 9)),
+            // 1:1 不给比例：呈现端按视频原始尺寸逐像素绘制。
+            Self::Pixel => None,
         }
     }
     #[cfg_attr(

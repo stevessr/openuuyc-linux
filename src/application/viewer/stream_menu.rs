@@ -938,6 +938,7 @@ crate::ui::controls::observe_notice(ui.ctx(), "audio-output-disconnected", "音�
                                     crate::media::geometry::DisplayAspect::WideTen => "16:10",
                                     crate::media::geometry::DisplayAspect::Standard => "4:3",
                                     crate::media::geometry::DisplayAspect::UltraWide => "21:9",
+                                    crate::media::geometry::DisplayAspect::Pixel => "1:1 像素",
                                 };
                                 if menu_row(ui, "本地显示比例", label, None, true, true).clicked() {
                                     state.page = Page::DisplayAspect;
