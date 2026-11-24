@@ -88,7 +88,7 @@ fn parse_map(value: &serde_json::Value, controlling: bool) -> Map {
         let Some(abilities) = row.get("abilitys").and_then(|v| v.as_array()) else {
             continue;
         };
-        if !controlling && !matches!(platform, 1 | 4) {
+        if !controlling && !matches!(platform, 1 | 2 | 4) {
             continue;
         }
         let mut entries = Map::new();
@@ -269,6 +269,15 @@ impl FeatureCatalog {
             };
             if let Some(value) = content {
                 state.map = parse_map(&value, controlling);
+                // Linux USB-over-TCP forwarding is a local capability. It is
+                // not advertised by the upstream product catalog, so preserve
+                // our platform-2 entry across online refreshes.
+                if !controlling {
+                    state.map.insert(
+                        (2, Feature::PortMapping.name().to_owned()),
+                        (feature_version("1.0.0"), [255; 4]),
+                    );
+                }
                 state.online = true;
                 state.loaded_at = SystemTime::now();
                 tracing::debug!("official runtime feature configuration applied");
@@ -301,6 +310,10 @@ impl FeaturePolicy {
     }
 
     pub(crate) fn supports(&self, feature: Feature) -> bool {
+        if matches!(feature, Feature::PortMapping) && self.platform == 2 {
+            // Built-in Linux usbip/TCP implementation is shipped locally.
+            return true;
+        }
         if matches!(feature, Feature::MultiScreen) && self.platform == 1 {
             // The Windows multi-screen entry uses this explicit minimum;
             // other supported platforms use the runtime feature table.

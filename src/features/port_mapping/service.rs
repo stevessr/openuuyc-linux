@@ -169,7 +169,7 @@ async fn connect(
         .find(|d| d.device_id == device.device_id)
         .context("设备已不在当前账号中")?;
     ensure!(
-        matches!(current.platform, 1 | 4)
+        matches!(current.platform, 1 | 2 | 4)
             && current.controllable
             && current.controlled_support
             && current.is_connected(),

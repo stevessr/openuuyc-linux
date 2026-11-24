@@ -405,7 +405,7 @@ impl DeviceCenterApp {
             list.my_binded_devices.iter().any(|d| {
                 d.device_id == id
                     && d.device_id != list.current_device.device_id
-                    && matches!(d.platform, 1 | 4)
+                    && matches!(d.platform, 1 | 2 | 4)
             })
         });
         let has_diagnostics = has_ports && device.platform == 1;
