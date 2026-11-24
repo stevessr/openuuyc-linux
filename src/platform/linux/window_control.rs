@@ -20,7 +20,7 @@ pub(crate) fn ipc(message: Value) -> Result<Value> {
 pub(crate) fn ipc_many(messages: &[Value]) -> Result<Vec<Value>> {
     let socket =
         std::env::var_os("NIRI_SOCKET").context("not in a niri session (NIRI_SOCKET absent)")?;
-    let mut stream = UnixStream::connect(socket).context("connect to niri IPC")?;
+    let stream = UnixStream::connect(socket).context("connect to niri IPC")?;
     stream.set_read_timeout(Some(Duration::from_millis(750)))?;
     stream.set_write_timeout(Some(Duration::from_millis(750)))?;
     let mut reader = BufReader::new(stream);

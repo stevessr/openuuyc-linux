@@ -18,7 +18,7 @@
 use std::{
     sync::{Mutex, MutexGuard, Once},
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 /// A rectangle in global logical pixels: left, top, width, height.
