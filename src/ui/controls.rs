@@ -1361,8 +1361,12 @@ pub fn setting_row(
 mod annotation;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod annotation_color;
+// The caption icon renders on both platforms; the panel widgets are driven by
+// the Windows viewer only.
+pub(crate) use annotation::AnnotationIcon;
+#[cfg(windows)]
 pub(crate) use annotation::{
-    AnnotationIcon, annotation_board, annotation_button, annotation_clear_dialog, annotation_color,
+    annotation_board, annotation_button, annotation_clear_dialog, annotation_color,
     annotation_frame, annotation_header, annotation_tool_button, annotation_tool_frame,
     annotation_width,
 };
