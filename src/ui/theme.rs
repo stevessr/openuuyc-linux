@@ -19,6 +19,7 @@ pub const CONTROLLED_TITLE_TEXT: Color32 = Color32::from_rgb(255, 235, 238);
 pub const CONTROLLED_TITLE_BRAND_MAX: f32 = 210.0;
 pub const CONTROLLED_TITLE_GAP: f32 = 12.0;
 pub const HOVER: Color32 = Color32::from_rgb(44, 54, 69);
+#[cfg_attr(not(windows), allow(dead_code))]
 pub const WINDOW_BORDER: Color32 = Color32::from_rgb(78, 101, 139);
 pub const BORDER_FOCUS: Color32 = Color32::from_rgb(81, 107, 142);
 pub const SELECTED: Color32 = Color32::from_rgb(33, 51, 77);
@@ -49,6 +50,7 @@ pub const VIEWER_CAPTION_BUTTON: f32 = 30.0;
 /// 标题栏右侧动作区的固定宽度：每个按钮 VIEWER_CAPTION_BUTTON 再加 4px 间距，
 /// 全屏按钮宽 VIEWER_FULLSCREEN_BUTTON_WIDTH，两头各留 4px。这是抢标题和屏标签
 /// 地方换来的，加减按钮时要跟着改，不然排在最左边（最后添加）的按钮会被裁掉。
+#[cfg_attr(not(windows), allow(dead_code))]
 pub const VIEWER_ACTIONS_WIDTH: f32 = 248.0 + VIEWER_FULLSCREEN_BUTTON_WIDTH + 4.0;
 /// 全屏按钮比其他按钮宽，触屏上好点。
 pub const VIEWER_FULLSCREEN_BUTTON_WIDTH: f32 = 44.0;
@@ -73,6 +75,7 @@ pub const MICRO: f32 = 10.0;
 pub const SECTION: f32 = 16.0;
 pub const DIALOG_TITLE: f32 = 21.0;
 pub const UPDATE_DIALOG_WIDTH: f32 = 520.0;
+#[cfg_attr(not(windows), allow(dead_code))]
 pub const MAINTENANCE_WINDOW_SIZE: [f32; 2] = [580.0, 340.0];
 pub const TAKEOVER_DIALOG_WIDTH: f32 = 440.0;
 pub const DEVICE_STATUS_SIZE: [f32; 2] = [106.0, 26.0];
@@ -123,6 +126,7 @@ pub const DIAGNOSTICS_BODY_MIN_HEIGHT: f32 = 350.0;
 pub const DIAGNOSTICS_LABEL_WIDTH: f32 = 106.0;
 pub const DIAGNOSTICS_ROW_HEIGHT: f32 = 28.0;
 pub const DIAGNOSTICS_GAP: f32 = 10.0;
+#[cfg_attr(not(windows), allow(dead_code))]
 pub const DIAGNOSTICS_ACTION_WIDTH: f32 = 112.0;
 pub const MENU_HEIGHT: f32 = 28.0;
 pub const MENU_GROUP_GAP: f32 = 8.0;
@@ -155,6 +159,7 @@ pub const CONNECTION_DETAIL_TIME_WIDTH: f32 = 64.0;
 pub const CONNECTION_DETAIL_TITLE_WIDTH: f32 = 160.0;
 pub const VIEWER_IDENTITY_MAX_WIDTH: f32 = 200.0;
 pub const WINDOW_LOGO_SIZE: f32 = 24.0;
+#[cfg_attr(not(windows), allow(dead_code))]
 pub const VIEWER_IDENTITY_GAP: f32 = 16.0;
 pub const DEVICE_MENU_WIDTH: f32 = 248.0;
 pub const DEVICE_MENU_ROW_HEIGHT: f32 = 40.0;
@@ -235,10 +240,13 @@ pub mod graph {
 pub const ANNOTATION_BUTTON: f32 = 30.0;
 pub const ANNOTATION_PANEL_MARGIN: i8 = 8;
 pub const ANNOTATION_HEADER_HEIGHT: f32 = 22.0;
+#[cfg_attr(not(windows), allow(dead_code))]
 pub const ANNOTATION_ROW_GAP: f32 = 6.0;
 pub const ANNOTATION_CLEAR_WIDTH: f32 = 360.0;
+#[cfg_attr(not(windows), allow(dead_code))]
 pub const ANNOTATION_WIDTH: f32 = 300.0;
 pub const ANNOTATION_TOOL_SIZE: f32 = 32.0;
+#[cfg_attr(not(windows), allow(dead_code))]
 pub const ANNOTATION_TOOL_GAP: f32 = 4.0;
 pub const ANNOTATION_PICKER_WIDTH: f32 = 256.0;
 pub const ANNOTATION_COLOR_WIDTH: f32 = 100.0;
@@ -271,6 +279,9 @@ pub const ANNOTATION_COLORS: [[u8; 3]; 6] = [
     [255, 255, 255],
 ];
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub const POINTER_DEFAULT_SIZE: f32 = 20.0;
+#[cfg_attr(not(windows), allow(dead_code))]
 pub const POINTER_LEFT_CLICK: Color32 = ACCENT;
+#[cfg_attr(not(windows), allow(dead_code))]
 pub const POINTER_RIGHT_CLICK: Color32 = AMBER;

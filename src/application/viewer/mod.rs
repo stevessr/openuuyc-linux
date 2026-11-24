@@ -26,6 +26,7 @@ mod stream_menu;
 
 #[cfg(windows)]
 mod annotation;
+#[cfg(windows)]
 mod display_transition;
 mod fullscreen_chrome;
 mod input_gate;

@@ -339,6 +339,7 @@ pub(crate) fn handle_title_drag(window: &Window, response: &egui::Response) -> b
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn window_buttons(ui: &mut egui::Ui, window: &Window) -> bool {
     window_buttons_impl(ui, window, true)
 }

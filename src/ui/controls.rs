@@ -560,6 +560,7 @@ pub fn viewer_device_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     response.on_hover_text("切换在线设备")
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn viewer_caption_separator(ui: &egui::Ui, center: egui::Pos2) {
     ui.painter().line_segment(
         [center - vec2(0.0, 8.0), center + vec2(0.0, 8.0)],
