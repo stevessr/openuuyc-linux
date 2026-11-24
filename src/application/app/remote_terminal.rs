@@ -98,6 +98,7 @@ impl Picker {
 
     /// 打开选择器并立即请求一次清单。代际由调用方从当前 `login_generation`
     /// 传入，刚登录就点击也不会把结果算到上一次登录上。
+#[cfg_attr(not(windows), allow(dead_code))]
     pub(super) fn open(
         &mut self,
         ctx: &egui::Context,

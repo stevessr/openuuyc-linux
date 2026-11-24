@@ -106,6 +106,7 @@ impl LocalDiagnostics {
         }
     }
 
+#[cfg_attr(not(windows), allow(dead_code))]
     pub fn busy(&self) -> bool {
         self.probing.is_some()
     }
@@ -114,6 +115,7 @@ impl LocalDiagnostics {
             task.cancel.store(true, Ordering::Release);
         }
     }
+#[cfg_attr(not(windows), allow(dead_code))]
     pub fn probe(&mut self, display: LocalDisplayInfo) {
         if self.busy() {
             return;

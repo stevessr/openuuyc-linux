@@ -6,6 +6,7 @@ pub mod viewer;
 pub(crate) mod viewer_shortcuts;
 pub(crate) mod wallpaper;
 static INSTALLED_HANDOFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn schedule_installed_handoff() {
     INSTALLED_HANDOFF.store(true, std::sync::atomic::Ordering::Release);
 }

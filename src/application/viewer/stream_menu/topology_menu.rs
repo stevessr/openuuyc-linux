@@ -16,6 +16,7 @@ fn confirmation_id() -> egui::Id {
     egui::Id::new("display-topology-confirmation")
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(in crate::application::viewer) fn owns_input(ctx: &egui::Context) -> bool {
     ctx.data(|d| {
         d.get_temp::<Confirmation>(confirmation_id()).is_some()

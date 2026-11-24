@@ -56,6 +56,7 @@ impl SecretEntry {
         }
         Ok(())
     }
+#[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn clear_portable(&self) -> anyhow::Result<()> {
         match self.local.delete_credential() {
             Ok(()) | Err(Error::NoEntry) => Ok(()),

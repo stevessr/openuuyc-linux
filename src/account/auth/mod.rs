@@ -12,6 +12,7 @@ mod generation;
 mod secret;
 pub(crate) use secret::SecretEntry;
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn enroll_resident() -> Result<()> {
     use crate::platform::host_service::vault;
     if vault::applies()? {
@@ -37,6 +38,7 @@ pub(crate) fn enroll_resident() -> Result<()> {
     SecretEntry::new(SERVICE, SESSION_ACCOUNT)?.clear_portable()?;
     Ok(())
 }
+#[cfg_attr(not(windows), allow(dead_code))]
 fn ensure_resident_owner() -> Result<()> {
     use crate::platform::host_service::vault;
     anyhow::ensure!(
@@ -45,6 +47,7 @@ fn ensure_resident_owner() -> Result<()> {
     );
     Ok(())
 }
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn restore_portable() -> Result<()> {
     use crate::platform::host_service::vault;
     if !vault::applies()? {

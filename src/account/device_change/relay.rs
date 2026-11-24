@@ -16,6 +16,7 @@ pub(crate) struct Batch {
     pub changes: Vec<DeviceChange>,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) struct Relay {
     cursor: Cursor,
     entries: VecDeque<(u64, usize, DeviceChange)>,
