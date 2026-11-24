@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 //! OpenUUYC: UU protocol interoperability and Windows application composition.
 
 pub const APP_NAME: &str = "OpenUUYC";
