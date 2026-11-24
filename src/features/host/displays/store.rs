@@ -1,4 +1,6 @@
 //! Durable display recovery intent, separate from optional controller preferences.
+// Enrollment/settings transfer is driven by the Windows host service.
+#![cfg_attr(not(windows), allow(dead_code))]
 use crate::platform::display::topology::SavedTopology;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};

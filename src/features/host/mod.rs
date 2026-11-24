@@ -1,4 +1,6 @@
 //! Local controlled-device services; access policy and media sessions have separate owners.
+// Enrollment/settings transfer is driven by the Windows host service.
+#![cfg_attr(not(windows), allow(dead_code))]
 mod access;
 mod allocation;
 pub(crate) mod annotation;

@@ -1,5 +1,7 @@
 //! Session-owned display mutations. Native work is serialized and keeps its
 //! recovery intent alive even if the awaiting RPC or connection is cancelled.
+// Enrollment/settings transfer is driven by the Windows host service.
+#![cfg_attr(not(windows), allow(dead_code))]
 pub(crate) mod fallback;
 mod initial;
 pub(crate) mod recovery;

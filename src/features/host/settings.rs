@@ -1,4 +1,6 @@
 //! Persistent controlled-device settings, isolated by account and registered device.
+// Enrollment/settings transfer is driven by the Windows host service.
+#![cfg_attr(not(windows), allow(dead_code))]
 use crate::account::auth::SecretEntry as Entry;
 use anyhow::{Result, bail, ensure};
 use keyring::Error;
