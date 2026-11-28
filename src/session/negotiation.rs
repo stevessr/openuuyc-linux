@@ -49,6 +49,7 @@ pub(crate) fn build_control_frames(
     preferences: Option<crate::features::stream_control::StreamControlPreferences>,
     purpose: ControlPurpose,
     android_screen_share: bool,
+    entitlements: Option<&crate::protocol::entitlements::Snapshot>,
 ) -> Result<ControlFrames> {
     build_control_frames_with_id(
         controller_device_id,
@@ -60,6 +61,7 @@ pub(crate) fn build_control_frames(
         preferences,
         purpose,
         android_screen_share,
+        entitlements,
     )
 }
 
@@ -73,6 +75,7 @@ fn build_control_frames_with_id(
     preferences: Option<crate::features::stream_control::StreamControlPreferences>,
     purpose: ControlPurpose,
     android_screen_share: bool,
+    entitlements: Option<&crate::protocol::entitlements::Snapshot>,
 ) -> Result<ControlFrames> {
     if controller_device_id.len() != 16
         || !controller_device_id
@@ -119,6 +122,7 @@ fn build_control_frames_with_id(
             preferences,
             purpose,
             android_screen_share,
+            entitlements,
         )?,
         app_control_id: app_control_id.to_owned(),
     })
@@ -132,6 +136,7 @@ fn encode_connect_options(
     preferences: Option<crate::features::stream_control::StreamControlPreferences>,
     purpose: ControlPurpose,
     android_screen_share: bool,
+    entitlements: Option<&crate::protocol::entitlements::Snapshot>,
 ) -> Result<Vec<u8>> {
     let mut capture = Vec::new();
     let fps_level = match profile.stream_fps {
@@ -256,6 +261,11 @@ fn encode_connect_options(
     let feature_flag = crate::features::stream_control::encode_read_only_feature_flags(android_screen_share);
     push_bytes_field(&mut options, 11, &feature_flag);
     push_bytes_field(&mut options, 12, PROTOCOL_VERSION.as_bytes());
+    if let Some(snapshot) = entitlements {
+        let (data, time) = snapshot.wire()?;
+        push_bytes_field(&mut options, 13, data.as_bytes());
+        push_varint_field(&mut options, 14, time as u64);
+    }
     Ok(options)
 }
 
@@ -311,6 +321,7 @@ mod tests {
             None,
             purpose,
             false,
+            None,
         )
         .unwrap()
     }

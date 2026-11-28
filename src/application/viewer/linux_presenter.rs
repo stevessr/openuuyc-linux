@@ -296,16 +296,20 @@ impl Shell {
     /// video's frame rate, until an allocation finally fails. The frame is
     /// still taken, to keep the decoder's queue from growing instead.
     fn show_frame(&mut self, player: &mut Player, drawing: bool) -> Result<()> {
+        let screen_id = player.session.screen_id();
         if let Some(frame) = player.take_frame() {
             let upload = Instant::now();
             if drawing {
-                match &frame.surface {
-                    RenderSurface::CpuNv12 { data, color } => self.presenter.upload_video_nv12(
-                        frame.width,
-                        frame.height,
-                        data,
-                        color.transform(8),
-                    )?,
+                let uploaded = match &frame.surface {
+                    RenderSurface::CpuNv12 { data, color } => {
+                        self.presenter.upload_video_nv12(
+                            frame.width,
+                            frame.height,
+                            data,
+                            color.transform(8),
+                        )?;
+                        true
+                    }
                     RenderSurface::Dmabuf {
                         frame: dmabuf,
                         color,
@@ -315,13 +319,19 @@ impl Shell {
                         dmabuf,
                         color.transform(8),
                     )?,
-                    RenderSurface::CpuRgba8(pixels) => self.presenter.upload_video(
-                        frame.width,
-                        frame.height,
-                        bytemuck::cast_slice(pixels),
-                    )?,
+                    RenderSurface::CpuRgba8(pixels) => {
+                        self.presenter.upload_video(
+                            frame.width,
+                            frame.height,
+                            bytemuck::cast_slice(pixels),
+                        )?;
+                        true
+                    }
                     // The D3D11 surface type is uninhabited off Windows.
                     RenderSurface::D3D11(surface) => match *surface {},
+                };
+                if uploaded {
+                    player.unpresented_video = Some((screen_id, frame.received_at));
                 }
             }
             player.publish(&frame, upload.elapsed());
@@ -339,10 +349,14 @@ impl Shell {
         &mut self,
         window: &Arc<Window>,
         output: egui::FullOutput,
+        mut player: Option<&mut Player>,
         placement: Option<VideoPlacement>,
         drawing: bool,
         started: Instant,
     ) -> Result<PresentedFrame> {
+        if let Some(player) = player.as_deref_mut() {
+            self.show_frame(player, drawing)?;
+        }
         let placement = placement.filter(|_| self.presenter.has_video());
         self.presenter.set_video_placement(placement);
         let (ui_output, platform, viewports) = split_output(output);
@@ -367,6 +381,21 @@ impl Shell {
                 .presented();
             if presented && window.is_visible() == Some(false) {
                 window.set_visible(true);
+            }
+            if presented && let Some(player) = player {
+                if placement.is_some()
+                    && let Some((screen_id, received_at)) = player.unpresented_video.take()
+                {
+                    if player
+                        .control()
+                        .topology_frame_presented(screen_id, received_at)
+                    {
+                        self.context.request_repaint();
+                    }
+                } else if player.unpresented_video.is_some() {
+                    // The first upload may arrive after the layout pass decided to show no video.
+                    self.context.request_repaint();
+                }
             }
         }
         Ok(PresentedFrame {
@@ -617,7 +646,9 @@ impl ConnectingWindowsRunner {
                         .iter()
                         .find(|screen| screen.id == session.screen_id())
                         .filter(|screen| screen.is_window_device())
-                        .map_or(SimulatedDeviceRole::Displays, |_| SimulatedDeviceRole::Windows);
+                        .map_or(SimulatedDeviceRole::Displays, |_| {
+                            SimulatedDeviceRole::Windows
+                        });
                     let mut tabs: Vec<i32> = catalog
                         .iter()
                         .filter(|screen| initial_role.matches(screen, split))
@@ -989,13 +1020,8 @@ impl ConnectingWindowsRunner {
                 when: Instant::now(),
             }));
         };
-        let (task, result) = screens.open(
-            first_id,
-            ViewerDisplayHandle::default(),
-            None,
-            None,
-            repaint,
-        );
+        let (task, result) =
+            screens.open(first_id, ViewerDisplayHandle::default(), None, repaint);
         if let Stage::Playing(player) = &mut self.stage {
             player.tabs.retain(|id| !role_tabs.contains(id));
         }
@@ -1103,6 +1129,12 @@ impl ConnectingWindowsRunner {
             in_primary || detached_owner_index.is_some(),
             "这个窗口只剩一块画面，不能再拖出"
         );
+        let Stage::Playing(player) = &self.stage else {
+            bail!("连接尚未就绪");
+        };
+        player
+            .control()
+            .require_entitlement("multi_window", "多屏独立窗口")?;
         anyhow::ensure!(
             !self
                 .detached
@@ -1176,13 +1208,7 @@ impl ConnectingWindowsRunner {
                 when: Instant::now(),
             }));
         };
-        let (task, result) = screens.open(
-            screen_id,
-            ViewerDisplayHandle::default(),
-            None,
-            None,
-            repaint,
-        );
+        let (task, result) = screens.open(screen_id, ViewerDisplayHandle::default(), None, repaint);
         self.detached.push(DetachedWindow {
             stage: DetachedStage::Opening(Box::new(app)),
             pending: Some(DetachedPending {
@@ -1216,6 +1242,7 @@ impl ConnectingWindowsRunner {
                 if player.session.screen_id() == screen_id {
                     player.frame_paused = true;
                     player.current = None;
+                    player.unpresented_video = None;
                     player.video_size = None;
                     player.video_rect = None;
                     if let Some(next) = player.tabs.first().copied()
@@ -1247,6 +1274,7 @@ impl ConnectingWindowsRunner {
                 if player.session.screen_id() == screen_id {
                     player.frame_paused = true;
                     player.current = None;
+                    player.unpresented_video = None;
                     player.video_size = None;
                     player.video_rect = None;
                     if let Some(next) = player.tabs.first().copied()
@@ -1424,10 +1452,11 @@ impl ConnectingWindowsRunner {
             crate::ui::controls::show_notices(ui.ctx());
         });
         let drawing = window.is_minimized() != Some(true);
-        if let DetachedStage::Playing(player) = stage {
-            shell.show_frame(player, drawing)?;
-        }
-        let frame = shell.present(&window, output, placement, drawing, started)?;
+        let player = match stage {
+            DetachedStage::Playing(player) => Some(&mut **player),
+            DetachedStage::Opening(_) => None,
+        };
+        let frame = shell.present(&window, output, player, placement, drawing, started)?;
         close_requested |= frame.close;
         let repaint_at = frame.repaint_at;
         if close_requested {
@@ -1660,10 +1689,11 @@ impl ConnectingWindowsRunner {
             configure_audio_window(&window, compact);
         }
         let drawing = window.is_minimized() != Some(true);
-        if let Stage::Playing(player) = &mut self.stage {
-            shell.show_frame(player, drawing)?;
-        }
-        let frame = shell.present(&window, output, placement, drawing, started)?;
+        let player = match stage {
+            Stage::Playing(player) => Some(&mut **player),
+            _ => None,
+        };
+        let frame = shell.present(&window, output, player, placement, drawing, started)?;
         close_requested |= frame.close;
         let repaint_at = frame.repaint_at;
         if let Some(audit) = UiTimingAudit::active(&mut shell.timing_audit, started) {
@@ -2014,7 +2044,9 @@ enum WindowRequest {
         role: SimulatedDeviceRole,
     },
     /// 独立窗口请求关闭自己（主窗口关闭等于结束连接，走它原来的路径）。
-    Close { window: WindowId },
+    Close {
+        window: WindowId,
+    },
 }
 
 /// 正在打开的一块屏：解码器还没就绪，tab 先显示等待态。
@@ -2078,6 +2110,8 @@ struct Player {
     performance_mode: PerformancePanelMode,
     intercept_shortcuts: bool,
     current: Option<DecodedVideoFrame>,
+    /// The uploaded picture to acknowledge once it is drawn to the window.
+    unpresented_video: Option<(i32, Instant)>,
     video_size: Option<(u32, u32, u16)>,
     /// The device's local display aspect, which stretches the video and the
     /// pointer mapping with it; `None` keeps the picture's own aspect.
@@ -2216,6 +2250,7 @@ impl Player {
             performance_mode: PerformancePanelMode::Compact,
             intercept_shortcuts: true,
             current: None,
+            unpresented_video: None,
             video_size: None,
             display_aspect: None,
             pixel_mode: false,
@@ -2367,7 +2402,6 @@ impl Player {
         let (task, result) = self.screens.open(
             screen_id,
             ViewerDisplayHandle::default(),
-            Some(self.session.screen_id()),
             cancelled,
             repaint,
         );
@@ -2399,6 +2433,7 @@ impl Player {
         self.frame_paused = false;
         self.pending = None;
         self.current = None;
+        self.unpresented_video = None;
         self.video_size = None;
         self.video_rect = None;
         self.cursor = None;
@@ -3918,8 +3953,19 @@ impl Player {
                     self.run_shortcut(action, window);
                     return true;
                 }
-                let accepted =
-                    forward_key(self.input(), self.owner, key, true, false, consumed_by_ui);
+                use winit::platform::modifier_supplement::KeyEventExtModifierSupplement as _;
+                let caps_lock = super::linux_keyboard::caps_lock_from_key(
+                    &event.logical_key,
+                    &event.key_without_modifiers(),
+                    self.modifiers,
+                );
+                let accepted = forward_key_with_caps_lock(
+                    self.input(),
+                    self.owner,
+                    key,
+                    caps_lock,
+                    consumed_by_ui,
+                );
                 if accepted {
                     if !self.held_keys.contains(&key) {
                         self.held_keys.push(key);
@@ -4242,6 +4288,19 @@ fn forward_key(
     input.key(owner, key, down, None)
 }
 
+fn forward_key_with_caps_lock(
+    input: &crate::features::remote_input::RemoteInput,
+    owner: u64,
+    key: u16,
+    caps_lock: Option<bool>,
+    consumed_by_ui: bool,
+) -> bool {
+    if consumed_by_ui && key != 9 {
+        return false;
+    }
+    input.key_with_caps_lock(owner, key, caps_lock)
+}
+
 fn forward_repeat_key(
     input: &crate::features::remote_input::RemoteInput,
     owner: u64,
@@ -4282,6 +4341,21 @@ mod input_tests {
         let event = queued.event.clone();
         input.complete(&queued, Ok(()));
         event
+    }
+
+    #[test]
+    fn local_ui_does_not_send_lock_sync_or_claim_a_letter() {
+        let input = ready_input();
+        assert!(!forward_key_with_caps_lock(
+            &input,
+            OWNER,
+            65,
+            Some(true),
+            true
+        ));
+        assert!(!input.owner_holds_key(OWNER, 65));
+        // A repeat must not turn a UI-rejected press into remote input.
+        assert!(!forward_repeat_key(&input, OWNER, 65, false, false));
     }
 
     #[tokio::test]
@@ -4520,7 +4594,13 @@ fn collect_new_screens_for_role(
 /// 已经分到的屏，和 Windows 的 `refresh_catalog` 把新屏交给 owner 窗口同一条规则。
 #[cfg_attr(not(test), allow(dead_code))]
 fn collect_new_screens(tabs: &mut Vec<i32>, catalog: &[RemoteScreen], elsewhere: &[i32]) -> bool {
-    collect_new_screens_for_role(tabs, catalog, elsewhere, SimulatedDeviceRole::Displays, false)
+    collect_new_screens_for_role(
+        tabs,
+        catalog,
+        elsewhere,
+        SimulatedDeviceRole::Displays,
+        false,
+    )
 }
 
 /// 刚打开的这一路 `(track, binding)` 还是不是目录里这块屏的，和 Windows

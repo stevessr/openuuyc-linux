@@ -448,9 +448,10 @@ async fn connect_terminal(
     profile.data_only = true;
     let policy = client.feature_catalog().policy(target.platform, &target.version_name);
     let room = client.join_device(&target.device_id, false).await?;
+    let expiration = room.international_connect.then(|| client.membership.cross_border_room());
     let cancel = CancellationToken::new();
     ControllerConnection::establish(
-        room, &target.controller_id, profile, policy,
+        room, expiration, client, &target.controller_id, profile, policy,
         ControlConnectType::Normal, TransportChoice::Auto, None,
         terminal_audio_settings(),
         None, &cancel, ControlPurpose::Terminal, false

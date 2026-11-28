@@ -363,15 +363,15 @@ impl UiPresenter {
         height: u32,
         frame: &crate::platform::linux::dmabuf::DmabufFrame,
         transform: [[f32; 4]; 3],
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let device_health = Arc::clone(&self.device_health);
         with_device_health(&device_health, || {
             if !self.video.upload_dmabuf(&self.device, frame, width, height) {
                 crate::platform::linux::dmabuf::mark_unsupported();
-                return Ok(());
+                return Ok(false);
             }
             self.transform = Some(transform);
-            Ok(())
+            Ok(true)
         })
     }
 
