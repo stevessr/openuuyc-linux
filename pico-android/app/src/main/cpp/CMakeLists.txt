@@ -1,5 +1,14 @@
 cmake_minimum_required(VERSION 3.22)
 project(openuuyc_pico LANGUAGES C CXX)
+
+# Debug builds: AGP's Debug variant only passes -g (effectively -O0), which makes
+# the installed debug APK run unoptimized XR render/audio/opus code on-device.
+# Override the Debug flag sets early (before any add_subdirectory/FetchContent)
+# so this also applies to the fetched opus subproject. Release/RelWithDebInfo
+# behavior is untouched.
+set(CMAKE_C_FLAGS_DEBUG "-g -O2")
+set(CMAKE_CXX_FLAGS_DEBUG "-g -O2")
+
 find_package(OpenXR REQUIRED CONFIG)
 find_library(ANDROID_LIB android REQUIRED)
 find_library(LOG_LIB log REQUIRED)

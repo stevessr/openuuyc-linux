@@ -39,6 +39,16 @@ class UuStereoFramesTest {
         val bad=packet(total=4);ByteBuffer.wrap(bad).order(ByteOrder.LITTLE_ENDIAN).putFloat(48,Float.NaN)
         assertTrue(runCatching {UuStereoFrames().accept(bad,0)}.isFailure)
     }
+    @Test fun eachFrameOwnsItsPoseArray() {
+        // The receive path reuses one scratch array per packet; a decoded frame
+        // must keep its own copy so a later packet cannot rewrite live poses.
+        val receiver=UuStereoFrames()
+        val first=receiver.accept(packet(id=1,total=4),0)!!
+        val second=receiver.accept(packet(id=2,total=4),1)!!
+        assertNotSame(first.views,second.views)
+        assertArrayEquals(first.views,second.views,0f)
+        assertEquals(22,second.views.size)
+    }
     @Test fun newGenerationResetsSequenceButRejectsOldGeneration() {
         val receiver=UuStereoFrames();assertNotNull(receiver.accept(packet(id=30,total=4),0))
         assertNotNull(receiver.accept(packet(id=1,total=4,generation=2),1))

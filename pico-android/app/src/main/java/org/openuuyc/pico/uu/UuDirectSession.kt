@@ -64,6 +64,8 @@ internal class UuDirectSession(
     var immersiveRendering=false
     companion object {
         private val appFocused=AtomicBoolean(false)
+        /** Hoisted so per-message routing never allocates a set. */
+        private val textOrFile=setOf("TEXT_DATA_CHANNEL","FILE_DATA_CHANNEL")
         private val live=java.util.concurrent.ConcurrentHashMap.newKeySet<UuDirectSession>()
         fun vrTrackingTarget()=live.firstOrNull {it.vr.active}
         fun setApplicationFocused(value: Boolean) {
@@ -988,24 +990,30 @@ internal class UuDirectSession(
                 }
             } }
             override fun onMessage(buffer: DataChannel.Buffer) {
-                if(closed.get() || buffer.data.remaining()>(if(channel.label()==UuQuickApps.CHANNEL) 4*1024*1024 else 65536)) return
-                val data=buffer.data.slice()
-                val bytes=ByteArray(data.remaining());data.get(bytes)
-                if(channel.label()==UuNativeAudio.CHANNEL) {nativeAudio.receive(bytes);return}
+                // Video/audio/tracking arrive as thousands of packets per second.
+                // label() is a JNI call that allocates a fresh String on every
+                // call, so resolve it once per message instead of up to four
+                // times, and copy the payload straight out of the WebRTC buffer
+                // without an intermediate slice wrapper.
+                val label=channel.label()
+                val incoming=buffer.data
+                if(closed.get() || incoming.remaining()>(if(label==UuQuickApps.CHANNEL) 4*1024*1024 else 65536)) return
+                val bytes=ByteArray(incoming.remaining());incoming.get(bytes)
+                if(label==UuNativeAudio.CHANNEL) {nativeAudio.receive(bytes);return}
                 postRtc {
                 synchronized(this@UuDirectSession) {
                     if (closed.get()) return@postRtc
-                    if(channel.label()==UuTerminal.CHANNEL || (terminalOnly && channel.label()=="BINARY_DATA_CHANNEL")) {terminal.receive(bytes);return@postRtc}
-                    if(channel.label()==UuStereoFrames.CHANNEL) {vr.video(bytes);return@postRtc}
-                    if(channel.label()==UuPcvrSession.CONTROL) {
+                    if(label==UuTerminal.CHANNEL || (terminalOnly && label=="BINARY_DATA_CHANNEL")) {terminal.receive(bytes);return@postRtc}
+                    if(label==UuStereoFrames.CHANNEL) {vr.video(bytes);return@postRtc}
+                    if(label==UuPcvrSession.CONTROL) {
                         vr.receive(bytes)
                         if(vr.status!=lastVrStatus && (!vr.active || !lastVrActive)) emit("PCVR：${vr.status}")
                         lastVrStatus=vr.status;lastVrActive=vr.active;return@postRtc
                     }
-                    if(channel.label()==UuQuickApps.CHANNEL) {quickApps.receive(bytes);return@postRtc}
-                    if(channel.label() in setOf("TEXT_DATA_CHANNEL","FILE_DATA_CHANNEL") && transfers.receive(bytes)) return@postRtc
-                    val isControl = channel.label() == "CONTROL_DATA_CHANNEL"
-                    if (!isControl && channel.label() != "TEXT_DATA_CHANNEL") return@postRtc
+                    if(label==UuQuickApps.CHANNEL) {quickApps.receive(bytes);return@postRtc}
+                    if(label in textOrFile && transfers.receive(bytes)) return@postRtc
+                    val isControl = label == "CONTROL_DATA_CHANNEL"
+                    if (!isControl && label != "TEXT_DATA_CHANNEL") return@postRtc
                     if (bytes.isNotEmpty() && bytes[0] == '{'.code.toByte()) return@postRtc
                     try {
                         if(files.receive(bytes)) return@postRtc

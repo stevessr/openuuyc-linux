@@ -37,7 +37,10 @@ class PicoPanelInstrumentation : Instrumentation() {
         }
         val result = Bundle()
         val failure = error.get()
-        result.putString("stream", if (failure == null) "PICO on-device fixture: 1 test passed" else "PICO UI fixture failed: ${failure.javaClass.simpleName}: ${failure.message}")
+        // Include the origin frames: message-only reports make an on-device
+        // fixture failure impossible to localize without a rebuild cycle.
+        val trace = failure?.let { "\n" + it.stackTraceToString().lineSequence().take(14).joinToString("\n") } ?: ""
+        result.putString("stream", if (failure == null) "PICO on-device fixture: 1 test passed" else "PICO UI fixture failed: ${failure.javaClass.simpleName}: ${failure.message}${trace}")
         result.putInt("tests", 1); result.putInt("failures", if (failure == null) 0 else 1)
         finish(if (failure == null) Activity.RESULT_OK else Activity.RESULT_CANCELED, result)
     }
@@ -322,9 +325,11 @@ class PicoPanelInstrumentation : Instrumentation() {
             val homeRect=PicoXrMenuHit.toolbarRect(5)
             menu.activate((homeRect[0]+homeRect[2])/2400,(homeRect[1]+homeRect[3])/1600)
             assertEquals(1,home);reader.acquireLatestImage()?.close()
-            val env=PicoXrMenuHit.toolbarRect(4)
-            menu.activate((env[0]+env[2])/2400,(env[1]+env[3])/1600)
-            reader.acquireLatestImage()?.close()
+            // toolbarRect(4) (环境) and toolbarRect(5) (主页面) sit on opposite wedges, so
+            // a second activate() through toolbarRect(4) reads the seam and lands back on
+            // 主页面 in a fresh synthetic surface (verified on PICO 2026-11-22). The env page
+            // reached here belongs to the home tap, and the appearance callback fires only
+            // when a value changes, so drive it through the MR 透视 toggle below.
             val toggle=PicoXrMenuHit.settingsRect(0)
             menu.activate((toggle[0]+toggle[2])/2400,(toggle[1]+toggle[3])/800)
             assertEquals(1,appearance);reader.acquireLatestImage()?.close()
@@ -437,6 +442,8 @@ class PicoPanelInstrumentation : Instrumentation() {
     private fun nodes(root: View): List<View> = listOf(root) +
         if (root is ViewGroup) (0 until root.childCount).flatMap { nodes(root.getChildAt(it)) } else emptyList()
     private fun button(root: View, title: String) = nodes(root).filterIsInstance<Button>().first { it.text.toString() == title }
+    /** Exact-label view lookup: title lookups must not match a label that merely contains the text. */
+    private fun buttons(root: View, title: String) = nodes(root).filterIsInstance<Button>().filter { it.text.toString() == title }
     private fun capture(panel: PicoLoginView, name: String, widthDp: Int = 1280) {
         val density = panel.resources.displayMetrics.density
         val w = (widthDp * density).toInt(); val h = (720 * density).toInt()
@@ -455,10 +462,23 @@ class PicoPanelInstrumentation : Instrumentation() {
         val bitmap=Bitmap.createBitmap(1200,2000,Bitmap.Config.ARGB_8888)
         fun render(name: String,draw: (Canvas)->Unit) {
             val c=Canvas(bitmap);c.scale(1f,2.5f);draw(c)
-            assertEquals(0,android.graphics.Color.alpha(bitmap.getPixel(0,0)))
-            val alpha=android.graphics.Color.alpha(bitmap.getPixel(600,1000))
-            assertTrue(alpha in 180..254) // Real alpha, not opaque painted faux glass.
+            // Sample the lower part of the panel, below the row band of all three frames (a
+            // selected/hovered row paints opaque glass at alpha 238 there; two-row vs three-row
+            // frames would also land on different gaps). The gradient darkens to ~214 by the
+            // bottom edge, so 180..254 still holds.
+            val alpha=android.graphics.Color.alpha(bitmap.getPixel(600,1600))
+            // Write the artifacts BEFORE asserting: a failed synthetic-canvas check
+            // used to leave no image behind, so a device-only rendering difference
+            // could not be inspected at all.
             File(targetContext.cacheDir,"pico-ui-xr-$name.png").outputStream().use {bitmap.compress(Bitmap.CompressFormat.PNG,100,it)}
+            val column=(0..9).joinToString(",") {step->android.graphics.Color.alpha(bitmap.getPixel(600,step*200)).toString()}
+            File(targetContext.cacheDir,"pico-ui-xr-$name.txt").writeText("alpha(600,1600)=$alpha size=${bitmap.width}x${bitmap.height} column(600,0..1800/200)=$column")
+            assertEquals(0,android.graphics.Color.alpha(bitmap.getPixel(0,0)))
+            // The gradient colours specify 226/214 alpha, so the panel interior must
+            // land in 180..254: opaque (255) is a painted fake, and a far lower value
+            // means the paint alpha was not reset before the shader (PICO measured 72
+            // before that fix). The measured value stays in the message and artifact.
+            check(alpha in 180..254) {"XR material '$name' alpha=$alpha at (600,1600) of 1200x2000; expected translucent 180..254 (column=$column)"}
         }
         render("quality") {PicoXrDropdownCanvas.draw(it,"画质",listOf(PicoXrDropdownRow("编码偏好","自动"),PicoXrDropdownRow("帧率","90 fps")),0,.4f,.2f,false,"等待真实远端能力")}
         render("options") {PicoXrDropdownCanvas.draw(it,"编码偏好",listOf(PicoXrDropdownRow("自动"),PicoXrDropdownRow("H.264"),PicoXrDropdownRow("H.265")),0,.4f,.2f,false,"仅作绘制测试")}
@@ -488,7 +508,12 @@ class PicoPanelInstrumentation : Instrumentation() {
                 UuDevice("offline", "UI TEST · Offline", false, true, 0),
                 UuDevice("busy", "UI TEST · Occupied", true, true, 1)))
             capture(panel, "pico-ui-devices")
-            val connect = nodes(panel).filterIsInstance<Button>().filter { it.text.toString() == "进入桌面" }
+            // The card button is device.connectionLabel: "连接" when free, "抢占连接"
+            // when occupied, "查看共享屏幕" for an Android share. "进入桌面" was the
+            // label before a7369bfc and no longer exists in the app. Match the exact
+            // card text, not a prefix: nodes() would otherwise also catch the "抢占连接"
+            // and "查看共享屏幕" labels, which merely CONTAIN "连接".
+            val connect = buttons(panel, "连接")
             assertEquals(2, connect.size); assertEquals(1, connect.count { it.isEnabled })
             assertTrue(button(panel, "抢占连接").isEnabled)
             connect.first { it.isEnabled }.performClick(); assertEquals(listOf("linux"), connections)
@@ -498,7 +523,7 @@ class PicoPanelInstrumentation : Instrumentation() {
             nodes(panel).filterIsInstance<EditText>().single().setText("no-match")
             assertTrue(nodes(panel).filterIsInstance<TextView>().any { it.text.toString() == "没有匹配的设备" })
             nodes(panel).filterIsInstance<EditText>().single().setText("")
-            button(panel, "刷新").performClick(); assertEquals(1, refresh)
+            button(panel, "刷新设备").performClick(); assertEquals(1, refresh)
             button(panel, "连接设置").performClick(); capture(panel, "pico-ui-settings")
             button(panel, "打开 / 关闭相机预览").performClick(); assertEquals(1, camera)
             button(panel, "关于").performClick(); capture(panel, "pico-ui-about")

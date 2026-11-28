@@ -14,6 +14,11 @@ internal object PicoXrMaterial {
         val p=Paint(Paint.ANTI_ALIAS_FLAG)
         p.color=Color.argb(42,0,0,0)
         c.drawRoundRect(RectF(r.left,r.top+3,r.right,r.bottom+3),radius,radius,p)
+        // Skia modulates a shader by the paint's alpha, and the paint above still
+        // carries the shadow's 42/255. Reset it or the glass renders at ~28%
+        // instead of the 226/214 its gradient colours specify (measured on PICO:
+        // alpha 72 instead of 226).
+        p.alpha=255
         p.shader=LinearGradient(r.left,r.top,r.right,r.bottom,
             intArrayOf(Color.argb(226,44,54,68),Color.argb(214,23,31,43)),null,Shader.TileMode.CLAMP)
         c.drawRoundRect(r,radius,radius,p)

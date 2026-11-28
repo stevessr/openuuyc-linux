@@ -8,6 +8,8 @@ internal class UuStereoFrames {
     data class Frame(val generation: Int,val id: Long,val predictedTime: Long,val width: Int,val height: Int,val codec: Int,val keyframe: Boolean,val views: FloatArray,val bytes: ByteArray,val receivedAtMs:Long?=null)
     companion object {const val CHANNEL="OPENUUYC_VR_VIDEO_V1";const val HEADER=136;const val CHUNK=48000;const val MAX=4*1024*1024}
     private var assembling: Frame?=null
+    /** Reused per packet; a frame only copies it when the frame starts. */
+    private val scratch=FloatArray(22)
     private var fragments=BooleanArray(0)
     private var received=0
     private var highest=0L
@@ -28,11 +30,18 @@ internal class UuStereoFrames {
         val total=b.int;val offset=b.int;val count=b.int
         require(gen>0 && id>0 && time>0 && codec in 1..2 && width in 128..8192 && width%4==0 && height in 64..4096 && height%2==0)
         require(total in 1..MAX && offset>=0 && offset<total && offset%CHUNK==0 && count==minOf(CHUNK,total-offset) && packet.size==HEADER+count)
-        val views=FloatArray(22) {b.float}
-        for(base in listOf(0,11)) {
-            require((0..10).all {views[base+it].isFinite()} && (0..2).all {kotlin.math.abs(views[base+it])<=1000})
-            val norm=(3..6).sumOf {val v=views[base+it].toDouble();v*v};require(norm in 0.98..1.02)
-            require((7..10).all {kotlin.math.abs(views[base+it])<1.56} && views[base+8]-views[base+7]>0.05 && views[base+9]-views[base+10]>0.05)
+        // Pose validation runs once per packet (dozens per frame), so read into
+        // the reusable scratch array and validate with plain loops: no per-packet
+        // FloatArray, list or IntRange allocation on the receive hot path.
+        for(i in 0..21) scratch[i]=b.float
+        for(base in 0..11 step 11) {
+            for(i in 0..10) require(scratch[base+i].isFinite())
+            require(kotlin.math.abs(scratch[base])<=1000 && kotlin.math.abs(scratch[base+1])<=1000 && kotlin.math.abs(scratch[base+2])<=1000)
+            var norm=0.0
+            for(i in 3..6) {val v=scratch[base+i].toDouble();norm+=v*v}
+            require(norm in 0.98..1.02)
+            for(i in 7..10) require(kotlin.math.abs(scratch[base+i])<1.56)
+            require(scratch[base+8]-scratch[base+7]>0.05 && scratch[base+9]-scratch[base+10]>0.05)
         }
         if(gen!=generation) {require(gen>generation);reset();generation=gen}
         if(id<highest || (id==highest && assembling==null)) return null
@@ -40,10 +49,10 @@ internal class UuStereoFrames {
         if(id>highest || assembling==null) {
             if(highest!=0L && id!=highest+1) needsKeyframe=true
             highest=id;started=nowMs
-            assembling=Frame(gen,id,time,width,height,codec,flags==1,views,ByteArray(total),nowMs);fragments=BooleanArray((total+CHUNK-1)/CHUNK);received=0
+            assembling=Frame(gen,id,time,width,height,codec,flags==1,scratch.copyOf(),ByteArray(total),nowMs);fragments=BooleanArray((total+CHUNK-1)/CHUNK);received=0
         }
         val frame=checkNotNull(assembling)
-        require(frame.bytes.size==total && frame.width==width && frame.height==height && frame.codec==codec && frame.keyframe==(flags==1) && frame.predictedTime==time && frame.views.contentEquals(views))
+        require(frame.bytes.size==total && frame.width==width && frame.height==height && frame.codec==codec && frame.keyframe==(flags==1) && frame.predictedTime==time && frame.views.contentEquals(scratch))
         val index=offset/CHUNK
         if(!fragments[index]) {b.get(frame.bytes,offset,count);fragments[index]=true;received++}
         if(received!=fragments.size) return null

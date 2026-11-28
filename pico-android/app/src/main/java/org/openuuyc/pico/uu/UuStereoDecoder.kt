@@ -21,6 +21,8 @@ internal class UuStereoDecoder(private val rendered: (UuStereoFrames.Frame)->Uni
     private var expectedWidth=0
     private var expectedHeight=0
     private val metadata=UuStereoOutput()
+    /** Reused across drain passes instead of allocating one per 2 ms poll. */
+    private val bufferInfo=MediaCodec.BufferInfo()
     private val queued=AtomicInteger()
     @Volatile private var closed=false
     @Volatile private var waitingKeyframe=true
@@ -28,7 +30,7 @@ internal class UuStereoDecoder(private val rendered: (UuStereoFrames.Frame)->Uni
         override fun run() {
             val decoder=codec ?: return
             runCatching {
-                val info=MediaCodec.BufferInfo()
+                val info=bufferInfo
                 repeat(8) {
                     val index=decoder.dequeueOutputBuffer(info,0)
                     if(index==MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
