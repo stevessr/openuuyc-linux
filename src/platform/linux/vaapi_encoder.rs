@@ -136,10 +136,14 @@ impl Encoder {
             .create_config(
                 vec![
                     // Without an explicit mode i965 defaults to CQP and ignores
-                    // the congestion controller's requested bit rate.
+                    // the congestion controller's requested bit rate. VBR spends
+                    // the same window budget where the picture needs it instead
+                    // of padding flat frames; the controller, not the driver,
+                    // owns the bandwidth ceiling, and the rate misc-parameter
+                    // below still carries the same target/window as CBR did.
                     VAConfigAttrib {
                         type_: VAConfigAttribType::VAConfigAttribRateControl,
-                        value: cros_libva::VA_RC_CBR,
+                        value: cros_libva::VA_RC_VBR,
                     },
                     VAConfigAttrib {
                         type_: VAConfigAttribType::VAConfigAttribRTFormat,

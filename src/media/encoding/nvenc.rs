@@ -134,6 +134,8 @@ impl Api {
             // remote link affords it is the visible blur. The ULTRA_LOW_LATENCY
             // tuning already removes lookahead and B-frames, so P4 (AVC/HEVC)
             // and P3 (AV1) buy sharper frames without adding a frame of delay.
+            // Measured on AD106M (RTX 4070 Laptop): P5 AVC at 2560x1600 sustains
+            // only 112.9 fps against the 144 fps budget, so P4 stays the ceiling.
             (
                 if codec == Codec::Av1 {
                     nv::NV_ENC_PRESET_P3_GUID
