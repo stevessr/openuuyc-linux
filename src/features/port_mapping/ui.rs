@@ -39,6 +39,8 @@ pub(crate) fn open(
                 editor: Editor::default(),
                 #[cfg(target_os = "linux")]
                 camera: super::camera::Capture::default(),
+                #[cfg(target_os = "linux")]
+                usb: super::usb::Forward::default(),
             })
         }),
     })
@@ -50,6 +52,8 @@ struct PortWindow {
     editor: Editor,
     #[cfg(target_os = "linux")]
     camera: super::camera::Capture,
+    #[cfg(target_os = "linux")]
+    usb: super::usb::Forward,
 }
 impl Drop for PortWindow {
     fn drop(&mut self) {
@@ -75,6 +79,8 @@ impl crate::ui::App for PortWindow {
             .show(ui, |ui| {
                 #[cfg(target_os = "linux")]
                 self.camera.show(ui, &self.handle);
+                #[cfg(target_os = "linux")]
+                self.usb.show(ui, &self.handle);
                 self.editor.show(ui, &self.alias, &self.handle);
             });
         ui.ctx()
@@ -97,6 +103,7 @@ struct Form {
     enabled: bool,
     protocol: super::Protocol,
     udp_realtime: bool,
+    usb_relay: bool,
     new: bool,
 }
 impl From<&Rule> for Form {
@@ -111,6 +118,7 @@ impl From<&Rule> for Form {
             enabled: r.enabled,
             protocol: r.protocol,
             udp_realtime: r.udp_realtime,
+            usb_relay: r.usb_relay,
             new: false,
         }
     }
@@ -135,6 +143,7 @@ impl Form {
             enabled: self.enabled,
             protocol: self.protocol,
             udp_realtime: self.udp_realtime,
+            usb_relay: self.usb_relay,
         };
         rule.validate()?;
         Ok(rule)
@@ -147,6 +156,14 @@ impl Editor {
         form.name = "Linux 摄像头".into();
         form.local = "19001".into();
         form.remote = "19001".into();
+    }
+    fn begin_usb(&mut self) {
+        self.begin_add();
+        let form = self.form.as_mut().unwrap();
+        form.name = "Linux USB 设备".into();
+        form.local = "19002".into();
+        form.remote = "19002".into();
+        form.usb_relay = true;
     }
     fn begin_osc(&mut self) {
         self.begin_add();
@@ -180,6 +197,7 @@ impl Editor {
             enabled: true,
             protocol: super::Protocol::Tcp,
             udp_realtime: false,
+            usb_relay: false,
             new: true,
         });
         self.error = None;
@@ -251,6 +269,12 @@ impl Editor {
                     .clicked()
                 {
                     self.begin_osc();
+                }
+                if ui.add(controls::quiet_button("USB 设备 TCP"))
+                    .on_hover_text("创建 TCP 19002 USB 中继草稿：把本机 USB 设备经 usbip 内置映射到远端。需在远端 modprobe vhci_hcd、装好 usbip 工具并由对面执行 usbip attach。此按钮不会打开设备。")
+                    .clicked()
+                {
+                    self.begin_usb();
                 }
                 if ui.add(controls::quiet_button("摄像头 TCP"))
                     .on_hover_text("创建 TCP 19001 草稿，配合 devtools/camera-bridge.py 使用；需手动启动两端工具并准备远端虚拟摄像头。此按钮不会打开摄像头。")
@@ -402,7 +426,10 @@ impl Editor {
                                         bytes(status.total_received)
                                     );
                                     if rule.protocol == super::Protocol::Udp {
-                                        traffic.push_str(&format!(" · 本地丢弃 {} 包", status.udp_dropped));
+                                        traffic.push_str(&format!(
+                                            " · 本地丢弃 {} 包",
+                                            status.udp_dropped
+                                        ));
                                     }
                                     match controls::mapping_row(
                                         ui,
@@ -654,6 +681,23 @@ fn field(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usb_preset_enables_the_relay_without_touching_devices() {
+        let mut editor = Editor::default();
+        editor.begin_usb();
+        let form = editor.form.as_ref().unwrap();
+        assert!(form.new);
+        let rule = form.rule().unwrap();
+        assert_eq!(rule.protocol, super::super::Protocol::Tcp);
+        assert!(rule.usb_relay);
+        assert!(!rule.udp_realtime);
+        assert!(rule.local_addr.is_loopback());
+        assert!(rule.target.is_loopback());
+        assert_eq!((rule.local_port, rule.remote_port), (19002, 19002));
+        // Editing the draft keeps the relay pairing enabled.
+        assert!(Form::from(&rule).rule().unwrap().usb_relay);
+    }
 
     #[test]
     fn camera_preset_does_not_start_capture() {

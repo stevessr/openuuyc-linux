@@ -243,7 +243,7 @@ async fn serve(
         _=cancel.cancelled()=>Ok(()),
         result=async {
             #[derive(serde::Deserialize)]
-            struct Target { target_host: IpAddr, target_port: u16, version: u32 }
+            struct Target { target_host: IpAddr, target_port: u16, version: u32, #[serde(default)] usb_relay: bool }
             let target:Target=serde_json::from_slice(&syn.payload).context("无效的目标地址或握手")?;
             ensure!(target.target_port!=0 && target.version>=1,"无效目标端口或协议版本");
             ensure!(!target.target_host.is_unspecified() && !target.target_host.is_multicast(),"目标必须为单播 IP 地址");
@@ -280,6 +280,68 @@ async fn serve(
                         }
                     }
                 }
+            }
+            #[cfg(target_os = "linux")]
+            if protocol == Protocol::Tcp && target.usb_relay {
+                // USB relay rules never dial a service: the accepted tunnel is
+                // handed to the built-in relay, which pairs it with the next
+                // usbip attach/list connection on 127.0.0.1:3240.
+                ensure!(receiver.permitted(generation,policy),"端口转发许可已失效");
+                let Some(relay)=super::usbip::acquire_relay() else {
+                    anyhow::bail!("被控端 USB relay 监听 127.0.0.1:3240 失败（端口被占用或权限不足）");
+                };
+                let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+                let local=listener.local_addr()?;
+                let tunnel=std::net::TcpStream::connect(local)?;
+                let _=tunnel.set_nodelay(true);
+                let _=tunnel.set_read_timeout(Some(Duration::from_millis(200)));
+                let (app,_)=listener.accept().await?;
+                drop(listener);
+                let done=relay.offer_tunnel(tunnel)?;
+                reply(&receiver.transport,key,protocol,true,"").await?;
+                accepted=true;
+                tracing::debug!(rule=key.0,stream=key.1,"host USB relay stream opened");
+                let first=tokio::time::timeout(TIMEOUT,input.recv()).await.context("转发握手超时")?.context("转发通道已关闭")?;
+                if first.frame.kind==1 {super::usbip::release_relay();return Ok(());}
+                ensure!(matches!(first.frame.kind,2|4),"转发握手顺序错误");
+                let (mut read_half,mut write_half)=app.into_split();
+                let sending=async {
+                    let mut bytes=vec![0;CHUNK];
+                    loop {
+                        let count=read_half.read(&mut bytes).await?;
+                        if count==0 {return Ok::<_,anyhow::Error>(());}
+                        ensure!(receiver.permitted(generation,policy),"端口转发许可已失效");
+                        receiver.transport.send(key.0,key.1,2,Bytes::copy_from_slice(&bytes[..count])).await?;
+                        lock(&stats).sent+=count as u64;
+                    }
+                };
+                let receiving=async {
+                    let mut next=Some(first);
+                    loop {
+                        let message=match next.take(){Some(m)=>m,None=>input.recv().await.context("转发通道已关闭")?};
+                        if message.frame.kind==1 {return Ok::<_,anyhow::Error>(());}
+                        ensure!(receiver.permitted(generation,policy),"端口转发许可已失效");
+                        ensure!(matches!(message.frame.kind,2|4),"转发收到重复握手");
+                        if message.frame.kind==2 {
+                            write_half.write_all(&message.frame.payload).await?;
+                            lock(&stats).received+=message.frame.payload.len() as u64;
+                        }
+                    }
+                };
+                let result=tokio::select!{biased;_=cancel.cancelled()=>Ok(()),result=sending=>result,result=receiving=>result};
+                drop(read_half);drop(write_half);
+                // Dropping the loopback ends both relay pumps; release the
+                // relay once the pair has finished so the 3240 listener only
+                // lives while USB streams exist.
+                let _=tokio::time::timeout(Duration::from_secs(2),async {
+                    while !done.load(Ordering::Acquire) {tokio::time::sleep(Duration::from_millis(50)).await;}
+                }).await;
+                super::usbip::release_relay();
+                return result;
+            }
+            #[cfg(not(target_os = "linux"))]
+            if protocol == Protocol::Tcp && target.usb_relay {
+                anyhow::bail!("USB 转发仅支持 Linux 被控端");
             }
             let socket=tokio::select! {
                 incoming=input.recv()=>{

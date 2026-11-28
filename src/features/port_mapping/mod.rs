@@ -20,13 +20,17 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use webrtc::data_channel::{RTCDataChannel, data_channel_state::RTCDataChannelState};
 
+#[cfg(target_os = "linux")]
+mod camera;
 pub(crate) mod host;
 pub(crate) mod service;
 pub(crate) mod store;
 mod udp;
-#[cfg(target_os = "linux")]
-mod camera;
 pub(crate) mod ui;
+#[cfg(target_os = "linux")]
+mod usb;
+#[cfg(target_os = "linux")]
+pub(crate) mod usbip;
 
 const CHUNK: usize = 524_160;
 const BUFFER: usize = 8 * 1024 * 1024;
@@ -186,7 +190,11 @@ impl Transport {
     /// A false result means an optional local deadline expired before submission.
     /// Once SCTP accepts a datagram it cannot be withdrawn by this transport.
     async fn send_until(
-        &self, rule: u64, stream: u64, kind: i32, payload: Bytes,
+        &self,
+        rule: u64,
+        stream: u64,
+        kind: i32,
+        payload: Bytes,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<bool> {
         let frame = Frame {
@@ -245,7 +253,7 @@ impl Transport {
         incoming: &mut mpsc::Receiver<Incoming>,
     ) -> Result<()> {
         let payload = serde_json::to_vec(
-            &serde_json::json!({"target_host":rule.target,"target_port":rule.remote_port,"version":1}),
+            &serde_json::json!({"target_host":rule.target,"target_port":rule.remote_port,"version":1,"usb_relay":rule.usb_relay}),
         )?;
         self.send(rule.id, stream, rule.protocol.syn(), payload.into())
             .await?;
@@ -465,6 +473,10 @@ pub(crate) struct Rule {
     /// Discard unsent local UDP samples older than 100 ms (OSC tracking).
     #[serde(default)]
     pub udp_realtime: bool,
+    /// The controlled side pairs this rule's tunnel with the built-in USB
+    /// relay instead of dialing a target service (usbip forwarding).
+    #[serde(default)]
+    pub usb_relay: bool,
 }
 impl Rule {
     pub(crate) fn validate(&self) -> Result<()> {
@@ -526,7 +538,10 @@ pub(crate) async fn run_rule(
         let listener=socket.listen(128)?;
         lock(&status).listening=true;
         let mut streams=JoinSet::new();
-        streams.spawn(probe_loop(rule.clone(),Arc::clone(&transport),stop.clone(),Arc::clone(&status),probe));
+        // USB relay rules carry usbip traffic, not HTTP, so probing is noise.
+        if !rule.usb_relay {
+            streams.spawn(probe_loop(rule.clone(),Arc::clone(&transport),stop.clone(),Arc::clone(&status),probe));
+        }
         let result=loop {
             tokio::select! {
                 biased;
@@ -610,7 +625,8 @@ mod deadline_tests {
             "id": 1, "name": "legacy", "local_addr": "127.0.0.1",
             "local_port": 9000, "target": "127.0.0.1", "remote_port": 9000,
             "enabled": true, "protocol": "Udp"
-        })).unwrap();
+        }))
+        .unwrap();
         assert!(!rule.udp_realtime);
         rule.validate().unwrap();
     }
@@ -621,7 +637,13 @@ mod datagram_transport_tests {
     use super::*;
 
     fn frame(kind: i32, payload: Bytes) -> Frame {
-        Frame { session_id: 1, rule_id: 42, stream_id: 7, kind, payload }
+        Frame {
+            session_id: 1,
+            rule_id: 42,
+            stream_id: 7,
+            kind,
+            payload,
+        }
     }
 
     #[test]
@@ -641,16 +663,28 @@ mod datagram_transport_tests {
         let budget = Arc::new(Semaphore::new(131_072));
         let remote_fin = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop = CancellationToken::new();
-        transport.register((42, 7), Route {
-            sender, budget: budget.clone(), stop: stop.clone(),
-            remote_fin: remote_fin.clone(), fault: Arc::default(),
-        }).unwrap();
+        transport
+            .register(
+                (42, 7),
+                Route {
+                    sender,
+                    budget: budget.clone(),
+                    stop: stop.clone(),
+                    remote_fin: remote_fin.clone(),
+                    fault: Arc::default(),
+                },
+            )
+            .unwrap();
         // Includes empty UDP and maximum IPv4 UDP payloads, not just text OSC.
-        let packets = [Bytes::new(), Bytes::from_static(b"/tracking\0\0\0"),
-            Bytes::from(vec![0xa5; 65_507])];
+        let packets = [
+            Bytes::new(),
+            Bytes::from_static(b"/tracking\0\0\0"),
+            Bytes::from(vec![0xa5; 65_507]),
+        ];
         for packet in &packets {
             let encoded = crate::features::stream_control::encode_port_mapping(
-                frame(18, packet.clone()).encode_to_vec());
+                frame(18, packet.clone()).encode_to_vec(),
+            );
             transport.receive(&encoded).unwrap();
         }
         assert!(budget.available_permits() < 131_072);
