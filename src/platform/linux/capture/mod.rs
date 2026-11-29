@@ -23,7 +23,10 @@ mod portal;
 mod wlr_screencopy;
 mod wlr_window;
 mod x11;
-mod x11_window;
+// The private window extension lists and resizes the same X11 toplevels the
+// capture catalog exposes, so it reuses this module instead of a second
+// enumeration with different filtering rules.
+pub(crate) mod x11_window;
 
 use anyhow::{Context, Result, bail, ensure};
 use std::sync::Arc;
@@ -86,12 +89,6 @@ pub(crate) fn reveal_window(id: i32) -> bool {
 /// 输入注入按 id 找不到窗口矩形时，用它区分"窗口源暂时无法定位"与普通屏幕。
 pub(crate) fn is_window_target(id: i32) -> bool {
     x11_window::knows(id) || wlr_window::knows(id)
-}
-
-/// 请求把一个 X11 窗口源的客户区改成 width x height（位置不动）。只对
-/// X11 窗口源有意义；Wayland 窗口与显示器都返回错误。
-pub(crate) fn resize_window(id: i32, width: u32, height: u32) -> Result<()> {
-    x11_window::resize(id, width, height)
 }
 
 /// 窗口源是否是这个 identity（两种前缀都算）。

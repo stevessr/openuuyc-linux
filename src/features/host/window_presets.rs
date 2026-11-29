@@ -15,6 +15,17 @@ pub(crate) fn for_window(window: (i32, i32, u32, u32)) -> Vec<(u32, u32)> {
     for_window_in(window, &monitors())
 }
 
+/// The same list for several windows, reading the topology once. A window
+/// inventory can hold sixteen rows; asking the compositor once per row is
+/// needless round trips.
+pub(crate) fn for_windows(windows: &[(i32, i32, u32, u32)]) -> Vec<Vec<(u32, u32)>> {
+    let monitors = monitors();
+    windows
+        .iter()
+        .map(|&window| for_window_in(window, &monitors))
+        .collect()
+}
+
 fn for_window_in(window: (i32, i32, u32, u32), monitors: &[MonitorModes]) -> Vec<(u32, u32)> {
     let Some(monitor) = pick(window, monitors) else {
         return Vec::new();

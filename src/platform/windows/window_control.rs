@@ -34,6 +34,11 @@ unsafe extern "system" fn enumerate(hwnd: HWND, state: LPARAM) -> BOOL {
             .collect(),
         application: String::new(),
         focused: false,
+        // The Windows host does not implement resize yet, so it offers no
+        // size presets; the controller hides the size menu for these rows.
+        width: 0,
+        height: 0,
+        sizes: Vec::new(),
     });
     BOOL(1)
 }
@@ -68,6 +73,12 @@ pub(crate) fn focus(id: &str) -> Result<()> {
         "Windows prevented foreground activation; interact locally with the target window"
     );
     Ok(())
+}
+
+/// Windows has no per-window resize implementation in this private extension
+/// yet. Refuse explicitly instead of pretending the request was applied.
+pub(crate) fn resize(_id: &str, _width: u32, _height: u32) -> Result<()> {
+    anyhow::bail!("window resize is not supported on Windows")
 }
 
 #[cfg(test)]

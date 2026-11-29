@@ -11,6 +11,9 @@ pub(crate) const MAX_WINDOW_TITLE_CHARS: usize = 160;
 pub(crate) const MAX_APPLICATION_CHARS: usize = 96;
 pub(crate) const MAX_ERROR_CHARS: usize = 240;
 const MAX_WINDOWS: usize = 64;
+/// A window may advertise at most this many size presets. A monitor mode list
+/// is a handful of entries; the cap keeps a hostile peer from filling packets.
+pub(crate) const MAX_WINDOW_SIZES: usize = 64;
 /// The catalog does not list windows smaller than this, so no preset a
 /// controller can pick is below it; accepting it lets a window shrink back to
 /// the size it already had. The upper edge keeps "4x a 4K screen" from
@@ -18,12 +21,27 @@ const MAX_WINDOWS: usize = 64;
 pub(crate) const MIN_WINDOW_EDGE: u32 = 32;
 pub(crate) const MAX_WINDOW_EDGE: u32 = 16384;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct WindowInfo {
     pub id: String,
     pub title: String,
     pub application: String,
     pub focused: bool,
+    /// Client-area size the controlled side reports for this window. Zero when
+    /// an older peer does not send it; the resize menu then stays hidden.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub width: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub height: u32,
+    /// Sizes the controller may request for this window: the resolutions of the
+    /// monitor the window hangs on, in the same orientation as the window.
+    /// Empty when the peer has no preset list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sizes: Vec<(u32, u32)>,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -136,6 +154,23 @@ fn validate_response(response: &Response) -> anyhow::Result<()> {
             window.application.chars().count() <= MAX_APPLICATION_CHARS,
             "window application exceeds limit"
         );
+        // The current size may be smaller than the minimum a controller can
+        // request (a small dialog is still a listed window), so only the hard
+        // edge cap applies to it. Presets below are request targets and use
+        // the full range.
+        anyhow::ensure!(window.width <= MAX_WINDOW_EDGE, "invalid window width");
+        anyhow::ensure!(window.height <= MAX_WINDOW_EDGE, "invalid window height");
+        anyhow::ensure!(
+            window.sizes.len() <= MAX_WINDOW_SIZES,
+            "too many window sizes"
+        );
+        for (width, height) in &window.sizes {
+            anyhow::ensure!(
+                (MIN_WINDOW_EDGE..=MAX_WINDOW_EDGE).contains(width)
+                    && (MIN_WINDOW_EDGE..=MAX_WINDOW_EDGE).contains(height),
+                "invalid window size preset"
+            );
+        }
     }
     Ok(())
 }
@@ -223,21 +258,25 @@ pub(crate) fn serve(bytes: &[u8], session_authorized: bool) -> Option<Vec<u8>> {
                 let (width, height) = request
                     .size
                     .ok_or_else(|| anyhow::anyhow!("missing window size"))?;
-                #[cfg(target_os = "linux")]
+                #[cfg(any(windows, target_os = "linux"))]
                 {
-                    if id.starts_with(crate::platform::linux::capture::WINDOW_IDENTITY_PREFIX) {
-                        let id = id
-                            .strip_prefix(crate::platform::linux::capture::WINDOW_IDENTITY_PREFIX)
-                            .ok_or_else(|| anyhow::anyhow!("not an X11 window ID"))?
-                            .parse::<i32>()
-                            .map_err(|_| anyhow::anyhow!("not an X11 window ID"))?;
-                        crate::platform::linux::capture::resize_window(id, width, height)?;
-                        response.ok = true;
-                    } else {
-                        anyhow::bail!("this window does not support size changes");
+                    crate::platform::window_control::resize(id, width, height)?;
+                    // Reply with the window inventory the controlled side sees
+                    // now, so the controller shows the size the window manager
+                    // actually accepted instead of the size that was requested.
+                    // A transient inventory failure must not turn a completed
+                    // resize into an error.
+                    match crate::platform::window_control::list() {
+                        Ok(windows) => {
+                            response.windows = windows.into_iter().take(MAX_WINDOWS).collect();
+                        }
+                        Err(error) => {
+                            tracing::debug!(%error, "window inventory unavailable after resize");
+                        }
                     }
+                    response.ok = true;
                 }
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(not(any(windows, target_os = "linux")))]
                 anyhow::bail!("window resize is not supported on this platform");
             }
             _ => anyhow::bail!("unsupported window action"),
@@ -334,6 +373,7 @@ mod tests {
             title: title.into(),
             application: application.into(),
             focused: false,
+            ..Default::default()
         }
     }
 
@@ -387,5 +427,66 @@ mod tests {
         for response in invalid {
             assert!(decode_response(&encode(&response).unwrap()).is_err());
         }
+    }
+
+    #[test]
+    fn window_sizes_round_trip_and_legacy_peers_stay_readable() {
+        let mut window = info("x11-window/1", "Editor", "foot");
+        window.width = 800;
+        window.height = 600;
+        window.sizes = vec![(800, 600), (1920, 1080)];
+        let response = Response {
+            request_id: 1,
+            ok: true,
+            windows: vec![window],
+            ..Default::default()
+        };
+        let decoded = decode_response(&encode(&response).unwrap()).unwrap();
+        assert_eq!(decoded.windows[0].width, 800);
+        assert_eq!(decoded.windows[0].height, 600);
+        assert_eq!(decoded.windows[0].sizes, vec![(800, 600), (1920, 1080)]);
+
+        // An older peer sends no size fields at all; that must still decode.
+        let legacy = [
+            MAGIC,
+            br#"{"request_id":1,"ok":true,"windows":[{"id":"w","title":"t","application":"a","focused":false}]}"#,
+        ]
+        .concat();
+        let decoded = decode_response(&legacy).unwrap();
+        assert_eq!(decoded.windows[0].width, 0);
+        assert_eq!(decoded.windows[0].height, 0);
+        assert!(decoded.windows[0].sizes.is_empty());
+    }
+
+    #[test]
+    fn out_of_range_window_sizes_are_rejected() {
+        let sized = |width: u32, height: u32, sizes: Vec<(u32, u32)>| {
+            let mut window = info("id", "title", "app");
+            window.width = width;
+            window.height = height;
+            window.sizes = sizes;
+            Response {
+                request_id: 1,
+                ok: true,
+                windows: vec![window],
+                ..Default::default()
+            }
+        };
+        for response in [
+            sized(MAX_WINDOW_EDGE + 1, 600, Vec::new()),
+            sized(800, MAX_WINDOW_EDGE + 1, Vec::new()),
+            sized(800, 600, vec![(MIN_WINDOW_EDGE - 1, 600)]),
+            sized(800, 600, vec![(800, MAX_WINDOW_EDGE + 1)]),
+            sized(
+                800,
+                600,
+                (0..=MAX_WINDOW_SIZES)
+                    .map(|_| (800, 600))
+                    .collect::<Vec<_>>(),
+            ),
+        ] {
+            assert!(decode_response(&encode(&response).unwrap()).is_err());
+        }
+        assert!(decode_response(&encode(&sized(0, 0, Vec::new())).unwrap()).is_ok());
     }
 }

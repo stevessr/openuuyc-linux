@@ -12,6 +12,18 @@
 5. 被控端断开/撤销许可/卸载拓展，已打开的远控端不能再查询或聚焦窗口。
 6. 断开连接，主控此前缓存的列表应清除。未配 `NIRI_SOCKET` 的 Linux 会话应
    返回“不在 niri 会话”而非默默控制 XWayland 窗口。
+7. 点某个窗口的「尺寸」，菜单应列出该窗口所在输出的分辨率（旋转输出上是旋转
+   后的宽高）加窗口当前尺寸。选一个不同尺寸，窗口应立即变成该大小，列表里的
+   当前尺寸跟着变；被观看的窗口源在 1 秒内以新分辨率上报。
+8. 对全屏/最大化或固定尺寸的窗口选尺寸，应显示错误回执并保留窗口行，不能
+   显示成功或清空列表。
+
+## Linux / X11
+
+1. 在 Xorg 会话中打开两个普通顶层窗口（例如 xterm 与 xmessage），主控
+   「高级设置 → 远端窗口」应列出它们；选择应切换焦点。
+2. 用「尺寸」把窗口改成清单里的一个分辨率。窗口管理器支持 EWMH 时应一次成功；
+   不支持时会退回直接改客户区。改完全屏/最大化窗口应报错而不是假成功。
 
 ## Windows
 
@@ -24,7 +36,11 @@
 ## 自动化
 
 - `cargo test --locked --lib window_control` 测试协议编解码、非法动作、缺失
-  权限与 niri 列表解析（不需要真实 niri）。
+  权限、尺寸范围与旧版对端兼容（不需要真实 niri）。
+- 真实桌面回归（需要 niri 会话，会临时打开并关闭一个 kitty 窗口）：
+  `cargo test --lib platform::linux::window_control::tests::niri_resize -- --ignored --nocapture`。
+- 真实桌面回归（需要 X11 显示与一个已映射窗口）：
+  `DISPLAY=:99 env -u WAYLAND_DISPLAY -u NIRI_SOCKET cargo test --lib platform::linux::window_control::tests::x11_resize -- --ignored --nocapture`。
 - `cargo test --locked --lib stream_control::window_extension` 覆盖请求拒绝、超时清缓存、忽略迟到回执、并发断线清理待发命令；且 CONTROL 关闭时即使 TEXT 仍开也不再
   发送新命令。
 - PR 的 Linux deb 工作流覆盖 Linux 构建，Windows 专项工作流执行

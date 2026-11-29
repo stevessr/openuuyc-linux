@@ -8,15 +8,24 @@
 ## 现阶段提供
 
 - 被控端：**Windows** 枚举当前桌面会话可见的顶层窗口，尝试使用
-  `SetForegroundWindow` 激活所选窗口。Windows 前台锁定规则可能拒绝激活。
+  `SetForegroundWindow` 激活所选窗口。Windows 前台锁定规则可能拒绝激活；
+  Windows 被控暂不支持调整窗口大小。
 - 被控端：**niri / Wayland** 通过同一桌面用户的 `NIRI_SOCKET` 与 niri IPC
-  通信，执行 `Windows` 查询和 `Action.FocusWindow`；使用 niri 稳定窗口 ID
-  而非 XWayland 句柄。
-- 主控端：播放窗口 → 设置 → 高级设置 → **远端窗口**，刷新并选择窗口。
-  原有屏幕采集和鼠标/键盘注入仍然用于观看和操作激活后的窗口。
+  通信，执行 `Windows` 查询、`Action.FocusWindow` 和
+  `Action.SetWindowWidth`/`SetWindowHeight`；使用 niri 稳定窗口 ID
+  而非 XWayland 句柄。尺寸按窗口所在输出的缩放从物理像素换算成逻辑像素。
+- 被控端：**X11** 复用窗口级采集的同一份顶层窗口枚举（排除 OpenUUYC 自己的
+  窗口与过小/不可见窗口），用 EWMH `_NET_ACTIVE_WINDOW` 聚焦，
+  `_NET_MOVERESIZE_WINDOW` 改尺寸；窗口管理器不认 EWMH 或把宽高当成窗口框时
+  退回只改客户区的 `ConfigureWindow`，两次都按实际几何确认。
+- 主控端：播放窗口 → 设置 → 高级设置 → **远端窗口**，刷新并选择窗口。每个
+  窗口带一个「尺寸」菜单，选项是被控端所在显示器的分辨率清单（外加窗口当前
+  尺寸）；点窗口本身仍然只切到前台。原有屏幕采集和鼠标/键盘注入仍然用于观看
+  和操作激活后的窗口。
 - 限制：**还不是独立单窗口视频流，也没有按窗口隔离输入**；窗口可能遮挡其他内容，
-  显示器切换仍按 UU 的 screen-id 工作。GNOME/KDE Wayland 和 X11 的本机窗口
-  枚举暂未实现。PICO 官方/原生客户端暂未加入此私有扩展。
+  显示器切换仍按 UU 的 screen-id 工作。GNOME/KDE Wayland 和 Hyprland 等非 niri
+  的原生 Wayland 窗口暂不能枚举（XWayland 窗口仍可）。PICO 官方/原生客户端
+  暂未加入此私有扩展。
 
 ## 推荐：使用已安装程序的跨平台命令
 
@@ -56,10 +65,33 @@ powershell -ExecutionPolicy Bypass -File extensions/window-control/install-windo
 CONTROL 与 TEXT 通道均打开。撤销标志后下一次窗口请求会即时拒绝；命令拒绝、5 秒超时及
 TEXT/CONTROL 通道断开都会清空主控端缓存。
 
+## 调整窗口大小
+
+列表响应里的每个窗口新增三项（旧版本对端不发送时字段缺省，主控隐藏尺寸菜单）：
+
+- `width`/`height`：被控端当前客户区大小（X11 为 X 像素，niri 为逻辑像素
+  乘以窗口所在输出的缩放，与窗口源采集分辨率一致）。
+- `sizes`：主控可以请求的尺寸清单，取窗口所在显示器的分辨率（与显示器显示
+  设置同一份预设，最多 64 项、单边 32..16384），再并上窗口当前尺寸；菜单按
+  数值排序。
+
+主控发送 `action = "resize"`、`window_id` 和 `size = [width, height]`。
+被控端只接受当前清单里的窗口 ID，改完后重新枚举窗口，把**实际**尺寸放进成功
+回执的 `windows` 里；窗口管理器/客户端拒绝时返回 `ok = false` 和错误文本，
+不伪造成功。主控收到成功回执后请求一次官方 SimpleAction 22，让屏幕目录里的
+窗口源分辨率立即跟上，而不是等被控端 1 秒定时刷新。
+
+X11 先发 EWMH `_NET_MOVERESIZE_WINDOW`（StaticGravity，只带宽度/高度标志），
+再按实际几何确认；窗口管理器把宽高当成窗口框或完全不认这条消息时退回
+`ConfigureWindow` 只改客户区。niri 发 `SetWindowWidth`/`SetWindowHeight`
+的 `SetFixed`，再轮询实际尺寸。两边最终没达到目标都明确报错，并带上当前尺寸。
+
 ## 安全边界
 
-- 默认关闭；列表/聚焦操作均在被控主机上检查启用状态和现有会话输入许可。
-- 拒绝未识别 action、越界/伪造 ID、失效窗口；请求/响应最大 128 KiB、最多 64 个窗口，ID 最长 40 字节，标题/应用名分别最多 160/96 个 Unicode 字符，错误文本最多 240 字符。
+- 默认关闭；列表/聚焦/调整大小操作均在被控主机上检查启用状态和现有会话输入许可。
+- 拒绝未识别 action、越界/伪造 ID、失效窗口；调整大小只接受当前清单里的窗口 ID
+  和 32..16384 的边长。请求/响应最大 128 KiB、最多 64 个窗口，ID 最长 40 字节，
+  标题/应用名分别最多 160/96 个 Unicode 字符，错误文本最多 240 字符。
 - niri IPC 不使用 shell，不执行远端传入的命令；Windows 不提升进程权限，不进行
   注入、模拟 Secure Desktop 或绕过操作系统的前台限制。
 - **这不是按窗口隔离的安全沙箱**：已有桌面键鼠控制权限仍可以操作其他程序。

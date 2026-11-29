@@ -1061,6 +1061,11 @@ crate::ui::controls::observe_notice(ui.ctx(), "clipboard-error", "剪贴板同�
                         if ui.button("刷新远端窗口").clicked() {
                             state.local_error = handle.request_remote_windows().err().map(|e| e.to_string());
                         }
+                        ui.add(egui::Label::new(
+                            RichText::new("点窗口切到前台；「尺寸」用被控端屏幕支持的分辨率调整窗口大小")
+                                .size(crate::ui::theme::TINY)
+                                .color(MUTED),
+                        ).wrap());
                         if windows.pending {
                             ui.label(RichText::new("等待远端窗口列表或操作回执…").color(MUTED));
                         }
@@ -1080,12 +1085,76 @@ crate::ui::controls::observe_notice(ui.ctx(), "clipboard-error", "剪贴板同�
                                     let label = if window.focused {
                                         format!("● {label}")
                                     } else { label };
-                                    if ui.add_enabled(!windows.pending, egui::Button::new(label))
-                                        .on_hover_text(&window.id).clicked()
-                                    {
-                                        state.local_error = handle.focus_remote_window(&window.id)
-                                            .err().map(|e| e.to_string());
-                                    }
+                                    let size = (window.width > 0 && window.height > 0)
+                                        .then(|| format!("{} × {}", window.width, window.height));
+                                    ui.push_id(&window.id, |ui| {
+                                        ui.horizontal(|ui| {
+                                            let focus_width = (ui.available_width() - 140.0).max(120.0);
+                                            let focus = ui
+                                                .add_enabled_ui(!windows.pending, |ui| {
+                                                    ui.add_sized(
+                                                        [focus_width, ROW_HEIGHT],
+                                                        egui::Button::new(label).truncate(),
+                                                    )
+                                                })
+                                                .inner
+                                                .on_hover_text(&window.id);
+                                            if focus.clicked() {
+                                                state.local_error = handle
+                                                    .focus_remote_window(&window.id)
+                                                    .err()
+                                                    .map(|e| e.to_string());
+                                            }
+                                            if let Some(size) = size {
+                                                ui.label(RichText::new(size).size(crate::ui::theme::TINY).color(MUTED));
+                                            }
+                                            let sizes = ui.add_enabled(
+                                                !windows.pending && !window.sizes.is_empty(),
+                                                egui::Button::new("尺寸"),
+                                            );
+                                            if window.sizes.is_empty() {
+                                                sizes.on_disabled_hover_text("远端没有提供可调整的尺寸");
+                                            } else {
+                                                egui::Popup::menu(&sizes)
+                                                    .width(WIDTH)
+                                                    .show(|ui| {
+                                                        menu_style(ui);
+                                                        egui::ScrollArea::vertical()
+                                                            .id_salt((
+                                                                "private-remote-window-sizes",
+                                                                &window.id,
+                                                            ))
+                                                            .max_height(320.0)
+                                                            .show(ui, |ui| {
+                                                                for &(width, height) in &window.sizes {
+                                                                    let selected =
+                                                                        (width, height) == (window.width, window.height);
+                                                                    if menu_row(
+                                                                        ui,
+                                                                        &format!("{width} × {height}"),
+                                                                        "",
+                                                                        Some(selected),
+                                                                        true,
+                                                                        false,
+                                                                    )
+                                                                    .clicked()
+                                                                    {
+                                                                        state.local_error = handle
+                                                                            .resize_remote_window(
+                                                                                &window.id,
+                                                                                width,
+                                                                                height,
+                                                                            )
+                                                                            .err()
+                                                                            .map(|e| e.to_string());
+                                                                        ui.close();
+                                                                    }
+                                                                }
+                                                            });
+                                                    });
+                                            }
+                                        });
+                                    });
                                 }
                                 if windows.windows.is_empty() && !windows.pending && windows.error.is_none() {
                                     ui.label(RichText::new("暂无窗口。点击刷新以请求远端列表。").color(MUTED));

@@ -46,12 +46,21 @@ impl State {
         }
         self.pending = None;
         if reply.ok {
-            if action == "list" {
+            // A list reply always replaces the inventory, including an empty
+            // one. A resize reply carries the inventory the peer sees after the
+            // window manager applied (or refused) the size; an older peer sends
+            // no windows, and then the cached rows stay as they are.
+            if action == "list" || (action == "resize" && !reply.windows.is_empty()) {
                 self.windows = reply.windows;
             }
             self.error = None;
         } else {
-            self.windows.clear();
+            // A refused size does not revoke the extension; keep the rows so the
+            // user can pick another size. A refused list/focus is a permission
+            // or availability failure, so its cached inventory must go.
+            if action != "resize" {
+                self.windows.clear();
+            }
             self.error = reply.error.or_else(|| Some("远端拒绝了窗口命令".into()));
         }
         true
@@ -94,7 +103,6 @@ impl StreamControlHandle {
     ///
     /// 只本地列表里的窗口才发，尺寸在可体现范围内；真正能改多大
     /// 由被控端窗口管理器与客户端自己决定，它可以拒绝。
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub(crate) fn resize_remote_window(&self, id: &str, width: u32, height: u32) -> Result<()> {
         {
             let mut state = lock(&self.window_extension);
@@ -152,8 +160,25 @@ impl StreamControlHandle {
             return Ok(false);
         }
         let reply = window_control::decode_response(bytes)?;
-        let mut state = lock(&self.window_extension);
-        state.apply_reply(reply, Instant::now());
+        let resized = {
+            let mut state = lock(&self.window_extension);
+            // Take the action before apply_reply clears the pending entry.
+            let resized = state
+                .pending
+                .as_ref()
+                .is_some_and(|(_, action, _)| *action == "resize");
+            (state.apply_reply(reply, Instant::now()), resized)
+        };
+        // A resized window source has a new resolution. Ask the host for a
+        // catalog refresh so the screen list and the video track follow it now,
+        // instead of waiting for the host's one-second timer. This must run
+        // after the extension lock is released: sending takes the shared lock,
+        // and the send path takes these two locks in the opposite order.
+        if resized.0 && resized.1 {
+            if let Err(error) = self.request_screen_refresh() {
+                tracing::debug!(%error, "screen refresh after window resize failed");
+            }
+        }
         Ok(true)
     }
 
@@ -177,6 +202,7 @@ mod tests {
                 title: "Editor".into(),
                 application: "foot".into(),
                 focused: true,
+                ..Default::default()
             }],
             ..Default::default()
         }
@@ -202,6 +228,48 @@ mod tests {
     }
 
     #[test]
+    fn resize_reply_updates_the_real_size_and_a_refusal_keeps_the_rows() {
+        let mut state = seeded_state("resize");
+        let applied = state.apply_reply(
+            window_control::Response {
+                request_id: 2,
+                ok: true,
+                windows: vec![WindowInfo {
+                    id: "niri:42".into(),
+                    title: "Editor".into(),
+                    application: "foot".into(),
+                    focused: true,
+                    width: 1280,
+                    height: 720,
+                    sizes: vec![(1280, 720), (2560, 1600)],
+                }],
+                ..Default::default()
+            },
+            Instant::now(),
+        );
+        assert!(applied);
+        assert_eq!(state.windows[0].width, 1280);
+        assert_eq!(state.windows[0].height, 720);
+        assert_eq!(state.windows[0].sizes, vec![(1280, 720), (2560, 1600)]);
+
+        // The window manager refused the size: this is not a permission loss,
+        // so the rows survive and the user can choose another preset.
+        let mut state = seeded_state("resize");
+        let applied = state.apply_reply(
+            window_control::Response {
+                request_id: 2,
+                ok: false,
+                error: Some("window manager refused".into()),
+                ..Default::default()
+            },
+            Instant::now(),
+        );
+        assert!(applied);
+        assert_eq!(state.windows.len(), 1);
+        assert_eq!(state.error.as_deref(), Some("window manager refused"));
+    }
+
+    #[test]
     fn timeout_discards_inventory_and_ignores_late_reply() {
         let mut state = seeded_state("list");
         let timed_out_at =
@@ -220,6 +288,7 @@ mod tests {
                     title: "Late reply".into(),
                     application: "foot".into(),
                     focused: false,
+                    ..Default::default()
                 }],
                 ..Default::default()
             },

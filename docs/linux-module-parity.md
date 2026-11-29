@@ -126,6 +126,29 @@ GetImage），窗口作为普通 `Screen` 条目（identity `x11-window/<XID>`�
 边界：只做展示/分组，不是第二台真实设备，也不建立独立账号设备或独立会话；
 官方 UU 主控不会显示这个分组。
 
+### 私有窗口拓展：聚焦与调整大小
+
+`features/window_control.rs` 的私有协议在 `list`/`focus` 之外新增 `resize`。
+列表响应每个窗口带 `width`/`height`（被控端当前客户区）和 `sizes`（窗口所在
+显示器的分辨率预设，最多 64 项，单边 32..16384）。主控在「高级设置 → 远端窗口」
+的「尺寸」菜单里选一个预设，发 `resize` + 窗口 ID + 尺寸。
+
+被控端（`platform/linux/window_control.rs`）：
+
+- niri：`Windows`/`Workspaces`/`Outputs` 一次连接取回，按窗口所在输出的
+  `scale` 把物理预设换算成逻辑像素，发 `SetWindowWidth`/`SetWindowHeight` 的
+  `SetFixed`；之后轮询 `layout.window_size`，实际尺寸与目标差超过 2 px 就报错。
+- X11：复用 `capture::x11_window` 的顶层窗口枚举；先发 EWMH
+  `_NET_MOVERESIZE_WINDOW`（StaticGravity，只带宽/高标志），按实际几何确认，
+  窗口管理器不认或把宽高当窗口框时退回只改客户区的 `ConfigureWindow`，再确认；
+  仍不一致就报错并带上当前尺寸。
+- 非 niri 的 Wayland 合成器没有窗口枚举接口，明确报错，不把 XWayland 的部分
+  清单当成整个桌面。
+
+成功回执带回重新枚举后的窗口尺寸；主控收到后请求一次官方 SimpleAction 22，
+让窗口源在屏幕目录里的分辨率立即跟上（不必等 1 秒定时刷新）。窗口管理器或
+客户端拒绝时返回 `ok = false`，主控保留列表并显示错误。
+
 ## 窗口级取流（Wayland）
 
 Wayland 侧新增 `capture/wlr_window.rs`：绑定 `ext_foreign_toplevel_list_v1`

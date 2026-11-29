@@ -318,14 +318,43 @@ pub(crate) fn knows(id: i32) -> bool {
 /// 而不是直接 ConfigureWindow 把客户区和窗口管理器装饰拆对。没有 EWMH 支持
 /// 的窗口管理器不认这条消息，调用方可以退回直接改。
 const NET_MOVERESIZE_WINDOW: &str = "_NET_MOVERESIZE_WINDOW";
+const NET_ACTIVE_WINDOW: &str = "_NET_ACTIVE_WINDOW";
+/// WM_SIZE_HINTS 的 StaticGravity：客户区左上角不动，只改尺寸。
+const STATIC_GRAVITY: u32 = 10;
+/// EWMH 的源指示：1 = 应用发起。
+const SOURCE_APPLICATION: u32 = 1;
+/// _NET_MOVERESIZE_WINDOW 的 data.l[0] 标志位：第 8..11 位是 X/Y/宽/高，
+/// 也就是 0x100/0x200/0x400/0x800；只请求宽高，不要顺手把窗口挪到别处。
+const EWMH_WIDTH: u32 = 0x400;
+const EWMH_HEIGHT: u32 = 0x800;
+/// 改尺寸之后等窗口管理器/客户端提交新几何的时间。窗口管理器可能只接受
+/// 自己的网格，所以要按实际结果判断，而不是假定请求成功。
+const RESIZE_SETTLE: Duration = Duration::from_millis(50);
+const RESIZE_POLLS: usize = 6;
 
-/// 请求把窗口客户区改成 width x height（位置不动）。这是私有窗口拓展的
-/// 窗口级"分辨率"：真正生效要等客户端重绘，调用方按 [`refresh`] 重新取尺寸。
-/// 只有 X11 窗口能这样做；Wayland 会话下 [`connect`] 已经会失败。
-pub(crate) fn resize(id: i32, width: u32, height: u32) -> Result<()> {
-    let xid = *lock(reverse())
-        .get(&id)
-        .context("该窗口源已不在目录里")?;
+fn wait_for_size(
+    connection: &RustConnection,
+    root: Window,
+    window: Window,
+    width: u32,
+    height: u32,
+) -> bool {
+    for _ in 0..RESIZE_POLLS {
+        std::thread::sleep(RESIZE_SETTLE);
+        if let Ok((_, _, actual_width, actual_height)) = geometry(connection, root, window)
+            && (actual_width, actual_height) == (width, height)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// 按 X 窗口 ID 改客户区尺寸。先走 EWMH，让窗口管理器应用它自己的约束；
+/// 窗口管理器把 EWMH 的宽高当窗口框（含装饰）时客户区会差一圈，或者它根本
+/// 不认这条消息，于是再直接 ConfigureWindow 一次。两次都按实际几何确认，
+/// 最终没到目标尺寸就明确报错，不假装成功。
+pub(crate) fn resize_xid(xid: u32, width: u32, height: u32) -> Result<()> {
     let (connection, index) = connect()?;
     let root = connection
         .setup()
@@ -334,31 +363,90 @@ pub(crate) fn resize(id: i32, width: u32, height: u32) -> Result<()> {
         .context("X11 缺少根窗口")?
         .root;
     let window = Window::from(xid);
-    let (left, top, ..) = geometry(&connection, root, window)?;
-    // 先试 EWMH 的 moveresize：窗口管理器按它自己的约束去改，客户端不会被
-    // 装饰边界搞错。标志位 0x100 = 宽度、0x200 = 高度、源指示 1 = 程序发起。
-    let atom = intern_atom(&connection, NET_MOVERESIZE_WINDOW);
-    if let Some(atom) = atom {
-        let data: [u32; 5] = [0x100 | 0x200 | (1 << 12), 0, 0, width, height];
-        let event = xproto::ClientMessageEvent::new(32, window, atom, data);
-        connection.send_event(
-            false,
-            root,
-            xproto::EventMask::SUBSTRUCTURE_REDIRECT | xproto::EventMask::SUBSTRUCTURE_NOTIFY,
-            event,
-        )?;
-        connection.flush()?;
+    let (_, _, before_width, before_height) = geometry(&connection, root, window)?;
+    if (before_width, before_height) == (width, height) {
         return Ok(());
     }
-    // 没有 EWMH：退回直接 ConfigureWindow，位置不动只改尺寸。
+    // 先试 EWMH 的 moveresize：标志位 0x400 = 宽、0x800 = 高、源指示 1 =
+    // 程序发起；StaticGravity 让客户区左上角保持不动。
+    if let Some(atom) = intern_atom(&connection, NET_MOVERESIZE_WINDOW) {
+        let data: [u32; 5] = [
+            STATIC_GRAVITY | EWMH_WIDTH | EWMH_HEIGHT | (SOURCE_APPLICATION << 12),
+            0,
+            0,
+            width,
+            height,
+        ];
+        let event = xproto::ClientMessageEvent::new(32, window, atom, data);
+        connection
+            .send_event(
+                false,
+                root,
+                xproto::EventMask::SUBSTRUCTURE_REDIRECT | xproto::EventMask::SUBSTRUCTURE_NOTIFY,
+                event,
+            )?
+            .check()?;
+        connection.flush()?;
+        if wait_for_size(&connection, root, window, width, height) {
+            return Ok(());
+        }
+    }
+    // 退回直接 ConfigureWindow：只改尺寸，位置不动。
     let values = ConfigureWindowAux::new()
-        .x(i32::from(left))
-        .y(i32::from(top))
         .width(u32::from(width))
         .height(u32::from(height));
     connection.configure_window(window, &values)?.check()?;
     connection.flush()?;
+    if wait_for_size(&connection, root, window, width, height) {
+        return Ok(());
+    }
+    let (_, _, actual_width, actual_height) = geometry(&connection, root, window)?;
+    bail!("窗口管理器没有接受该尺寸（当前 {actual_width} × {actual_height}）")
+}
+
+/// 把窗口切到前台：EWMH 的 _NET_ACTIVE_WINDOW，再加一次 X 焦点兜底。窗口
+/// 管理器可以拒绝激活（焦点窃取策略），这里不绕过它。
+pub(crate) fn focus_xid(xid: u32) -> Result<()> {
+    let (connection, index) = connect()?;
+    let root = connection
+        .setup()
+        .roots
+        .get(index)
+        .context("X11 缺少根窗口")?
+        .root;
+    let window = Window::from(xid);
+    let attributes = connection
+        .get_window_attributes(window)?
+        .reply()
+        .map_err(|_| SourceGone)?;
+    ensure!(
+        attributes.map_state == xproto::MapState::VIEWABLE,
+        "窗口当前不可见"
+    );
+    if let Some(atom) = intern_atom(&connection, NET_ACTIVE_WINDOW) {
+        let data: [u32; 5] = [SOURCE_APPLICATION, x11rb::CURRENT_TIME, 0, 0, 0];
+        let event = xproto::ClientMessageEvent::new(32, window, atom, data);
+        connection
+            .send_event(
+                false,
+                root,
+                xproto::EventMask::SUBSTRUCTURE_REDIRECT | xproto::EventMask::SUBSTRUCTURE_NOTIFY,
+                event,
+            )?
+            .check()?;
+    }
+    connection
+        .set_input_focus(xproto::InputFocus::PARENT, window, x11rb::CURRENT_TIME)?
+        .check()?;
+    connection.flush()?;
     Ok(())
+}
+
+/// 当前有 X 焦点的窗口；枚举时用来标出 focused 行。
+pub(crate) fn focused_xid() -> Option<u32> {
+    let (connection, _) = connect().ok()?;
+    let reply = connection.get_input_focus().ok()?.reply().ok()?;
+    Some(reply.focus)
 }
 
 /// 窗口源当前在桌面上的矩形（输入注入换算用）；非窗口 ID 返回 None。
