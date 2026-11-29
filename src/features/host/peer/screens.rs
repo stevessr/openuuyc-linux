@@ -706,6 +706,23 @@ impl Screens {
         let selected = self.reports.current.load(Ordering::Acquire);
         let mut fatal = false;
         for index in 0..self.slots.len() {
+            // Clone the fresh row out of the catalog first: the lock must be
+            // released before the restart below awaits anything.
+            let resized = {
+                let catalog = lock(&self.reports.catalog);
+                window_source_resize(self.slots[index].screen.as_ref(), &catalog)
+            };
+            if let Some(screen) = resized {
+                let config = *lock(&self.slots[index].config);
+                tracing::info!(
+                    screen = screen.id,
+                    width = screen.width,
+                    height = screen.height,
+                    "window source changed size; restarting its capture"
+                );
+                self.start_at(index, screen, config).await?;
+                continue;
+            }
             let disappeared = self.slots[index].screen.as_ref().is_some_and(|screen| {
                 !lock(&self.reports.catalog).iter().any(|info| {
                     info.screen.id == screen.id
@@ -789,5 +806,94 @@ impl Drop for Screens {
             }
             slot.transport.pause();
         }
+    }
+}
+
+/// The fresh size of a window source whose window has been resized since the
+/// capture started, or None when the running capture still matches the catalog.
+///
+/// A window source reports the client-area size of the window it owns, and the
+/// client can change that size at any moment: the user drags an edge locally,
+/// or an application switches document, page size or fullscreen state. A monitor
+/// can change size too, but that goes through the display-topology confirmation
+/// path, which owns the mode and DPI choice; silently restarting it here would
+/// skip the confirmation and fight the user's setting. So only window sources
+/// are followed, and only when their identity still matches the catalog row.
+fn window_source_resize(
+    screen: Option<&capture::Screen>,
+    catalog: &[ScreenInfo],
+) -> Option<capture::Screen> {
+    let screen = screen.filter(|screen| screen.is_window_source())?;
+    catalog
+        .iter()
+        .find(|info| {
+            info.screen.id == screen.id
+                && info.screen.identity == screen.identity
+                && (info.screen.width, info.screen.height) != (screen.width, screen.height)
+        })
+        .map(|info| info.screen.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source(identity: &str, width: u32, height: u32) -> capture::Screen {
+        capture::Screen {
+            id: 7,
+            device_name: "win-1".into(),
+            display_name: "Editor".into(),
+            width,
+            height,
+            left: 0,
+            top: 0,
+            primary: false,
+            fps: 60,
+            dpi_scale: None,
+            hdr: false,
+            adapter: 0,
+            render_adapter: None,
+            identity: Some(identity.into()),
+        }
+    }
+
+    fn row(identity: &str, width: u32, height: u32) -> ScreenInfo {
+        let screen = source(identity, width, height);
+        ScreenInfo {
+            initial: screen.clone(),
+            screen,
+            target: None,
+            kind: 0,
+            resolution_type: 1,
+        }
+    }
+
+    #[test]
+    fn a_resized_window_source_restarts_its_capture() {
+        let slot = source("x11-window/42", 800, 600);
+        let catalog = [row("x11-window/42", 1280, 720)];
+        let fresh = window_source_resize(Some(&slot), &catalog).expect("followed");
+        assert_eq!((fresh.width, fresh.height), (1280, 720));
+    }
+
+    #[test]
+    fn an_unchanged_window_source_keeps_its_capture() {
+        let slot = source("x11-window/42", 800, 600);
+        let catalog = [row("x11-window/42", 800, 600)];
+        assert!(window_source_resize(Some(&slot), &catalog).is_none());
+    }
+
+    #[test]
+    fn a_monitor_change_is_left_to_the_topology_confirmation() {
+        let slot = source("x11/DP-1", 1920, 1080);
+        let catalog = [row("x11/DP-1", 2560, 1440)];
+        assert!(window_source_resize(Some(&slot), &catalog).is_none());
+    }
+
+    #[test]
+    fn a_reused_screen_id_with_another_window_is_not_followed() {
+        let slot = source("x11-window/42", 800, 600);
+        let catalog = [row("x11-window/43", 1280, 720)];
+        assert!(window_source_resize(Some(&slot), &catalog).is_none());
     }
 }
