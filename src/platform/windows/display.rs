@@ -163,6 +163,23 @@ pub fn detect_local_display() -> Result<LocalDisplayInfo> {
     })
 }
 
+pub(crate) fn diagnostic_display() -> Option<crate::platform::DiagnosticDisplay> {
+    use crate::platform::{DiagnosticDisplay, diagnostic_refresh_hz, select_diagnostic_display};
+    select_diagnostic_display(active_displays().ok()?.into_iter().map(|display| {
+        DiagnosticDisplay {
+            name: if display.friendly_name.is_empty() {
+                display.name
+            } else {
+                display.friendly_name
+            },
+            width: display.width,
+            height: display.height,
+            refresh_hz: diagnostic_refresh_hz(display.frequency),
+            primary: display.is_primary,
+        }
+    }))
+}
+
 /// Windows has no separate compositor layout: the desktop a pointer moves in
 /// is what `EnumDisplayMonitors` already describes, so there is nothing to add
 /// to the rectangles the host aims with.

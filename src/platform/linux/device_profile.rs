@@ -238,32 +238,8 @@ fn primary_mac() -> Result<String> {
 }
 
 fn primary_screen() -> Option<String> {
-    // Prefer RandR: it uses the same active-output inventory as the host's
-    // display controls. Some Wayland/Xwayland sessions do not expose RandR,
-    // though, while the OS display enumerator can still report the desktop.
-    let from_randr = || {
-        let monitors = super::display::topology::Topology::query(true)
-            .ok()?
-            .monitors();
-        let monitor = monitors
-            .iter()
-            .find(|monitor| monitor.primary)
-            .or_else(|| monitors.first())?;
-        (monitor.width > 0 && monitor.height > 0)
-            .then(|| format!("{}x{}", monitor.width, monitor.height))
-    };
-    from_randr().or_else(|| {
-        let displays = display_info::DisplayInfo::all().ok()?;
-        let display = displays
-            .iter()
-            .find(|display| display.is_primary && display.width > 0 && display.height > 0)
-            .or_else(|| {
-                displays
-                    .iter()
-                    .find(|display| display.width > 0 && display.height > 0)
-            })?;
-        Some(format!("{}x{}", display.width, display.height))
-    })
+    let display = super::display::diagnostic_display()?;
+    Some(format!("{}x{}", display.width, display.height))
 }
 
 #[derive(Clone, PartialEq, Eq)]

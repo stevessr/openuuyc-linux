@@ -64,6 +64,35 @@ pub fn detect_local_display() -> Result<LocalDisplayInfo> {
     })
 }
 
+/// Read the output indicated as primary by RandR (including XWayland when
+/// available). Without a primary flag, pick a stable connector and report it
+/// as a reference output, not as the primary.
+pub(crate) fn diagnostic_display() -> Option<crate::platform::DiagnosticDisplay> {
+    use crate::platform::{DiagnosticDisplay, diagnostic_refresh_hz, select_diagnostic_display};
+    let randr = topology::Topology::query(true).ok().and_then(|topology| {
+        select_diagnostic_display(topology.monitors().into_iter().map(|monitor| {
+            DiagnosticDisplay {
+                name: monitor.name,
+                width: monitor.width,
+                height: monitor.height,
+                refresh_hz: monitor.hz.filter(|&hz| hz > 0),
+                primary: monitor.primary,
+            }
+        }))
+    });
+    randr.or_else(|| {
+        select_diagnostic_display(DisplayInfo::all().ok()?.into_iter().map(|display| {
+            DiagnosticDisplay {
+                name: display.name,
+                width: display.width,
+                height: display.height,
+                refresh_hz: diagnostic_refresh_hz(f64::from(display.frequency)),
+                primary: display.is_primary,
+            }
+        }))
+    })
+}
+
 /// Current active display dimensions offered by the UU controller. This is
 /// neither a list of supported physical modes nor a request to change one.
 pub(crate) fn local_display_dimensions() -> Vec<(u32, u32)> {

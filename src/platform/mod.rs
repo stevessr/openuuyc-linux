@@ -39,6 +39,94 @@ pub(crate) struct Foreground {
     pub command: String,
 }
 
+/// A desktop output's current mode. Keep all three mode fields on the same output.
+#[derive(Debug)]
+pub(crate) struct DiagnosticDisplay {
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub refresh_hz: Option<u32>,
+    pub primary: bool,
+}
+
+pub(crate) fn select_diagnostic_display(
+    displays: impl IntoIterator<Item = DiagnosticDisplay>,
+) -> Option<DiagnosticDisplay> {
+    displays
+        .into_iter()
+        .filter(|display| display.width > 0 && display.height > 0)
+        .min_by(|a, b| {
+            b.primary
+                .cmp(&a.primary)
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| {
+                    (a.width, a.height, a.refresh_hz).cmp(&(b.width, b.height, b.refresh_hz))
+                })
+        })
+}
+
+pub(crate) fn diagnostic_refresh_hz(frequency: f64) -> Option<u32> {
+    let rounded = frequency.round();
+    (frequency.is_finite() && rounded >= 1.0).then_some(rounded as u32)
+}
+
+#[cfg(test)]
+mod diagnostic_display_tests {
+    use super::*;
+
+    fn monitor(name: &str, width: u32, height: u32, hz: u32, primary: bool) -> DiagnosticDisplay {
+        DiagnosticDisplay {
+            name: name.into(),
+            width,
+            height,
+            refresh_hz: Some(hz),
+            primary,
+        }
+    }
+
+    #[test]
+    fn primary_mode_does_not_borrow_a_secondary_refresh_rate() {
+        let selected = select_diagnostic_display([
+            monitor("DP-1", 3840, 2160, 165, false),
+            monitor("eDP-1", 1920, 1200, 60, true),
+        ])
+        .unwrap();
+        assert!(selected.primary);
+        assert_eq!(
+            (selected.width, selected.height, selected.refresh_hz),
+            (1920, 1200, Some(60))
+        );
+    }
+
+    #[test]
+    fn missing_primary_uses_a_stable_reference_connector() {
+        for reversed in [false, true] {
+            let mut displays = [
+                monitor("eDP-1", 2560, 1600, 165, false),
+                monitor("DP-1", 1200, 1920, 60, false),
+                monitor("DP-0", 0, 0, 60, true),
+            ];
+            if reversed {
+                displays.reverse();
+            }
+            let selected = select_diagnostic_display(displays).unwrap();
+            assert_eq!(selected.name, "DP-1");
+            assert!(!selected.primary);
+            assert_eq!(
+                (selected.width, selected.height, selected.refresh_hz),
+                (1200, 1920, Some(60))
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_refresh_is_unknown_not_a_fabricated_rate() {
+        assert_eq!(diagnostic_refresh_hz(f64::NAN), None);
+        assert_eq!(diagnostic_refresh_hz(0.0), None);
+        assert_eq!(diagnostic_refresh_hz(59.94), Some(60));
+    }
+}
+
 /// One output as the compositor lays it out, in the global space it resolves
 /// an absolute pointer position in. X11 and Windows have no such thing: their
 /// display rectangles are already the space a pointer is named in.

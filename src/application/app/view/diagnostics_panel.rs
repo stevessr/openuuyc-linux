@@ -181,14 +181,8 @@ impl DeviceCenterApp {
     }
 
     fn diagnostic_device(&mut self, ui: &mut egui::Ui) {
-        diagnostics_row(
-            ui,
-            "显示器",
-            &format!(
-                "{} × {} · {} Hz",
-                self.local_display.width, self.local_display.height, self.local_display.refresh_hz
-            ),
-        );
+        let (label, value) = self.diagnostics.display_row();
+        diagnostics_row(ui, label, &value);
         for (label, value) in &self.diagnostics.rows {
             diagnostics_row(ui, label, value);
         }

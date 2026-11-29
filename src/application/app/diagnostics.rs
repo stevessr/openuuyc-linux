@@ -10,10 +10,21 @@ use std::sync::{
 
 pub(super) struct LocalDiagnostics {
     pub rows: Vec<(String, String)>,
+    display: DisplayFacts,
     pub graphics: Vec<String>,
     pub probe: Option<Report>,
-    facts: Option<Receiver<Vec<(String, String)>>>,
+    facts: Option<
+        Receiver<(
+            Option<crate::platform::DiagnosticDisplay>,
+            Vec<(String, String)>,
+        )>,
+    >,
     probing: Option<ProbeTask>,
+}
+
+enum DisplayFacts {
+    Loading,
+    Ready(Option<crate::platform::DiagnosticDisplay>),
 }
 
 struct ProbeTask {
@@ -36,10 +47,11 @@ impl LocalDiagnostics {
         let _ = std::thread::Builder::new()
             .name("local-hardware".into())
             .spawn(move || {
-                let _ = tx.send(hardware());
+                let _ = tx.send((crate::platform::display::diagnostic_display(), hardware()));
             });
         Self {
             rows: Vec::new(),
+            display: DisplayFacts::Loading,
             graphics: Vec::new(),
             probe: None,
             facts: Some(rx),
@@ -47,14 +59,38 @@ impl LocalDiagnostics {
         }
     }
 
+    pub fn display_row(&self) -> (&'static str, String) {
+        match &self.display {
+            DisplayFacts::Loading => ("显示器", "正在读取…".into()),
+            DisplayFacts::Ready(None) => ("显示器", "未检测到活动显示器".into()),
+            DisplayFacts::Ready(Some(display)) => {
+                let mut value = format!("{} × {}", display.width, display.height);
+                if let Some(hz) = display.refresh_hz {
+                    value.push_str(&format!(" · {hz} Hz"));
+                }
+                if !display.name.is_empty() {
+                    value.push_str(&format!(" · {}", display.name));
+                }
+                if display.primary {
+                    ("主显示器", value)
+                } else {
+                    value.push_str("（系统未指定主屏）");
+                    ("参考显示器", value)
+                }
+            }
+        }
+    }
+
     pub fn poll(&mut self) {
         if let Some(rx) = &self.facts {
             match rx.try_recv() {
-                Ok(rows) => {
+                Ok((display, rows)) => {
+                    self.display = DisplayFacts::Ready(display);
                     self.rows = rows;
                     self.facts = None;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
+                    self.display = DisplayFacts::Ready(None);
                     self.rows = vec![("硬件信息".into(), "读取失败".into())];
                     self.facts = None;
                 }
@@ -106,7 +142,7 @@ impl LocalDiagnostics {
         }
     }
 
-#[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn busy(&self) -> bool {
         self.probing.is_some()
     }
@@ -115,7 +151,7 @@ impl LocalDiagnostics {
             task.cancel.store(true, Ordering::Release);
         }
     }
-#[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn probe(&mut self, display: LocalDisplayInfo) {
         if self.busy() {
             return;
