@@ -31,6 +31,17 @@ pub(crate) fn screen_states(
                     .as_ref()
                     .map(|t| t.modes.iter().map(|m| (m.width, m.height)).collect())
                     .unwrap_or_default();
+                // A window source has no Target of its own: its presets are the
+                // modes of the monitor it hangs on (windows on the same panel
+                // share the list), plus the size it is right now.
+                if screen.is_window_source() && info.target.is_none() {
+                    sizes = crate::features::host::window_presets::for_window((
+                        screen.left,
+                        screen.top,
+                        screen.width,
+                        screen.height,
+                    ));
+                }
                 sizes.push((screen.width, screen.height));
                 sizes.sort_unstable();
                 sizes.dedup();
