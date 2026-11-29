@@ -157,10 +157,7 @@ async fn run_presence(
                     }
                     Duration::from_millis(500)
                 };
-                let _ = events.send(PresenceEvent::Warning(format!(
-                    "在线房间请求失败：{error:#}；{} ms 后重试",
-                    delay.as_millis()
-                )));
+                report_room_retry(&events, &error, delay);
                 tokio::select! { _ = task_cancel.cancelled() => return Ok(()), _ = tokio::time::sleep(delay) => {} }
                 continue;
             }
@@ -271,12 +268,33 @@ async fn run_presence(
         backoff = true;
         initial_requests = 0;
         if let Err(error) = result {
-            let _ = events.send(PresenceEvent::Warning(format!(
-                "在线房间失联：{error:#}；{} 秒后重建",
-                delay.as_secs()
-            )));
+            report_room_retry(&events, &error, delay);
         }
         tokio::select! { _ = task_cancel.cancelled() => return Ok(()), _ = tokio::time::sleep(delay) => {} }
+    }
+}
+
+/// A room retry is live connection state, not a user action failure. Sending
+/// Warning here leaves a modal open even after the next Online event arrives.
+/// Keep the cause in diagnostics and let every presence observer see recovery.
+fn report_room_retry(events: &Sender<PresenceEvent>, error: &anyhow::Error, delay: Duration) {
+    tracing::warn!(error = %format!("{error:#}"), delay_ms = delay.as_millis(),
+        "device presence room unavailable; rebuilding automatically");
+    let _ = events.send(PresenceEvent::State(PresenceState::Reconnecting));
+}
+
+#[cfg(test)]
+mod retry_notification_tests {
+    use super::*;
+
+    #[test]
+    fn automatic_room_retry_reports_state_instead_of_a_stale_modal() {
+        let (tx, rx) = mpsc::channel();
+        report_room_retry(&tx, &anyhow::anyhow!("connection refused"), Duration::from_secs(3));
+        tx.send(PresenceEvent::State(PresenceState::Online)).unwrap();
+        assert!(matches!(rx.try_recv().unwrap(), PresenceEvent::State(PresenceState::Reconnecting)));
+        assert!(matches!(rx.try_recv().unwrap(), PresenceEvent::State(PresenceState::Online)));
+        assert!(rx.try_recv().is_err());
     }
 }
 
