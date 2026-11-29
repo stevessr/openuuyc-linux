@@ -7,6 +7,21 @@ use keyring::Error;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
+use std::time::Duration;
+
+/// Retries for a settings write that the keyring refused for the moment (locked
+/// or not yet started) rather than for good. The first attempt is immediate so
+/// a healthy store adds no delay; 1 + 2 + 4 s covers a session that unlocks a
+/// moment late.
+const SAVE_RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+];
+
+fn keyring_unavailable(error: &Error) -> bool {
+    matches!(error, Error::PlatformFailure(_) | Error::NoStorageAccess(_))
+}
 
 #[derive(Clone)]
 pub(super) struct Store(Arc<Entry>);
@@ -155,30 +170,48 @@ impl Store {
         terminal_local: bool,
         window_device: bool,
     ) -> Result<()> {
-        encoding.validate()?;
-        audio_quality.validate()?;
-        assistance.validate()?;
-        if let Some(device) = &audio_device {
+        let record = Record {
+            schema: 1,
+            allow_control: allowed,
+            encoding,
+            audio_device,
+            audio_defaults,
+            audio_quality,
+            assistance,
+            clipboard,
+            file_transfer,
+            port_mapping,
+            terminal,
+            terminal_local,
+            remote_power,
+            wol,
+            window_device,
+        };
+        // Validate the exact record about to be written. Only the boolean
+        // switches are normalised: they are coupled, and writing the pair the
+        // writer actually reads back keeps load idempotent.
+        record.encoding.validate()?;
+        record.audio_quality.validate()?;
+        record.assistance.validate()?;
+        if let Some(device) = &record.audio_device {
             device.validate()?;
         }
-        self.0
-            .set_secret(&serde_json::to_vec(&Record {
-                schema: 1,
-                allow_control: allowed,
-                encoding,
-                audio_device,
-                audio_defaults,
-                audio_quality,
-                assistance,
-                clipboard,
-                file_transfer,
-                port_mapping,
-                terminal,
-                terminal_local,
-                remote_power,
-                wol,
-                window_device,
-            })?)
-            .map_err(|_| anyhow::anyhow!("无法保存被控设置"))
+        let bytes = serde_json::to_vec(&record)?;
+        // Losing this write silently would leave the device unable to accept
+        // control after a restart, with the switch still showing "on". A
+        // keyring that is locked or has not started yet answers a moment later.
+        for delay in std::iter::once(None).chain(SAVE_RETRY_DELAYS.map(Some)) {
+            if let Some(delay) = delay {
+                std::thread::sleep(delay);
+            }
+            match self.0.set_secret(&bytes) {
+                Ok(()) => return Ok(()),
+                Err(error) if keyring_unavailable(&error) => continue,
+                Err(error) => {
+                    bail!("无法保存被控设置：{error}");
+                }
+            }
+        }
+        bail!("无法保存被控设置：系统密钥环不可用，请解锁密钥环后重试")
     }
 }
