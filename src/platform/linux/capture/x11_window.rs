@@ -17,7 +17,7 @@ use x11rb::protocol::composite::{self, ConnectionExt as _};
 use x11rb::protocol::shm::ConnectionExt as _;
 use x11rb::protocol::xfixes::ConnectionExt as _;
 use x11rb::protocol::xproto::{
-    self, ConnectionExt as _, Pixmap, Window,
+    self, ConfigureWindowAux, ConnectionExt as _, Pixmap, Window,
 };
 use x11rb::rust_connection::RustConnection;
 
@@ -312,6 +312,53 @@ pub(crate) fn refresh(selected: &Screen) -> Result<Screen> {
 /// 输入注入按 id 找窗口时用它判断这是不是窗口源。
 pub(crate) fn knows(id: i32) -> bool {
     lock(reverse()).contains_key(&id)
+}
+
+/// EWMH 的调整尺寸请求：交给窗口管理器按它自己的网格/最小尺寸约束去改，
+/// 而不是直接 ConfigureWindow 把客户区和窗口管理器装饰拆对。没有 EWMH 支持
+/// 的窗口管理器不认这条消息，调用方可以退回直接改。
+const NET_MOVERESIZE_WINDOW: &str = "_NET_MOVERESIZE_WINDOW";
+
+/// 请求把窗口客户区改成 width x height（位置不动）。这是私有窗口拓展的
+/// 窗口级"分辨率"：真正生效要等客户端重绘，调用方按 [`refresh`] 重新取尺寸。
+/// 只有 X11 窗口能这样做；Wayland 会话下 [`connect`] 已经会失败。
+pub(crate) fn resize(id: i32, width: u32, height: u32) -> Result<()> {
+    let xid = *lock(reverse())
+        .get(&id)
+        .context("该窗口源已不在目录里")?;
+    let (connection, index) = connect()?;
+    let root = connection
+        .setup()
+        .roots
+        .get(index)
+        .context("X11 缺少根窗口")?
+        .root;
+    let window = Window::from(xid);
+    let (left, top, ..) = geometry(&connection, root, window)?;
+    // 先试 EWMH 的 moveresize：窗口管理器按它自己的约束去改，客户端不会被
+    // 装饰边界搞错。标志位 0x100 = 宽度、0x200 = 高度、源指示 1 = 程序发起。
+    let atom = intern_atom(&connection, NET_MOVERESIZE_WINDOW);
+    if let Some(atom) = atom {
+        let data: [u32; 5] = [0x100 | 0x200 | (1 << 12), 0, 0, width, height];
+        let event = xproto::ClientMessageEvent::new(32, window, atom, data);
+        connection.send_event(
+            false,
+            root,
+            xproto::EventMask::SUBSTRUCTURE_REDIRECT | xproto::EventMask::SUBSTRUCTURE_NOTIFY,
+            event,
+        )?;
+        connection.flush()?;
+        return Ok(());
+    }
+    // 没有 EWMH：退回直接 ConfigureWindow，位置不动只改尺寸。
+    let values = ConfigureWindowAux::new()
+        .x(i32::from(left))
+        .y(i32::from(top))
+        .width(u32::from(width))
+        .height(u32::from(height));
+    connection.configure_window(window, &values)?.check()?;
+    connection.flush()?;
+    Ok(())
 }
 
 /// 窗口源当前在桌面上的矩形（输入注入换算用）；非窗口 ID 返回 None。

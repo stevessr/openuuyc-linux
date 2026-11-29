@@ -87,6 +87,32 @@ impl StreamControlHandle {
     }
 
     fn send_window_command(&self, action: &'static str, window_id: Option<String>) -> Result<()> {
+        self.send_window_request(action, window_id, None)
+    }
+
+    /// 请求被控端把窗口客户区改成 width x height。
+    ///
+    /// 只本地列表里的窗口才发，尺寸在可体现范围内；真正能改多大
+    /// 由被控端窗口管理器与客户端自己决定，它可以拒绝。
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(crate) fn resize_remote_window(&self, id: &str, width: u32, height: u32) -> Result<()> {
+        {
+            let mut state = lock(&self.window_extension);
+            state.expire_pending(Instant::now());
+            ensure!(
+                state.windows.iter().any(|w| w.id == id),
+                "请选择当前远端窗口列表中的窗口"
+            );
+        }
+        self.send_window_request("resize", Some(id.to_owned()), Some((width, height)))
+    }
+
+    fn send_window_request(
+        &self,
+        action: &'static str,
+        window_id: Option<String>,
+        size: Option<(u32, u32)>,
+    ) -> Result<()> {
         // Keep the channel-open state locked until the command is registered.
         // Channel close takes this lock before clearing extension state, so a
         // request cannot pass the open check and enqueue after disconnect.
@@ -103,6 +129,7 @@ impl StreamControlHandle {
             request_id,
             action: action.into(),
             window_id,
+            size,
         })?;
         self.outgoing
             .send(OutgoingControlMessage {

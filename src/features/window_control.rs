@@ -11,6 +11,12 @@ pub(crate) const MAX_WINDOW_TITLE_CHARS: usize = 160;
 pub(crate) const MAX_APPLICATION_CHARS: usize = 96;
 pub(crate) const MAX_ERROR_CHARS: usize = 240;
 const MAX_WINDOWS: usize = 64;
+/// The catalog does not list windows smaller than this, so no preset a
+/// controller can pick is below it; accepting it lets a window shrink back to
+/// the size it already had. The upper edge keeps "4x a 4K screen" from
+/// becoming a 16K stream even if the controller misreports its preset.
+pub(crate) const MIN_WINDOW_EDGE: u32 = 32;
+pub(crate) const MAX_WINDOW_EDGE: u32 = 16384;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct WindowInfo {
@@ -20,12 +26,15 @@ pub(crate) struct WindowInfo {
     pub focused: bool,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct Request {
     pub request_id: u64,
     pub action: String,
     #[serde(default)]
     pub window_id: Option<String>,
+    /// The requested window size for "resize"; absent for every other action.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<(u32, u32)>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -63,10 +72,10 @@ fn encode<T: Serialize>(message: &T) -> anyhow::Result<Vec<u8>> {
 pub(crate) fn encode_request(request: &Request) -> anyhow::Result<Vec<u8>> {
     anyhow::ensure!(request.request_id != 0, "request ID must be nonzero");
     anyhow::ensure!(
-        matches!(request.action.as_str(), "list" | "focus"),
+        matches!(request.action.as_str(), "list" | "focus" | "resize"),
         "unsupported window action"
     );
-    if request.action == "focus" {
+    if request.action == "focus" || request.action == "resize" {
         anyhow::ensure!(
             request
                 .window_id
@@ -74,6 +83,17 @@ pub(crate) fn encode_request(request: &Request) -> anyhow::Result<Vec<u8>> {
                 .is_some_and(|s| s.len() <= MAX_WINDOW_ID_BYTES && !s.is_empty()),
             "invalid window ID"
         );
+    }
+    if request.action == "resize" {
+        anyhow::ensure!(
+            request.size.is_some_and(|(w, h)| {
+                (MIN_WINDOW_EDGE..=MAX_WINDOW_EDGE).contains(&w)
+                    && (MIN_WINDOW_EDGE..=MAX_WINDOW_EDGE).contains(&h)
+            }),
+            "invalid window size"
+        );
+    } else {
+        anyhow::ensure!(request.size.is_none(), "window size is only for resize");
     }
     encode(request)
 }
@@ -195,6 +215,31 @@ pub(crate) fn serve(bytes: &[u8], session_authorized: bool) -> Option<Vec<u8>> {
                 anyhow::bail!("window control is not supported on this platform");
                 response.ok = true;
             }
+            "resize" => {
+                let id = request
+                    .window_id
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("missing window ID"))?;
+                let (width, height) = request
+                    .size
+                    .ok_or_else(|| anyhow::anyhow!("missing window size"))?;
+                #[cfg(target_os = "linux")]
+                {
+                    if id.starts_with(crate::platform::linux::capture::WINDOW_IDENTITY_PREFIX) {
+                        let id = id
+                            .strip_prefix(crate::platform::linux::capture::WINDOW_IDENTITY_PREFIX)
+                            .ok_or_else(|| anyhow::anyhow!("not an X11 window ID"))?
+                            .parse::<i32>()
+                            .map_err(|_| anyhow::anyhow!("not an X11 window ID"))?;
+                        crate::platform::linux::capture::resize_window(id, width, height)?;
+                        response.ok = true;
+                    } else {
+                        anyhow::bail!("this window does not support size changes");
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                anyhow::bail!("window resize is not supported on this platform");
+            }
             _ => anyhow::bail!("unsupported window action"),
         }
         Ok(())
@@ -214,6 +259,7 @@ mod tests {
             request_id: 7,
             action: "list".into(),
             window_id: None,
+            ..Default::default()
         };
         let payload = encode_request(&request).unwrap();
         assert!(is_packet(&payload));
@@ -239,14 +285,34 @@ mod tests {
             request_id: 1,
             action: "exec".into(),
             window_id: None,
+            ..Default::default()
         };
         assert!(encode_request(&bad).is_err());
         let bad = Request {
             request_id: 1,
             action: "focus".into(),
             window_id: Some(String::new()),
+            ..Default::default()
         };
         assert!(encode_request(&bad).is_err());
+    }
+    #[test]
+    fn resize_needs_an_id_and_an_in_range_size_on_both_axes() {
+        let request = |action: &str, id: Option<&str>, size: Option<(u32, u32)>| Request {
+            request_id: 2,
+            action: action.into(),
+            window_id: id.map(str::to_owned),
+            size,
+            ..Default::default()
+        };
+        let id = Some("x11-window/42");
+        assert!(encode_request(&request("resize", id, None)).is_err());
+        assert!(encode_request(&request("resize", id, Some((MIN_WINDOW_EDGE - 1, 600)))).is_err());
+        assert!(encode_request(&request("resize", id, Some((MAX_WINDOW_EDGE + 1, 600)))).is_err());
+        assert!(encode_request(&request("resize", None, Some((800, 600)))).is_err());
+        assert!(encode_request(&request("resize", id, Some((800, 600)))).is_ok());
+        assert!(encode_request(&request("list", None, Some((800, 600)))).is_err());
+        assert!(encode_request(&request("focus", id, Some((800, 600)))).is_err());
     }
     #[test]
     fn denied_session_returns_no_window_data() {
@@ -254,6 +320,7 @@ mod tests {
             request_id: 4,
             action: "list".into(),
             window_id: None,
+            ..Default::default()
         })
         .unwrap();
         let reply = decode_response(&serve(&payload, false).unwrap()).unwrap();

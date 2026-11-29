@@ -88,6 +88,12 @@ pub(crate) fn is_window_target(id: i32) -> bool {
     x11_window::knows(id) || wlr_window::knows(id)
 }
 
+/// 请求把一个 X11 窗口源的客户区改成 width x height（位置不动）。只对
+/// X11 窗口源有意义；Wayland 窗口与显示器都返回错误。
+pub(crate) fn resize_window(id: i32, width: u32, height: u32) -> Result<()> {
+    x11_window::resize(id, width, height)
+}
+
 /// 窗口源是否是这个 identity（两种前缀都算）。
 pub(crate) fn is_window_source(screen: &Screen) -> bool {
     screen.is_window_source()
