@@ -73,6 +73,8 @@ pub(crate) fn diagnostic_display() -> Option<crate::platform::DiagnosticDisplay>
         select_diagnostic_display(topology.monitors().into_iter().map(|monitor| {
             DiagnosticDisplay {
                 name: monitor.name,
+                left: monitor.left,
+                top: monitor.top,
                 width: monitor.width,
                 height: monitor.height,
                 refresh_hz: monitor.hz.filter(|&hz| hz > 0),
@@ -84,6 +86,8 @@ pub(crate) fn diagnostic_display() -> Option<crate::platform::DiagnosticDisplay>
         select_diagnostic_display(DisplayInfo::all().ok()?.into_iter().map(|display| {
             DiagnosticDisplay {
                 name: display.name,
+                left: display.x,
+                top: display.y,
                 width: display.width,
                 height: display.height,
                 refresh_hz: diagnostic_refresh_hz(f64::from(display.frequency)),

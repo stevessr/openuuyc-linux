@@ -43,6 +43,9 @@ pub(crate) struct Foreground {
 #[derive(Debug)]
 pub(crate) struct DiagnosticDisplay {
     pub name: String,
+    /// Position in the desktop's global layout, when the caller knows it.
+    pub left: i32,
+    pub top: i32,
     pub width: u32,
     pub height: u32,
     pub refresh_hz: Option<u32>,
@@ -65,6 +68,47 @@ pub(crate) fn select_diagnostic_display(
         })
 }
 
+impl DiagnosticDisplay {
+    /// Whether a point (in the layout's global space) lands on this output.
+    fn contains(&self, x: i32, y: i32) -> bool {
+        i64::from(x) >= i64::from(self.left)
+            && i64::from(x) < i64::from(self.left) + i64::from(self.width)
+            && i64::from(y) >= i64::from(self.top)
+            && i64::from(y) < i64::from(self.top) + i64::from(self.height)
+    }
+
+    /// How much area a rectangle shares with this output.
+    fn overlap(&self, (left, top, width, height): (i32, i32, u32, u32)) -> u64 {
+        let x0 = i64::from(left).max(i64::from(self.left));
+        let y0 = i64::from(top).max(i64::from(self.top));
+        let x1 = (i64::from(left) + i64::from(width))
+            .min(i64::from(self.left) + i64::from(self.width));
+        let y1 = (i64::from(top) + i64::from(height))
+            .min(i64::from(self.top) + i64::from(self.height));
+        u64::try_from((x1 - x0).max(0) * (y1 - y0).max(0)).unwrap_or(u64::MAX)
+    }
+}
+
+/// The monitor a window belongs to: the one that contains the window centre.
+/// Containment is tried first, so a window that overhangs its own panel is
+/// not given to a neighbour just because it covers more of it; a window
+/// entirely off the layout falls back to the largest overlap, then to the
+/// primary output.
+pub(crate) fn monitor_for_window(
+    (left, top, width, height): (i32, i32, u32, u32),
+    monitors: &[DiagnosticDisplay],
+) -> Option<&DiagnosticDisplay> {
+    let center_x = left + i32::try_from(width / 2).ok()?;
+    let center_y = top + i32::try_from(height / 2).ok()?;
+    monitors
+        .iter()
+        .find(|m| m.contains(center_x, center_y))
+        .or_else(|| monitors.iter().find(|m| m.contains(left, top)))
+        .or_else(|| {
+            monitors.iter().max_by_key(|m| m.overlap((left, top, width, height)))
+        })
+}
+
 pub(crate) fn diagnostic_refresh_hz(frequency: f64) -> Option<u32> {
     let rounded = frequency.round();
     (frequency.is_finite() && rounded >= 1.0).then_some(rounded as u32)
@@ -77,6 +121,8 @@ mod diagnostic_display_tests {
     fn monitor(name: &str, width: u32, height: u32, hz: u32, primary: bool) -> DiagnosticDisplay {
         DiagnosticDisplay {
             name: name.into(),
+            left: 0,
+            top: 0,
             width,
             height,
             refresh_hz: Some(hz),

@@ -172,6 +172,8 @@ pub(crate) fn diagnostic_display() -> Option<crate::platform::DiagnosticDisplay>
             } else {
                 display.friendly_name
             },
+            left: display.left,
+            top: display.top,
             width: display.width,
             height: display.height,
             refresh_hz: diagnostic_refresh_hz(display.frequency),

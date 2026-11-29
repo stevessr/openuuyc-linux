@@ -218,12 +218,38 @@ pub(crate) fn list() -> Result<Vec<WindowInfo>> {
 /// 同一窗口在本进程内保持稳定。
 pub(crate) fn screens() -> Result<Vec<Screen>> {
     let mut screens = Vec::new();
+    let monitors = crate::platform::linux::display::topology::Topology::query(true)
+        .map(|t| {
+            t.monitors()
+                .into_iter()
+                .map(|m| crate::platform::DiagnosticDisplay {
+                    name: m.name,
+                    left: m.left,
+                    top: m.top,
+                    width: m.width,
+                    height: m.height,
+                    refresh_hz: m.hz.filter(|&hz| hz > 0),
+                    primary: m.primary,
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
     for info in list()? {
         let id = match crate::media::capture::source_id(&identity(info.xid)) {
             Ok(id) => id,
             Err(_) => break,
         };
         remember(&info, id);
+        // 帧率按窗口所在的屏幕报（把窗口中心套进输出矩形里挑一块），
+        // 不是写死的 60：144Hz 屏上的窗口在目录里就是 144。挑不到输出时
+        // 才退回 60。
+        let fps = crate::platform::monitor_for_window(
+            (info.left, info.top, info.width, info.height),
+            &monitors,
+        )
+        .and_then(|m| m.refresh_hz)
+        .unwrap_or(60)
+        .max(1);
         screens.push(Screen {
             id,
             device_name: format!("win-{}", info.xid),
@@ -233,7 +259,7 @@ pub(crate) fn screens() -> Result<Vec<Screen>> {
             left: info.left,
             top: info.top,
             primary: false,
-            fps: 60,
+            fps,
             dpi_scale: None,
             hdr: false,
             adapter: 0,

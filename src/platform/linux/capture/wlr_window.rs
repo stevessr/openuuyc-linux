@@ -863,6 +863,31 @@ fn allocate(
 pub(crate) fn screens() -> Result<Vec<Screen>> {
     refresh_placements();
     let toplevels = list()?;
+    // 帧率按窗口所在输出的刷新率报，不是写死的 60：niri 的位置快照把窗口
+    // 对到输出上（见 [`placements_of`]），同一份布局里的输出矩形与刷新率
+    // 就是目录要的屏幕信息。没有布局（其他合成器）退回 60。
+    let monitors = crate::platform::linux::display::compositor_layout()
+        .map(|layout| {
+            crate::platform::linux::display::topology::Topology::query(true)
+                .map(|topology| {
+                    let _ = &layout;
+                    topology
+                        .monitors()
+                        .into_iter()
+                        .map(|m| crate::platform::DiagnosticDisplay {
+                            name: m.name,
+                            left: m.left,
+                            top: m.top,
+                            width: m.width,
+                            height: m.height,
+                            refresh_hz: m.hz.filter(|&hz| hz > 0),
+                            primary: m.primary,
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
     let mut found = Vec::new();
     for toplevel in toplevels {
         if found.len() >= WINDOW_LIMIT {
@@ -873,6 +898,13 @@ pub(crate) fn screens() -> Result<Vec<Screen>> {
         };
         let id = crate::media::capture::source_id(&identity(&toplevel.identifier))?;
         register(id, &toplevel);
+        let fps = placement(id)
+            .and_then(|place| {
+                crate::platform::monitor_for_window(place.rect, &monitors)
+                    .and_then(|m| m.refresh_hz)
+            })
+            .unwrap_or(60)
+            .max(1);
         found.push(Screen {
             id,
             device_name: format!("win-{}", short(&toplevel.identifier)),
@@ -885,7 +917,7 @@ pub(crate) fn screens() -> Result<Vec<Screen>> {
             left: 0,
             top: 0,
             primary: false,
-            fps: 60,
+            fps,
             dpi_scale: None,
             hdr: false,
             adapter: 0,
