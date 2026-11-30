@@ -182,12 +182,15 @@ impl AuthenticatedClient {
         api.set_bearer_token(Some(session.token()))?;
         let ended = CancellationToken::new();
 
-        let restore_trigger =
-            if owned_device.is_some() || crate::platform::host_service::resident::is_owner() {
-                RestoreTrigger::DeviceStartup
-            } else {
-                RestoreTrigger::ExplicitLogin
-            };
+        // Both callers of `from_saved_session_with_device` restore a saved
+        // session without a user waiting on a login form: the device center at
+        // startup and the resident service before login. That is the device
+        // startup schedule the official client uses for automatic restore; the
+        // slower explicit-login schedule belongs to `account::login`. Linux has
+        // no resident owner, so keying this off process ownership used to put
+        // every GUI start on the explicit schedule and leave the startup screen
+        // retrying in 10s steps.
+        let restore_trigger = RestoreTrigger::DeviceStartup;
         let account_name = Mutex::new(session.nickname().to_owned());
         Ok(Self {
             membership: Default::default(),

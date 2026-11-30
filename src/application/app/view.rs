@@ -1653,7 +1653,7 @@ impl DeviceCenterApp {
         }
     }
 
-    fn loading_page(&self, root: &mut egui::Ui) {
+    fn loading_page(&mut self, root: &mut egui::Ui) {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(BG))
             .show(root, |ui| {
@@ -1766,6 +1766,37 @@ impl DeviceCenterApp {
                             );
                         });
                     });
+                }
+                // A saved session normally opens in well under a second.
+                // The device and account steps are the ones that talk to UU;
+                // if either stops answering, say the wait is a retry and offer
+                // another login path instead of showing a silent, ever-growing
+                // “in progress” counter. Leaving this page is safe: a late
+                // restore success still opens the device list, and starting a
+                // login replaces the restore task in the worker.
+                let network_stage = matches!(
+                    self.startup_stage,
+                    StartupStage::Device | StartupStage::Account
+                );
+                let waited = self.startup_stage_since.elapsed();
+                if network_stage && waited >= Duration::from_secs(6) {
+                    content.add_space(6.0);
+                    content.label(
+                        RichText::new("UU 服务响应较慢，正在自动重试…")
+                            .size(crate::ui::theme::SMALL)
+                            .color(AMBER),
+                    );
+                }
+                if network_stage
+                    && waited >= Duration::from_secs(15)
+                    && content
+                        .add(crate::ui::controls::secondary("改用扫码登录"))
+                        .clicked()
+                {
+                    self.login_restoring = false;
+                    self.login_error = None;
+                    self.login_status.clear();
+                    self.status = StatusMessage::info("已切换到扫码登录，仍在后台重试自动恢复");
                 }
                 ui.ctx().request_repaint_after(Duration::from_millis(200));
             });
