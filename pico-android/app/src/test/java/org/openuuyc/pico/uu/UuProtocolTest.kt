@@ -11,10 +11,10 @@ class UuProtocolTest {
             "GET", "/api/v1/device/list", ByteArray(0), 1761459600, identity
         )
         // Independent Python hmac/hashlib fixture with a literal Android header map.
-        assertEquals("6dea6dfd8de863e4368af37494ef92cf9d310d5f3fab267c8c9d185de4a18da1",
+        assertEquals("e0a41adc6dc36a87b8bfcbbb23df65c85a959490858f2ffbf18c5da91833d13a",
             headers["X-Param-sign"])
         assertEquals("2", headers["X-Param-PLAT"])
-        assertEquals("446000", headers["X-Param-VC"])
+        assertEquals("449000", headers["X-Param-VC"])
         assertFalse(headers.containsKey("X-Param-VN"))
         assertFalse(headers.containsKey("X-Param-system-id"))
         assertFalse(headers.containsKey("X-Param-OPR"))
@@ -27,9 +27,9 @@ class UuProtocolTest {
             """{"controllable":false}""".toByteArray(Charsets.UTF_8), 1761459600,
             identity, UuAccount("unused-token", "unused-user", ""), platformOnly = true)
         // Independent Python hmac/hashlib fixture, including ABI and literal body.
-        assertEquals("98e2d626c42ce004a32da80e871daff011c3f92790b88044beaf23107af39a19", headers["X-Param-sign"])
+        assertEquals("a36db4a31efe22c1b6c46ca06723326e35873063925a13ae50b54915318a0abd", headers["X-Param-sign"])
         assertEquals("arm64-v8a", headers["X-Param-ABI"])
-        assertFalse(headers.containsKey("X-Param-device-id"))
+        assertEquals(identity.deviceId, headers["X-Param-device-id"])
         assertFalse(headers.containsKey("X-Param-user-id"))
         assertFalse(headers.containsKey("Authorization"))
     }

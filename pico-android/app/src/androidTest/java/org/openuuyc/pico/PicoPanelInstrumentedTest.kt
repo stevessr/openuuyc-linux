@@ -27,6 +27,23 @@ class PicoPanelInstrumentation : Instrumentation() {
         val error = AtomicReference<Throwable?>(null)
         if(phase=="native-ime") {
             try {verifyNativeIme()} catch(failure: Throwable) {error.set(failure)}
+        } else if(phase=="live-device-registration") {
+            try {
+                // Explicitly opt-in. Uses the existing installation identity;
+                // never scans the QR, changes login state or prints credentials.
+                val api = org.openuuyc.pico.uu.UuNrdApi(targetContext)
+                try {
+                    api.initializeDevice(force = true, timeoutMs = 15000)
+                    sendStatus(0, Bundle().apply { putString("stream", "UU Android device registration accepted\n") })
+                    val qr = api.createQr()
+                    check(qr.url.isNotBlank() && qr.token.isNotBlank()) { "UU returned an empty QR challenge" }
+                    sendStatus(0, Bundle().apply { putString("stream", "UU accepted registered identity for QR creation\n") })
+                } finally { api.close() }
+            } catch(failure: Throwable) {
+                val safe = if(failure is org.openuuyc.pico.uu.UuNrdResponseException) failure.message
+                    else failure.javaClass.simpleName
+                error.set(IllegalStateException("Live UU check: $safe"))
+            }
         } else if(phase=="pcvr-stereo" || phase=="xr-pointer" || phase=="pcvr-init") {
             try {verifyPcvrStereo()} catch(failure: Throwable) {error.set(failure)}
         } else runOnMainSync {

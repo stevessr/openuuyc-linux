@@ -22,7 +22,8 @@ import javax.crypto.spec.SecretKeySpec
 internal object UuContract {
     const val BASE = "https://api.nrd.nie.163.com"
     const val VERSION = "4.46.0"
-    const val VERSION_CODE = "446000"
+    // NRD HTTP client version, independent of the tested peer/ConnectOptions version.
+    const val NRD_VERSION_CODE = "449000"
     const val ANDROID_INIT = "/api/v1/device/android/init"
     private const val CHANNEL = "gwqd"
     private const val PACKAGE = "com.netease.uuremote"
@@ -35,7 +36,7 @@ internal object UuContract {
         require(path.startsWith("/") && !path.contains("://"))
         val result = linkedMapOf(
             "X-Param-PLAT" to "2",
-            "X-Param-VC" to VERSION_CODE,
+            "X-Param-VC" to NRD_VERSION_CODE,
             "X-Param-ABI" to identity.abi,
             "X-Param-PKGN" to PACKAGE,
             "X-Param-CHN" to CHANNEL,
@@ -46,9 +47,8 @@ internal object UuContract {
             "X-Param-TS" to timestamp.toString()
         )
         result["X-Param-client-id"] = identity.clientId
-        if (!platformOnly) {
-            result["X-Param-device-id"] = identity.deviceId
-        }
+        // Android sends the existing device ID on refresh, but not on first enrollment.
+        if (!platformOnly || path == ANDROID_INIT) result["X-Param-device-id"] = identity.deviceId
         if (account != null && !platformOnly) result["X-Param-user-id"] = account.userId
         // Official A9/e filters empty values before canonicalization, and uses
         // METHOD + path/query + sorted lowercase X-Param headers + exact body bytes.
@@ -112,19 +112,24 @@ internal data class UuRoom(
 internal class UuNrdApi(private val context: Context) {
     // Never reuse a Windows compatibility device ID or its account credentials.
     private val prefs = context.getSharedPreferences("uu_android_identity", Context.MODE_PRIVATE)
-    val identity = UuIdentity(
-        prefs.getString("client", null) ?: UUID.randomUUID().toString().also { prefs.edit().putString("client", it).apply() },
-        prefs.getString("device", "") ?: "",
-        prefs.getString("system", null) ?: (
-            Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID)
-                ?.takeIf { it.isNotBlank() && it.any { digit -> digit != '0' } }
-                ?: UUID.randomUUID().toString()
-            ).also { prefs.edit().putString("system", it).apply() },
-        prefs.getString("install", null) ?: UUID.randomUUID().toString().also { prefs.edit().putString("install", it).apply() },
-        Build.SUPPORTED_ABIS.let { abis ->
+    val identity = loadDeviceIdentity()
+
+    private fun loadDeviceIdentity(): UuIdentity {
+        val device = prefs.getString("device", "").orEmpty()
+        val install = prefs.getString("install", null)?.takeIf(String::isNotBlank)
+            ?: UUID.randomUUID().toString()
+        val storedClient = prefs.getString("client", "").orEmpty()
+        val storedSystem = prefs.getString("system", "").orEmpty()
+        val androidId = Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID).orEmpty()
+        val (client, system) = androidEnrollmentIdentifiers(device, storedClient, storedSystem, androidId, install)
+        check(prefs.edit().putString("client", client).putString("system", system)
+            .putString("install", install).commit()) { "无法保存 UU 本机注册身份" }
+        val abi = Build.SUPPORTED_ABIS.let { abis ->
             listOf("arm64-v8a", "x86_64").firstOrNull { it in abis } ?: abis.firstOrNull().orEmpty()
         }
-    )
+        return UuIdentity(client, device, system, install, abi)
+    }
+
     @Volatile var account: UuAccount? = null
         private set
 
@@ -152,7 +157,11 @@ internal class UuNrdApi(private val context: Context) {
             transport.request("GET", "/api/v1/user/info", identity = identity, account = saved,
                 timeoutMs = if (startup) 5000 else null)
             verified = saved
-        }.restore(retries = if (startup) 10 else 0, isCurrent = isCurrent)
+        }.restore(retries = if (startup) 10 else 0, isCurrent = isCurrent, prepare = {
+            // An unbound install needs registration before user-info. An already
+            // bound device keeps working even if a hardware refresh is rejected.
+            initializeDevice(timeoutMs = if (startup) 5000 else null)
+        })
         synchronized(credentialLock) {
             if (isCurrent()) account = verified.takeIf { result == UuSavedLoginFlow.Result.RESTORED }
         }
@@ -182,19 +191,17 @@ internal class UuNrdApi(private val context: Context) {
         method: String, path: String, body: JSONObject? = null, platform: Boolean = false, allowEmptyData: Boolean = false
     ): JSONObject = transport.request(method, path, body, identity, account, platform, allowEmptyData)
 
-    fun initializeDevice(force: Boolean = false) {
+    @Synchronized fun initializeDevice(force: Boolean = false, timeoutMs: Long? = null) {
         if (!force && identity.deviceId.matches(Regex("[a-z0-9]{16}"))) return
         val profile = UuAndroidRegistrationProfile.read(context)
         val body = deviceRegistrationBody(identity, profile)
-        val reply = request("POST", UuContract.ANDROID_INIT, body, platform = true)
-        val device = reply.getString("device_id")
-        require(device.matches(Regex("[a-z0-9]{16}"))) { "Invalid UU device identity" }
-        require(!identity.deviceId.matches(Regex("[a-z0-9]{16}")) || identity.deviceId==device) { "Refusing to replace a registered device identity" }
-        identity.deviceId = device
-        prefs.edit().putString("device", device)
+        val reply = transport.request("POST", UuContract.ANDROID_INIT, body, identity, platform = true, timeoutMs = timeoutMs)
+        val device = registeredAndroidDeviceId(reply, identity.deviceId)
+        check(prefs.edit().putString("device", device)
             .putLong("hardware_reported_at",System.currentTimeMillis())
             .putString("hardware_abi", profile.abis.joinToString(", "))
-            .putString("hardware_resolution", profile.resolution).apply()
+            .putString("hardware_resolution", profile.resolution).commit()) { "无法保存 UU 设备注册结果" }
+        identity.deviceId = device
     }
 
     fun requestSms(country: String,mobile: String) {

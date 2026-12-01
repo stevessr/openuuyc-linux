@@ -339,9 +339,6 @@ open class PicoActivity : Activity() {
         worker.submit {
             if (ticket != loginEpoch.get() || isDestroyed) return@submit
             val result = api.restoreSavedLogin(startup = true) { ticket == loginEpoch.get() && !isDestroyed }
-            if(result==UuSavedLoginFlow.Result.RESTORED && ticket==loginEpoch.get()) {
-                runCatching { api.initializeDevice(force=true) }.onFailure { message("设备硬件信息更新未完成；已保留账号和设备身份") }
-            }
             ui.post {
                 if (ticket != loginEpoch.get() || isDestroyed) return@post
                 when (result) {

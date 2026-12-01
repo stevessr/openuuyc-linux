@@ -24,6 +24,25 @@ class UuDeviceRegistrationTest {
         assertFalse(body.getBoolean("controllable"))
     }
 
+    @Test fun unboundInstallationUsesAndroidIdButBoundIdentityIsKept() {
+        assertEquals("abc0123" to "abc0123", androidEnrollmentIdentifiers("", "old-uuid", "old", "abc0123", "install"))
+        assertEquals("install" to "0000", androidEnrollmentIdentifiers("", "", "", "0000", "install"))
+        assertEquals("old-uuid" to "old", androidEnrollmentIdentifiers(identity.deviceId, "old-uuid", "old", "abc0123", "install"))
+    }
+
+    @Test fun registrationParsesMyDeviceWithoutReplacingExistingIdentity() {
+        fun response(id: String, platform: Int) =
+            org.json.JSONObject().put("device_id", id).put("platform", platform)
+        assertEquals(identity.deviceId, registeredAndroidDeviceId(response(identity.deviceId, 2), ""))
+        assertEquals(identity.deviceId, registeredAndroidDeviceId(response(identity.deviceId, 2), identity.deviceId))
+        assertThrows(IllegalArgumentException::class.java) {
+            registeredAndroidDeviceId(response("anotherdeviceid0", 2), identity.deviceId)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            registeredAndroidDeviceId(response(identity.deviceId, 1), "")
+        }
+    }
+
     @Test fun actualAndroidHardwareRetainsOfficialFieldTypesAndFormats() {
         val body = deviceRegistrationBody(identity, profile)
         assertEquals("PICOActual model", body.getString("name"))
