@@ -702,7 +702,7 @@ internal class PicoXrToolbar(
                 else PicoBackgroundPattern.presets.firstOrNull {it.label==label}?.let {backgroundAction(it.id);notice="正在准备 ${it.label}…"}
             }
             environmentPage->when(label) {
-                "MR 透视"->mr=!mr
+                "MR 透视"->{mr=!mr;appearance(mr,selectedColor,mrVisibility)}
                 "图片背景"->{customImage=!customImage;useImage(customImage)}
                 "选择图片 / 全景图…"->{pickBackground();notice="请在系统选择器中选择图片"}
                 "背景颜色"->{backgroundIndex=(backgroundIndex+1)%3;backgroundAction(PicoBackgroundPattern.presets.getOrNull(backgroundIndex)?.id ?: "black")}
@@ -841,7 +841,7 @@ internal class PicoXrToolbar(
             "重置窗口位置"->{reset();notice="已重置窗口尺寸与位置"}
             "切换屏幕"->openScreens()
             "创建虚拟屏"->confirmVirtualScreen()
-            "MR 透视"->mr=!mr
+            "MR 透视"->{mr=!mr;appearance(mr,selectedColor,mrVisibility)}
             "环境与背景"->{environmentPage=true;dropdownOffset=0;notice="环境 · MR 与背景";return}
             "主页面"->{closeScreenMenu();home()}
             "键盘与输入"->keyboardOptions()
