@@ -59,8 +59,7 @@ internal class UuNrdTransport(
         if (account != null && !platform) {
             builder.header("Authorization", "Bearer ${account.token}")
         }
-        if (body != null) builder.header("Content-Type", "application/json")
-        val payload = bytes.toRequestBody("application/json".toMediaType())
+        val payload = bytes.toRequestBody("application/json; charset=utf-8".toMediaType())
         builder.method(method, if (method == "GET") null else payload)
 
         val operation = when (path) {

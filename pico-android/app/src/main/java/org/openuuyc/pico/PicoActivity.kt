@@ -419,7 +419,7 @@ open class PicoActivity : Activity() {
             if (loginEpoch.get() != loginTicket || isDestroyed) return@submit
             var stage = "设备注册"
             try {
-                api.initializeDevice(force = true)
+                api.initializeDevice()
                 stage = "生成二维码"
                 var qr = api.createQr()
                 val tracker = UuQrStatusTracker()

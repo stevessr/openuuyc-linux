@@ -71,7 +71,7 @@ class UuNrdTransportTest {
         val captured = requireNotNull(server.takeRequest(2, TimeUnit.SECONDS))
         assertEquals("POST", captured.method)
         assertEquals("/api/v1/qrcode/login/status", captured.path)
-        assertEquals("application/json", captured.getHeader("Content-Type"))
+        assertEquals("application/json; charset=utf-8", captured.getHeader("Content-Type"))
         assertNull(captured.getHeader("Authorization"))
         val realBytes = captured.body.readByteArray()
         assertEquals(payload.toString(), String(realBytes))

@@ -75,7 +75,6 @@ internal class SpatialSessionController(context: Context) : AutoCloseable {
         val epoch=loginEpoch.incrementAndGet();api.cancelPendingRequests()
         submit {
             try {
-            api.initializeDevice(force=true)
             val ticket=api.createQr();val tracker=UuQrStatusTracker()
             val matrix=MultiFormatWriter().encode(ticket.url,BarcodeFormat.QR_CODE,320,320)
             val pixels=IntArray(320*320) {i -> if(matrix[i%320,i/320]) 0xff000000.toInt() else 0xffffffff.toInt()}
@@ -98,7 +97,15 @@ internal class SpatialSessionController(context: Context) : AutoCloseable {
                 Thread.sleep(1000)
             }
             if(alive.get() && epoch==loginEpoch.get()) note("二维码已过期，请重新生成")
-            } catch(error: Exception) {if(epoch==loginEpoch.get() && alive.get()) throw error}
+            } catch(error: Exception) {
+                if(epoch==loginEpoch.get() && alive.get()) onUi {
+                    if (epoch == loginEpoch.get()) {
+                        lastError = if (error is org.openuuyc.pico.uu.UuNrdResponseException)
+                            "UU 登录失败：${error.message}" else "UU 登录失败：${error.javaClass.simpleName}"
+                        status = lastError
+                    }
+                }
+            }
             finally {onUi {if(epoch==loginEpoch.get()) {loginPending=false;if(!signedIn) qr=null}}}
         }
     }

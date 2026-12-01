@@ -209,12 +209,13 @@ internal class UuNrdApi(private val context: Context) {
         request("POST",UuSmsWire.CODE,UuSmsWire.request(country,mobile),allowEmptyData=true)
     }
     fun loginSms(country: String,mobile: String,code: String): UuAccount {
-        initializeDevice(force=true)
+        initializeDevice()
         val result=request("POST",UuSmsWire.LOGIN,UuSmsWire.login(country,mobile,code))
         return UuAccount(result.getString("token"),result.getString("user_id"),result.optString("nickname")).also { require(it.token.isNotBlank() && it.userId.isNotBlank()) }
     }
 
     fun createQr(): UuQr {
+        initializeDevice()
         val json = request("POST", "/api/v1/qrcode/gen/login")
         val url = json.getString("qrcode_jump_url")
         val token = json.getString("token")
