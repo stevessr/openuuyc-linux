@@ -11,8 +11,8 @@ android {
         minSdk = 29
         ndkVersion = "27.2.12479018"
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 3
+        versionName = "0.3.0"
         ndk { abiFilters.add("arm64-v8a") }
         externalNativeBuild { cmake { cppFlags += listOf("-std=c++17", "-Wall", "-Wextra") } }
     }

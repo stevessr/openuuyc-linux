@@ -1,12 +1,26 @@
 # OpenUUYC PICO — UU 协议直连开发版
 
+## 0.3.0 更新说明
+
+| 版本 | APK 版本名 | Android 构建号 |
+| --- | --- | ---: |
+| PICO OS 5 兼容版 | `0.3.0` | 3 |
+| PICO OS 6 空间预览版 | `0.3.0-spatial-preview` | 4 |
+
+- **远端窗口控制**：普通串流面板、沉浸式 OpenXR 和 OS 6 空间窗口均可聚焦远端应用、查看当前尺寸、选择被控端公布的尺寸，并在确认后刷新串流源列表。被控端须开启 OpenUUYC 窗口控制扩展并授权输入。
+- **启动登录恢复**：遇到临时网络或服务错误时自动重试；只有服务端明确拒绝旧凭证才清除本地登录。
+- **文件传输（兼容版）**：传输中显示近期速度，完成时显示时间及平均速度；续传不把已有字节计入速度。
+- **沉浸式 MR（兼容版）**：修复环境菜单中的透视开关，切换会应用到渲染端。
+
+两种 APK 共用包名，按头显系统选装，不并存；不要在 OS 5 上安装空间预览版。
+
 ## 架构
 
 原生 Android APK 自主运行以下代码：`UuNrdApi.kt`（匹配桌面端 `src/account/api/mod.rs` 的 NRD REST/HMAC 和二维码登录）、`UuWire.kt`（Socket.IO v4、控制握手、UU protobuf ConnectOptions/ECHO、gzip SDP）、`UuDirectSession.kt`（原生 Android libwebrtc / UU DataChannel、ICE、视频接收、原生指针输入），以及 `xr_client.cpp`（PICO OpenXR/GLES 双眼空间四边形层）。
 
 PICO 在本机进行 UU 登录，获取设备列表和加入房间；**不需要运行 Linux OpenUUYC、不经过本机 WebSocket 桥接、无需 ADB reverse**。Android 和 PICO 头显本身通过 UU Socket.IO WebRTC 向被控主机连接。
 
-Linux 被控端的窗口级取流（waypipe 风格）把应用窗口作为普通屏幕源推给同一套按屏视频轨管线：沉浸式屏幕子菜单里应用窗口与显示器并列，PICO 侧零协议改动；窗口尺寸/位置解析在 Linux 侧完成（X11 用 XComposite，Wayland 用 ext_image_copy_capture 顶层源 + niri IPC 定位）。
+Linux 被控端的窗口级取流（waypipe 风格）把应用窗口作为普通屏幕源推给同一套按屏视频轨管线：沉浸式屏幕子菜单里应用窗口与显示器并列，窗口视频仍使用原有串流协议；窗口尺寸/位置解析在 Linux 侧完成（X11 用 XComposite，Wayland 用 ext_image_copy_capture 顶层源 + niri IPC 定位）。
 
 请注意：这里是 *协议实现开发版*，编译通过不代表已经与真实 UU Windows/Linux 主机完成互操作测试。
 
