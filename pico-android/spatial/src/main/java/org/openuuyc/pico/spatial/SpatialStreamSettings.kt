@@ -14,7 +14,7 @@ import org.openuuyc.pico.uu.UuCaptureSettings
 import org.openuuyc.pico.uu.UuDisplayMode
 import kotlinx.coroutines.delay
 
-private enum class SettingsPage(val title: String) { QUALITY("画质"), DISPLAY("显示器分辨率与 DPI"), ADVANCED("高级设置"), CODEC("编码偏好"), BITRATE("自定义码率") }
+private enum class SettingsPage(val title: String) { QUALITY("画质"), DISPLAY("显示器分辨率与 DPI"), WINDOWS("远端窗口"), ADVANCED("高级设置"), CODEC("编码偏好"), BITRATE("自定义码率") }
 
 /** Each official Subwindow owns this popup, including navigation and pending state. */
 @OptIn(ExperimentalLayoutApi::class)
@@ -22,10 +22,12 @@ private enum class SettingsPage(val title: String) { QUALITY("画质"), DISPLAY(
 internal fun SpatialStreamSettings(window: SpatialSessionController.StreamWindow,onClose: ()->Unit) {
     val session=window.session
     var state by remember(window.id) {mutableStateOf(session.settingsSnapshot(session.windowScreen(0)))}
+    var windows by remember(window.id) {mutableStateOf(session.remoteWindowsSnapshot())}
+    var sizeWindow by remember(window.id) {mutableStateOf<String?>(null)}
     var page by remember {mutableStateOf(SettingsPage.QUALITY)}
     var result by remember {mutableStateOf("")}
     var bitrate by remember {mutableStateOf(state.current.bitrateMbps.toString())}
-    LaunchedEffect(window.id) {while(true) {state=session.settingsSnapshot(session.windowScreen(0));delay(700)}}
+    LaunchedEffect(window.id) {while(true) {state=session.settingsSnapshot(session.windowScreen(0));windows=session.remoteWindowsSnapshot();delay(350)}}
     val source=state.screens.firstOrNull {it.id==state.selected}
     val ready=state.profiles.isNotEmpty() && source!=null && state.pending==null
     fun apply(next: UuCaptureSettings=state.current,mode: UuDisplayMode?=null,dpi: Int=0) {
@@ -48,6 +50,9 @@ internal fun SpatialStreamSettings(window: SpatialSessionController.StreamWindow
                 }
                 ChoiceButton("自定义码率                   ${state.current.bitrateMbps} Mbps ›",state.current.quality==6,ready,Modifier.fillMaxWidth()) {bitrate=state.current.bitrateMbps.toString();page=SettingsPage.BITRATE}
                 ChoiceButton("显示器分辨率与 DPI                     ›",modifier=Modifier.fillMaxWidth()) {page=SettingsPage.DISPLAY}
+                ChoiceButton("远端窗口 · 聚焦与尺寸 ›",enabled=session.remoteWindowsAvailable(),modifier=Modifier.fillMaxWidth()) {
+                    page=SettingsPage.WINDOWS;session.requestRemoteWindows("list");windows=session.remoteWindowsSnapshot()
+                }
                 SectionLabel("帧率上限","当前 ${state.current.fps} FPS · 仅列出双方可用预设")
                 FlowRow(horizontalArrangement=Arrangement.spacedBy(8.dp),verticalArrangement=Arrangement.spacedBy(8.dp)) {
                     SpatialUiModel.fpsChoices(state).forEach {fps -> ChoiceButton("$fps",state.current.fps==fps,ready) {apply(state.current.copy(fps=fps))}}
@@ -63,6 +68,28 @@ internal fun SpatialStreamSettings(window: SpatialSessionController.StreamWindow
                         apply(state.current.copy(codec=profile.codec,
                             maxWidth=minOf(state.current.maxWidth,profile.width),maxHeight=minOf(state.current.maxHeight,profile.height),
                             fps=minOf(state.current.fps,profile.fps,source?.fps ?: profile.fps)))
+                    }
+                }
+            }
+            SettingsPage.WINDOWS -> {
+                SectionLabel("远端窗口","仅在启用了窗口控制扩展的 OpenUUYC 被控端可用")
+                ChoiceButton("刷新窗口列表",enabled=!windows.pending && session.remoteWindowsAvailable()) {
+                    session.requestRemoteWindows("list");windows=session.remoteWindowsSnapshot()
+                }
+                if(windows.pending) Text("等待远端窗口回执…",color=WorkspaceColors.muted)
+                if(windows.message.isNotBlank()) Text(windows.message,color=WorkspaceColors.muted)
+                windows.rows.forEach { row ->
+                    ChoiceButton("${row.title.ifBlank {row.app}.ifBlank {row.id}} · ${row.current ?: "未知尺寸"}",
+                        selected=row.focused,enabled=!windows.pending,modifier=Modifier.fillMaxWidth()) {
+                        session.requestRemoteWindows("focus",row.id);windows=session.remoteWindowsSnapshot()
+                    }
+                    if(row.sizes.isNotEmpty()) ChoiceButton(if(sizeWindow==row.id) "收起尺寸" else "窗口尺寸 ›",enabled=!windows.pending) {
+                        sizeWindow=if(sizeWindow==row.id) null else row.id
+                    }
+                    if(sizeWindow==row.id) row.sizes.forEach { mode ->
+                        ChoiceButton(mode.toString(),selected=mode==row.current,enabled=!windows.pending) {
+                            session.requestRemoteWindows("resize",row.id,mode);windows=session.remoteWindowsSnapshot()
+                        }
                     }
                 }
             }

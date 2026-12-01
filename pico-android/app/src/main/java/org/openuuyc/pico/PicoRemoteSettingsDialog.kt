@@ -46,7 +46,7 @@ internal object PicoRemoteSettingsDialog {
         render={
             body.removeAllViews()
             val state=session.settingsSnapshot();val current=state.current;val screen=state.screens.firstOrNull {it.id==state.selected}
-            lastSignature="${state.current}|${state.pending?.first}|${state.screens}|${session.microphoneEnabled}|${session.microphoneActive}|${session.clipboardEnabled}|${session.nativeAudioStatus()}"
+            lastSignature="${state.current}|${state.pending?.first}|${state.screens}|${session.microphoneEnabled}|${session.microphoneActive}|${session.clipboardEnabled}|${session.nativeAudioStatus()}|${if(page=="远端窗口") session.remoteWindowsSnapshot() else ""}"
             val ready=state.pending==null && screen!=null && state.profiles.isNotEmpty()
             val header=LinearLayout(activity).apply {gravity=Gravity.CENTER_VERTICAL}
             header.addView(TextView(activity).apply {text=if(page=="画质") "画质" else "‹  $page";textSize=18f;setTextColor(PicoTheme.TEXT);setOnClickListener {page=when(page) {"分辨率","DPI 缩放" -> "显示设置";else -> "画质"};render()}},LinearLayout.LayoutParams(0,dp(42),1f))
@@ -59,6 +59,9 @@ internal object PicoRemoteSettingsDialog {
                     listOf(5 to "自动（原画）",4 to "原画",3 to "超清",2 to "高清").forEach {(quality,name) -> row(name,selected=current.quality==quality,enabled=ready) {apply(current.copy(quality=quality))}}
                     row("自定义码率","${current.bitrateMbps} Mbps ›",current.quality==6) {draft=current.bitrateMbps;page="自定义码率";render()}
                     row("显示器分辨率与 DPI","当前屏幕 ›") {page="显示设置";render()}
+                    row("远端窗口","聚焦与尺寸 ›",enabled=session.remoteWindowsAvailable()) {
+                        page="远端窗口";session.requestRemoteWindows("list");render()
+                    }
                     label("帧率上限                                          FPS")
                     val ceiling=minOf(screen?.fps ?: 0,state.profiles.filter {current.codec==0 || it.codec==current.codec}.maxOfOrNull {it.fps} ?: 0)
                     val rates=LinearLayout(activity)
@@ -77,6 +80,26 @@ internal object PicoRemoteSettingsDialog {
                     row("${if(draft==current.bitrateMbps && current.quality==6) "已应用" else "尚未应用"}","应用",enabled=ready) {apply(current.copy(quality=6,bitrateMbps=draft))}
                 }
                 "编码偏好" -> state.selectableProfiles().forEach {profile -> row(profile.toString(),selected=profile.codec==current.codec,enabled=ready) {apply(current.copy(codec=profile.codec,fps=minOf(current.fps,profile.fps),maxWidth=minOf(current.maxWidth,profile.width),maxHeight=minOf(current.maxHeight,profile.height)))}}
+                "远端窗口" -> {
+                    val windows = session.remoteWindowsSnapshot()
+                    label("仅在启用了窗口控制扩展的 OpenUUYC 被控端可用")
+                    row("刷新窗口列表",enabled=!windows.pending && session.remoteWindowsAvailable()) {
+                        session.requestRemoteWindows("list");render()
+                    }
+                    if (windows.pending) label("等待远端窗口回执…")
+                    if (windows.message.isNotBlank()) label(windows.message)
+                    windows.rows.forEach { window ->
+                        row(window.title.ifBlank {window.app}.ifBlank {window.id},window.current?.toString().orEmpty(),
+                            selected=window.focused,enabled=!windows.pending) {
+                            session.requestRemoteWindows("focus",window.id);render()
+                        }
+                        if (window.sizes.isNotEmpty()) row("窗口尺寸","选择 ›",enabled=!windows.pending) {
+                            android.app.AlertDialog.Builder(activity).setTitle("窗口尺寸").setItems(window.sizes.map {it.toString()}.toTypedArray()) {_, index ->
+                                session.requestRemoteWindows("resize",window.id,window.sizes[index]);render()
+                            }.show()
+                        }
+                    }
+                }
                 "显示设置" -> {
                     label(screen?.name ?: "等待显示器信息")
                     row("分辨率","${screen?.current ?: "未知"} ›") {page="分辨率";render()}
@@ -126,7 +149,7 @@ internal object PicoRemoteSettingsDialog {
         val poll=object: Runnable {override fun run() {
             if(!popup.isShowing) return
             val state=session.settingsSnapshot()
-            val signature="${state.current}|${state.pending?.first}|${state.screens}|${session.microphoneEnabled}|${session.microphoneActive}|${session.clipboardEnabled}|${session.nativeAudioStatus()}"
+            val signature="${state.current}|${state.pending?.first}|${state.screens}|${session.microphoneEnabled}|${session.microphoneActive}|${session.clipboardEnabled}|${session.nativeAudioStatus()}|${if(page=="远端窗口") session.remoteWindowsSnapshot() else ""}"
             if(!dragging && signature!=lastSignature) render()
             handler.postDelayed(this,700)
         }}

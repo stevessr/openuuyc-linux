@@ -57,9 +57,17 @@ val syncSharedUuSources by tasks.registering(Sync::class) {
     from("../app/src/main/java") {
         include("org/openuuyc/pico/uu/**")
         include("org/openuuyc/pico/PicoPanelVideoView.kt")
+        include("org/openuuyc/pico/PicoPointerStyle.kt")
         include("org/openuuyc/pico/PanelViewport.kt")
         include("org/openuuyc/pico/PicoTheme.kt")
     }
     into(layout.buildDirectory.dir("generated/sharedUu/kotlin"))
 }
 kotlin.sourceSets.getByName("main").kotlin.srcDir(syncSharedUuSources.map {it.destinationDir})
+
+val syncSharedRenderer by tasks.registering(Sync::class) {
+    from("../app/src/main/java") { include("org/webrtc/OpenUuRoundedDrawer.java") }
+    into(layout.buildDirectory.dir("generated/sharedRenderer/java"))
+}
+android.sourceSets.getByName("main").java.srcDir(syncSharedRenderer.map { it.destinationDir })
+tasks.matching { it.name == "preBuild" }.configureEach { dependsOn(syncSharedRenderer) }

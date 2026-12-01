@@ -29,6 +29,19 @@ class UuSavedLoginFlowTest {
             assertEquals(sample, vault.value); assertEquals(0, vault.clears)
         }
     }
+    @Test fun startupRecoversTransientFailureAndStopsWhenSuperseded() {
+        var attempts = 0
+        var waits = 0
+        val vault = Vault(sample)
+        val flow = UuSavedLoginFlow(vault) { if (++attempts < 3) throw IOException("offline") }
+        assertEquals(UuSavedLoginFlow.Result.RESTORED, flow.restore(10, pause = { waits++ }))
+        assertEquals(3, attempts)
+        assertEquals(2, waits)
+        val offline = UuSavedLoginFlow(vault) { attempts++; throw IOException("offline") }
+        assertEquals(UuSavedLoginFlow.Result.RETRY, offline.restore(10, isCurrent = { attempts < 4 }, pause = {}))
+        assertEquals(4, attempts)
+        assertEquals(sample, vault.value)
+    }
     @Test fun onlyExplicitRevocationClearsCredentials() {
         for (failure in listOf(UuNrdResponseException(401), UuNrdResponseException(200, 1001), UuNrdResponseException(200, 1002), UuNrdResponseException(200, 1120))) {
             val vault = Vault(sample)

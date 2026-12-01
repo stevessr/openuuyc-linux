@@ -46,7 +46,7 @@ internal class UuNrdTransport(
         body: JSONObject? = null,
         identity: UuIdentity,
         account: UuAccount? = null,
-        platform: Boolean = false, allowEmptyData: Boolean = false
+        platform: Boolean = false, allowEmptyData: Boolean = false, timeoutMs: Long? = null
     ): JSONObject {
         require(method in setOf("GET", "POST", "PUT", "DELETE")) { "unsupported NRD method" }
         require(path.startsWith("/") && !path.startsWith("//") &&
@@ -70,7 +70,9 @@ internal class UuNrdTransport(
             "/api/v1/login/by_qrcode" -> "qr-exchange"
             else -> "NRD"
         }
-        http.newCall(builder.build()).execute().use { response ->
+        val call = http.newCall(builder.build())
+        timeoutMs?.let { call.timeout().timeout(it, TimeUnit.MILLISECONDS) }
+        call.execute().use { response ->
             // Redirects, 4xx and 5xx may have HTML or an empty body. Reject
             // by HTTP status *before* JSON parsing and never print the body.
             if (!response.isSuccessful) {

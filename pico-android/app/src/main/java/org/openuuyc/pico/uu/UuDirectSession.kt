@@ -937,6 +937,21 @@ internal class UuDirectSession(
         }
     }
 
+    private val remoteWindows = UuRemoteWindows(android.os.SystemClock::elapsedRealtime)
+
+    @Synchronized fun remoteWindowsAvailable() = !androidScreenShare && inputReady()
+
+    @Synchronized fun remoteWindowsSnapshot(): UuRemoteWindows.Snapshot =
+        if (remoteWindowsAvailable()) remoteWindows.snapshot() else UuRemoteWindows.Snapshot(
+            message = "等待可控制的远端会话")
+
+    @Synchronized fun requestRemoteWindows(action: String, id: String? = null, size: UuDisplayMode? = null): Boolean =
+        remoteWindowsAvailable() && remoteWindows.request(action, id, size) { bytes ->
+            val channel = textChannel
+            channel?.state() == DataChannel.State.OPEN && channel.bufferedAmount() <= 1024 * 1024 &&
+                channel.send(DataChannel.Buffer(ByteBuffer.wrap(bytes), true))
+        }
+
     @Synchronized private fun listenChannel(channel: DataChannel) {
         if (closed.get()) return
         if (!channels.contains(channel)) channels.add(channel)
@@ -997,9 +1012,11 @@ internal class UuDirectSession(
                 // without an intermediate slice wrapper.
                 val label=channel.label()
                 val incoming=buffer.data
-                if(closed.get() || incoming.remaining()>(if(label==UuQuickApps.CHANNEL) 4*1024*1024 else 65536)) return
+                if(closed.get() || incoming.remaining()>(when (label) { UuQuickApps.CHANNEL -> 4*1024*1024; "TEXT_DATA_CHANNEL" -> UuRemoteWindows.MAX_PACKET; else -> 65536 })) return
                 val bytes=ByteArray(incoming.remaining());incoming.get(bytes)
                 if(label==UuNativeAudio.CHANNEL) {nativeAudio.receive(bytes);return}
+                val windowPacket = label == "TEXT_DATA_CHANNEL" && !buffer.binary && UuRemoteWindows.matches(bytes)
+                if (label == "TEXT_DATA_CHANNEL" && !windowPacket && bytes.size > 65536) return
                 postRtc {
                 synchronized(this@UuDirectSession) {
                     if (closed.get()) return@postRtc
@@ -1011,6 +1028,13 @@ internal class UuDirectSession(
                         lastVrStatus=vr.status;lastVrActive=vr.active;return@postRtc
                     }
                     if(label==UuQuickApps.CHANNEL) {quickApps.receive(bytes);return@postRtc}
+                    if (windowPacket) {
+                        if (channel === textChannel && remoteWindowsAvailable() && remoteWindows.receive(bytes)) {
+                            val refresh = UuWire.screenRefresh(nextRequestSeq++)
+                            channel.send(DataChannel.Buffer(ByteBuffer.wrap(refresh), false))
+                        }
+                        return@postRtc
+                    }
                     if(label in textOrFile && transfers.receive(bytes)) return@postRtc
                     val isControl = label == "CONTROL_DATA_CHANNEL"
                     if (!isControl && label != "TEXT_DATA_CHANNEL") return@postRtc

@@ -146,12 +146,16 @@ internal class UuNrdApi(private val context: Context) {
         })
     private fun closePush() {sharePermits.clear();androidPush.getAndSet(null)?.close()}
 
-    fun restoreSavedLogin(): UuSavedLoginFlow.Result {
+    fun restoreSavedLogin(startup: Boolean = false, isCurrent: () -> Boolean = { true }): UuSavedLoginFlow.Result {
+        var verified: UuAccount? = null
         val result = UuSavedLoginFlow(vault) { saved ->
-            account = saved
-            request("GET", "/api/v1/user/info")
-        }.restore()
-        if (result != UuSavedLoginFlow.Result.RESTORED) account = null
+            transport.request("GET", "/api/v1/user/info", identity = identity, account = saved,
+                timeoutMs = if (startup) 5000 else null)
+            verified = saved
+        }.restore(retries = if (startup) 10 else 0, isCurrent = isCurrent)
+        synchronized(credentialLock) {
+            if (isCurrent()) account = verified.takeIf { result == UuSavedLoginFlow.Result.RESTORED }
+        }
         return result
     }
 

@@ -46,7 +46,7 @@ internal class SpatialSessionController(context: Context) : AutoCloseable {
     init {submit {restoreNow()}}
     private fun restoreNow() {
         try {
-            val restored=api.restoreSavedLogin()
+            val restored=api.restoreSavedLogin(startup = true) { alive.get() }
             signedInOnUi(restored==UuSavedLoginFlow.Result.RESTORED)
             onUi {canRetryRestore=restored==UuSavedLoginFlow.Result.RETRY;if(canRetryRestore) status="登录验证未完成，请检查网络后重试恢复"}
             if(api.account!=null) refreshNow()
@@ -120,7 +120,7 @@ internal class SpatialSessionController(context: Context) : AutoCloseable {
                         if(message.contains("设置")) window.settingsStatus=message
                     }
                     if(message.contains("失败") || message.contains("超时") || message.contains("拒绝")) {lastError="${device.alias} · $message";status=lastError}
-                }}, {_,_->}, {onUi {remove(id)}})
+                }}, onUnexpectedDisconnect = {onUi {remove(id)}})
                 val window=StreamWindow(id,device,session) {UuRoomRelease.cancel(room)}
                 session.videoSizeListener={w,h -> onUi {window.width=w;window.height=h}}
                 session.windowInfoListener={pane,_,name,w,h -> if(pane==0) onUi {window.screenName=name;window.width=w;window.height=h}}

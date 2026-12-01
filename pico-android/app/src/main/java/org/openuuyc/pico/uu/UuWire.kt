@@ -212,6 +212,12 @@ internal object UuWire {
         }
     }
 
+    /** Read-only UU SimpleAction 22: refresh inventory without switching capture. */
+    fun screenRefresh(sequence: Long): ByteArray = message { out ->
+        integer(out, 1, sequence)
+        bytes(out, 3, message { integer(it, 1, 22) })
+    }
+
     fun echoRequest(): ByteArray {
         // PbControlMessage.payload = SimpleAction(field3)
         val action = message { simple ->
