@@ -104,6 +104,7 @@ internal class UuFileTransfers(private val next: ()->Long,private val send: (Byt
             val confirm=expect(j,3,1)
             check(confirm.body.number(3)==1L && confirm.body.number(2)==0L) {"远端拒绝准备文件或跳过了文件"}
             var position=confirm.body.number(4);check(position in 0..size) {"无效续传位置"}
+            notify(position,size) // Keep resumed bytes out of throughput measurements.
             source().also {j.resource=it}.use {input->
                 var remaining=position
                 while(remaining>0) {check(j);val skipped=input.skip(remaining);if(skipped>0) remaining-=skipped else {check(input.read()>=0) {"源文件短于续传位置"};remaining--}}
@@ -146,7 +147,7 @@ internal class UuFileTransfers(private val next: ()->Long,private val send: (Byt
                     val p=incoming(j);check(!p.response && p.index in listOf(1,-1)) {"下载响应状态不符"}
                     when(p.kind) {
                         3->{check(!opened && p.index==1 && p.body.number(3)==total) {"文件准备数据不符"};opened=true
-                            transmit(j,true,3,fields(j,1) {UuWire.integer(it,3,1)},p.header)}
+                            transmit(j,true,3,fields(j,1) {UuWire.integer(it,3,1)},p.header);notify(0,total)}
                         4->{check(opened && !completed && p.index==1) {"未准备接收文件"}
                             val block=p.body.number(2).toInt();val data=p.body.data(3) ?: error("缺少文件块")
                             check(block==lastBlock+1 && data.isNotEmpty() && data.size<=204800 && position+data.size<=total) {"文件块乱序或超过声明长度"}

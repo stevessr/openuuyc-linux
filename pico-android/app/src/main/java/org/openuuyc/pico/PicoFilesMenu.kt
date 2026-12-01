@@ -11,17 +11,21 @@ internal object PicoFilesMenu {
             val text=TextView(activity).apply {setPadding(24,20,24,20);this.text="准备传输…"}
             val progress=AlertDialog.Builder(activity).setTitle(title).setView(text).setNegativeButton("取消") {_,_->session.transfers.cancel()}.create()
             progress.setOnCancelListener {session.transfers.cancel()};progress.show()
-            val started = android.os.SystemClock.elapsedRealtime()
+            val rate = org.openuuyc.pico.uu.UuTransferRate()
+            val clock = android.os.SystemClock::elapsedRealtime
+            fun speed(value: Long) =
+                android.text.format.Formatter.formatShortFileSize(activity,value) + "/s"
             start({bytes,total->
-                val elapsed = android.os.SystemClock.elapsedRealtime() - started
-                val speed = if (elapsed > 0 && bytes > 0)
-                    android.text.format.Formatter.formatShortFileSize(activity, (bytes * 1000.0 / elapsed).toLong()) + "/s"
-                else "—"
-                activity.runOnUiThread {if(progress.isShowing) text.text="$bytes / $total B · $speed"}
-            }, {error->activity.runOnUiThread {
+                val snapshot=rate.observe(bytes,clock())
+                val current=snapshot.recent?.let(::speed) ?: "—"
+                activity.runOnUiThread {if(progress.isShowing) text.text="$bytes / $total B · $current"}
+            }, {error->
+                val average=if(error==null) rate.average(clock())?.let { " · 平均 ${speed(it)}" }.orEmpty() else ""
                 val finished = java.text.DateFormat.getDateTimeInstance().format(java.util.Date())
-                progress.dismiss();status("$title · $finished · ${error ?: "文件传输完成"}")
-            }})
+                activity.runOnUiThread {
+                    progress.dismiss();status("$title · $finished · ${error ?: "文件传输完成"}$average")
+                }
+            })
         }
 
         val history=mutableListOf<String>()
