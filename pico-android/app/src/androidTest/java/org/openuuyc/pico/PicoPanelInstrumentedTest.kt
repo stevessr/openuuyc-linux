@@ -325,13 +325,12 @@ class PicoPanelInstrumentation : Instrumentation() {
             val homeRect=PicoXrMenuHit.toolbarRect(5)
             menu.activate((homeRect[0]+homeRect[2])/2400,(homeRect[1]+homeRect[3])/1600)
             assertEquals(1,home);reader.acquireLatestImage()?.close()
-            // toolbarRect(4) (环境) and toolbarRect(5) (主页面) sit on opposite wedges, so
-            // a second activate() through toolbarRect(4) reads the seam and lands back on
-            // 主页面 in a fresh synthetic surface (verified on PICO 2026-11-22). The env page
-            // reached here belongs to the home tap, and the appearance callback fires only
-            // when a value changes, so drive it through the MR 透视 toggle below.
-            val toggle=PicoXrMenuHit.settingsRect(0)
-            menu.activate((toggle[0]+toggle[2])/2400,(toggle[1]+toggle[3])/800)
+            // Home and Environment are independent root actions. Toggle through the
+            // current 1200 × 800 dropdown geometry, not the retired 400 px settings grid.
+            val environment=PicoXrMenuHit.toolbarRect(4)
+            menu.activate((environment[0]+environment[2])/2400,(environment[1]+environment[3])/1600)
+            reader.acquireLatestImage()?.close()
+            menu.activate(.5f,(PicoXrDropdownLayout.ROW_TOP+20f)/800f)
             assertEquals(1,appearance);reader.acquireLatestImage()?.close()
         } finally {menu.close();reader.close()}
     }

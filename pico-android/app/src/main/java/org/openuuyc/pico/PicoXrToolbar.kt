@@ -204,6 +204,56 @@ internal class PicoXrToolbar(
     private fun options(title: String, labels: List<String>, selected: Int, apply: (Int)->Unit) {
         optionIcons=emptyList();optionTitle=title;optionLabels=labels;optionSelected=selected;optionOffset=PicoXrDropdownLayout.pageOf(selected);optionApply=apply
     }
+    private val windowUpdates = android.os.Handler(android.os.Looper.getMainLooper())
+    private var windowPoll: Runnable? = null
+
+    private fun showRemoteWindows(direct: UuDirectSession, refresh: Boolean = false) {
+        windowPoll?.let(windowUpdates::removeCallbacks)
+        if(refresh) direct.requestRemoteWindows("list")
+        fun show(state: org.openuuyc.pico.uu.UuRemoteWindows.Snapshot, keepOffset: Boolean) {
+            val offset = optionOffset
+            val labels = mutableListOf<String>()
+            val actions = mutableListOf<() -> Unit>()
+            fun add(label: String, action: () -> Unit = {showRemoteWindows(direct)}) {labels.add(label);actions.add(action)}
+            if(state.pending) add("等待远端窗口回执…")
+            else {
+                add("刷新远端窗口") {showRemoteWindows(direct,refresh=true)}
+                if(state.message.isNotBlank()) add(state.message)
+                state.rows.forEach { row ->
+                    val name = row.title.ifBlank {row.app}.ifBlank {row.id}
+                    add("${if(row.focused) "✓ " else ""}$name · ${row.current ?: "未知尺寸"}") {
+                        check(direct.requestRemoteWindows("focus",row.id)) {"聚焦未发送；请刷新窗口列表"}
+                        showRemoteWindows(direct)
+                    }
+                    if(row.sizes.isNotEmpty()) add("调整尺寸 · $name ›") {
+                        options("窗口尺寸",row.sizes.map {it.toString()},row.sizes.indexOf(row.current)) { index ->
+                            check(session()===direct) {"当前串流已切换"}
+                            check(direct.requestRemoteWindows("resize",row.id,row.sizes[index])) {"尺寸请求未发送；请刷新窗口列表"}
+                            showRemoteWindows(direct)
+                        }
+                    }
+                }
+            }
+            options("远端窗口",labels,-1) { index ->
+                check(session()===direct) {"当前串流已切换"}
+                actions[index]()
+            }
+            if(keepOffset) optionOffset=PicoXrDropdownLayout.clampOffset(offset,labels.size)
+        }
+        val poll = object : Runnable {
+            var current = direct.remoteWindowsSnapshot()
+            override fun run() {
+                if(optionTitle!="远端窗口" || session()!==direct) return
+                val next=direct.remoteWindowsSnapshot()
+                if(next!=current) {current=next;show(next,keepOffset=true);draw()}
+                windowUpdates.postDelayed(this,350)
+            }
+        }
+        show(poll.current,keepOffset=optionTitle=="远端窗口")
+        windowPoll=poll
+        windowUpdates.postDelayed(poll,350)
+    }
+
     private fun bitrate(current: org.openuuyc.pico.uu.UuCaptureSettings, direct: UuDirectSession) {
         bitrateDraft=current.bitrateMbps.coerceIn(1,500)
         options("自定义码率",emptyList(),-1) {
@@ -484,6 +534,7 @@ internal class PicoXrToolbar(
             PicoXrDropdownRow("编码偏好",when(c.codec) {1->"H.264";2->"H.265";5->"AV1";else->"自动"})
         )+scaleRows+listOf(
             PicoXrDropdownRow("显示器分辨率与 DPI","当前屏幕 ›"),
+            PicoXrDropdownRow("远端窗口","聚焦与尺寸 ›",enabled=session()?.remoteWindowsAvailable()==true),
             PicoXrDropdownRow("高级设置","›"),
             PicoXrDropdownRow("返回串流设置",kind=PicoXrDropdownRow.ACTION)
         )
@@ -736,6 +787,7 @@ internal class PicoXrToolbar(
                 val values=direct.settingsSnapshot(targetScreen).selectableProfiles()
                 options("编码偏好",values.map {when(it.codec) {0->"自动";1->"H.264";2->"H.265";else->"编码 ${it.codec}"}},values.indexOfFirst {it.codec==current.codec}) {set(current.copy(codec=values[it].codec,fps=minOf(current.fps,values[it].fps),maxWidth=minOf(current.maxWidth,values[it].width),maxHeight=minOf(current.maxHeight,values[it].height)))}
             }
+            "远端窗口"->showRemoteWindows(direct,refresh=true)
             "显示器分辨率与 DPI"->{
                 val state=direct.settingsSnapshot(targetScreen)
                 val source=state.screens.firstOrNull {it.id==state.selected} ?: return
@@ -1085,5 +1137,5 @@ internal class PicoXrToolbar(
         finally { canvas?.let { runCatching { surface.unlockCanvasAndPost(it) } } }
     }
     fun releaseKeyboardKeys() {keyboardKeys.release();draw()}
-    fun close() { closeTerminal();voiceCancel();optionApply=null;keyboardKeys.release();surface.release() }
+    fun close() { windowPoll?.let(windowUpdates::removeCallbacks);windowPoll=null;closeTerminal();voiceCancel();optionApply=null;keyboardKeys.release();surface.release() }
 }
