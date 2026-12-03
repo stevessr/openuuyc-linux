@@ -213,8 +213,12 @@ impl Encoder {
     /// Applies a new rate. Returns whether a keyframe should follow.
     pub fn configure_rate(&mut self, rate: Rate) -> Result<bool, EncodeError> {
         let key = self.rate.quality != rate.quality || rate.fps != self.rate.fps;
+        // The caller hands over the current rate on every frame, so an
+        // unconditional dirty flag would resubmit the three rate-control
+        // parameter buffers per frame and restart the driver's ABR state each
+        // time. Only a rate the buffers actually carry invalidates them.
+        self.rc_dirty |= rate.fps != self.rate.fps || rate.target != self.rate.target;
         self.rate = rate;
-        self.rc_dirty = true;
         Ok(key)
     }
 

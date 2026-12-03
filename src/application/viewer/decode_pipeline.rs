@@ -229,6 +229,10 @@ pub(super) fn decoder_manager(
     let mut active_codec = config.codec;
     // Only log the format when it actually changes, not once per frame.
     let mut last_format_label: Option<String> = None;
+    // 参数集随关键帧到达，因此解析出的格式在两次关键帧之间不变。Delta 帧
+    // 沿用上次结果，不必把整个接入单元按 Annex-B 再扫一遍（1080p 每帧
+    // 30–100 KB，4K 更多），那本来是解码线程在和真正的解码抢时间。
+    let mut parsed_format: Option<(VideoCodec, VideoFormatSignature)> = None;
     // Open against real SPS/PPS/VPS and coded dimensions. The local display
     // is only a startup hint, not the compressed stream's allocation geometry.
     let mut pool: Option<DecoderPool> = None;
@@ -304,9 +308,18 @@ pub(super) fn decoder_manager(
         let frame_id = frame.frame_id;
         let keyframe = frame.keyframe;
         let timestamp = frame.rtp_timestamp;
-        let format = frame
-            .parameter_format
-            .or_else(|| parse_stream_format(frame.codec, &frame.data));
+        let reuse_parsed = !frame.keyframe
+            && frame.codec != VideoCodec::Av1
+            && parsed_format.is_some_and(|(codec, _)| codec == frame.codec);
+        let format = match frame.parameter_format {
+            Some(format) => Some(format),
+            // AV1 的 sequence header 可以跟在一帧的任意位置，仍按帧解析。
+            None if reuse_parsed => parsed_format.map(|(_, format)| format),
+            None => parse_stream_format(frame.codec, &frame.data),
+        };
+        if let Some(format) = format {
+            parsed_format = Some((frame.codec, format));
+        }
         if pool.is_none() {
             if startup_sender.is_none() && !keyframe {
                 completion.complete(VideoDecodeResult::RequestKeyframe);

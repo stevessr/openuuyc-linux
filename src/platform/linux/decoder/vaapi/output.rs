@@ -74,17 +74,18 @@ fn pack_planes(bytes: &[u8], info: &VAImage, rect: VisibleRect) -> Result<Vec<u8
     };
     let (luma_start, luma_pitch) = region(0, y, height, width)?;
     let (chroma_start, chroma_pitch) = region(1, y / 2, chroma_height, chroma_width)?;
-    let mut packed = vec![0; total];
+    // 每个字节下面都会写到，先清零只是白付一次 3 MiB 的 memset；这条路径
+    // 本身就是 CPU 回读兜底，能省的带宽都要省。
+    let mut packed = Vec::with_capacity(total);
     for row in 0..height {
         let source = luma_start + row * luma_pitch;
-        packed[row * width..(row + 1) * width].copy_from_slice(&bytes[source..source + width]);
+        packed.extend_from_slice(&bytes[source..source + width]);
     }
     for row in 0..chroma_height {
         let source = chroma_start + row * chroma_pitch;
-        let target = luma_bytes + row * chroma_width;
-        packed[target..target + chroma_width]
-            .copy_from_slice(&bytes[source..source + chroma_width]);
+        packed.extend_from_slice(&bytes[source..source + chroma_width]);
     }
+    debug_assert_eq!(packed.len(), total);
     Ok(packed)
 }
 

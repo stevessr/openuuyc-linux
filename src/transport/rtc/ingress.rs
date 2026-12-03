@@ -91,8 +91,11 @@ impl OrderedVideoIngress {
                 }
             };
             let wire_bytes = incoming.data.len();
-            let mut raw = incoming.data.as_ref();
-            let packet = match RtpPacket::unmarshal(&mut raw) {
+            // Parse straight out of the shared datagram: `Buf for Bytes` hands the
+            // payload and every extension out as slices of it, while `&[u8]` copies
+            // each one — one payload copy plus one per extension, per packet.
+            let mut owned = incoming.data.clone();
+            let packet = match RtpPacket::unmarshal(&mut owned) {
                 Ok(packet) => packet,
                 Err(error) => {
                     tracing::debug!(%error, ordinal = incoming.ordinal, wire_bytes,

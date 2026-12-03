@@ -86,8 +86,9 @@ struct CaptureSlot {
 }
 
 /// Whether a frame differs from the previous one, judged from a strided
-/// sample of its pixels. A few kilobytes are read per frame, which is enough
-/// to tell a moving desktop from a still one without comparing 16 MiB.
+/// sample of its pixels. A hundred rows are read per frame (about 1 MB at
+/// 2560 wide), which is enough to tell a moving desktop from a still one
+/// without comparing the whole 16 MiB.
 #[cfg(target_os = "linux")]
 fn sampled_change(previous: &mut Option<Vec<u8>>, pixels: &[u8], width: u32, height: u32) -> bool {
     // Whole rows, spread over the frame: a small moving window spans many rows,
@@ -101,15 +102,21 @@ fn sampled_change(previous: &mut Option<Vec<u8>>, pixels: &[u8], width: u32, hei
         return false;
     }
     let step = (lines / ROWS).max(1);
-    let mut current = Vec::with_capacity(ROWS * row);
-    for line in (0..lines).step_by(step).take(ROWS) {
+    let sampled = (0..lines).step_by(step).take(ROWS).count();
+    // 采样缓冲原地比较再原地覆盖：每帧新建 1 MiB 再丢掉，等于给编码线程
+    // 白加一次分配和一次整块拷贝，144 Hz 下就是每秒 150 MB 的额外走动。
+    let sample = previous.get_or_insert_with(Vec::new);
+    let mut changed = sample.len() != sampled * row;
+    sample.resize(sampled * row, 0);
+    for (index, line) in (0..lines).step_by(step).take(ROWS).enumerate() {
         let start = line * row;
-        current.extend_from_slice(&pixels[start..start + row]);
+        let fresh = &pixels[start..start + row];
+        let slot = &mut sample[index * row..(index + 1) * row];
+        if !changed && slot != fresh {
+            changed = true;
+        }
+        slot.copy_from_slice(fresh);
     }
-    let changed = previous
-        .as_ref()
-        .is_none_or(|old| old.len() != current.len() || old != &current);
-    *previous = Some(current);
     changed
 }
 
