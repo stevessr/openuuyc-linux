@@ -178,6 +178,40 @@ impl Frame {
     const fn is_nv12(&self) -> bool {
         matches!(self.planes, Planes::Nv12 { .. })
     }
+
+    fn picture(&self) -> Picture {
+        Picture {
+            nv12: self.is_nv12(),
+            width: self.width,
+            height: self.height,
+            aliased: self.lease.is_some(),
+        }
+    }
+}
+
+/// What the bound picture allows a new upload to do, without its resources.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Picture {
+    nv12: bool,
+    width: u32,
+    height: u32,
+    /// Whether the textures alias the decoder's exported surface, which makes
+    /// them sampling-only.
+    aliased: bool,
+}
+
+impl Picture {
+    /// Whether an upload of this shape can reuse the bound picture's textures.
+    ///
+    /// An imported picture is created with `TEXTURE_BINDING` alone, so a
+    /// `write_texture` into it is a validation error -- fatal by default in
+    /// wgpu -- and not a fallback. The bound picture stops being an import only
+    /// once an upload of this layer replaces it, so a CPU frame that arrives
+    /// after the decoder fell back (its VA-API session died, or the export
+    /// failed) always gets textures of its own.
+    const fn accepts(self, nv12: bool, width: u32, height: u32) -> bool {
+        !self.aliased && self.nv12 == nv12 && self.width == width && self.height == height
+    }
 }
 
 pub(crate) struct VideoLayer {
@@ -309,10 +343,10 @@ impl VideoLayer {
             width > 0 && height > 0 && pixels.len() >= (width as usize * height as usize * 4),
             "视频帧尺寸与数据不匹配"
         );
-        let reuse = matches!(
-            &self.frame,
-            Some(frame) if !frame.is_nv12() && frame.width == width && frame.height == height
-        );
+        let reuse = self
+            .frame
+            .as_ref()
+            .is_some_and(|frame| frame.picture().accepts(false, width, height));
         if !reuse {
             let texture = plane(device, width, height, wgpu::TextureFormat::Rgba8Unorm);
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -349,8 +383,7 @@ impl VideoLayer {
         else {
             anyhow::bail!("视频纹理不可用");
         };
-        write_plane(queue, texture, width, height, 4, pixels);
-        Ok(())
+        write_plane(queue, texture, width, height, 4, pixels)
     }
 
     /// `data` is packed NV12: a `width * height` luma plane followed by an
@@ -372,10 +405,10 @@ impl VideoLayer {
                 && data.len() >= luma_bytes + chroma_width as usize * chroma_height as usize * 2,
             "视频帧尺寸与数据不匹配"
         );
-        let reuse = matches!(
-            &self.frame,
-            Some(frame) if frame.is_nv12() && frame.width == width && frame.height == height
-        );
+        let reuse = self
+            .frame
+            .as_ref()
+            .is_some_and(|frame| frame.picture().accepts(true, width, height));
         if !reuse {
             let luma = plane(device, width, height, wgpu::TextureFormat::R8Unorm);
             let chroma = plane(
@@ -423,7 +456,7 @@ impl VideoLayer {
         else {
             anyhow::bail!("视频纹理不可用");
         };
-        write_plane(queue, luma, width, height, 1, &data[..luma_bytes]);
+        write_plane(queue, luma, width, height, 1, &data[..luma_bytes])?;
         write_plane(
             queue,
             chroma,
@@ -431,8 +464,7 @@ impl VideoLayer {
             chroma_height,
             2,
             &data[luma_bytes..],
-        );
-        Ok(())
+        )
     }
 
     pub(crate) fn draw(
@@ -591,7 +623,14 @@ fn write_plane(
     height: u32,
     bytes_per_texel: u32,
     data: &[u8],
-) {
+) -> Result<()> {
+    // wgpu treats a write into a texture without COPY_DST as a validation error
+    // and, with its default handler, aborts the process. Report it and let the
+    // player surface the frame as failed instead.
+    anyhow::ensure!(
+        texture.usage().contains(wgpu::TextureUsages::COPY_DST),
+        "视频纹理不可写：缺少 COPY_DST"
+    );
     let needed = (width * bytes_per_texel) as usize * height as usize;
     queue.write_texture(
         wgpu::TexelCopyTextureInfo {
@@ -612,6 +651,7 @@ fn write_plane(
             depth_or_array_layers: 1,
         },
     );
+    Ok(())
 }
 
 /// 屏幕方向 → 纹理坐标的旋转矩阵（列主序，和着色器里 `mat2x2` 的写法一致）。
@@ -689,7 +729,28 @@ fn fs_nv12(in: VertexOutput) -> @location(0) vec4<f32> {
 
 #[cfg(test)]
 mod tests {
-    use super::uv_rotation;
+    use super::{Picture, uv_rotation};
+
+    /// 解码器回退到 CPU 回读时，上一帧的 dmabuf 纹理还在画面上：它只带
+    /// TEXTURE_BINDING，再写进去就是 wgpu 的验证错误（默认直接 panic）。
+    #[test]
+    fn an_imported_picture_is_never_an_upload_target() {
+        let imported = Picture {
+            nv12: true,
+            width: 1920,
+            height: 1080,
+            aliased: true,
+        };
+        assert!(!imported.accepts(true, 1920, 1080));
+
+        let uploaded = Picture {
+            aliased: false,
+            ..imported
+        };
+        assert!(uploaded.accepts(true, 1920, 1080));
+        assert!(!uploaded.accepts(true, 1280, 720));
+        assert!(!uploaded.accepts(false, 1920, 1080));
+    }
 
     /// 屏幕四角的 `corner`（和顶点着色器里一样：左上、右上、左下、右下）各采到纹理的哪一点。
     fn sampled_corners(degrees: u16) -> [(f32, f32); 4] {
