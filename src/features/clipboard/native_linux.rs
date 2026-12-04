@@ -1173,19 +1173,49 @@ fn accept_offer(
     match format.local {
         13 => {
             let text = utf16_text(&data)?;
-            write_text(state, &text)?;
+            accept_text(state, session.id, text)?;
         }
         1 => {
             let text = String::from_utf8_lossy(&data)
                 .trim_end_matches('\0')
                 .replace("\r\n", "\n");
-            write_text(state, &text)?;
+            accept_text(state, session.id, text)?;
         }
-        8 | 17 => write_image(state, &data)?,
+        8 | 17 => accept_image(state, session.id, &data)?,
         _ => return Ok(()),
     }
     *lock(&session.error) = None;
     Ok(())
+}
+
+/// 把远端发来的文本写进本地剪贴板，再广告给其它会话：一台设备复制的东西，接在
+/// 同一台主控上的另一台设备也应该粘得出来（剪贴板是几台机器共用的一个中枢）。
+///
+/// 同一份内容已经在本地时什么都不做。另一台设备收到广播会写自己的剪贴板，它的
+/// 剪贴板监视再把同一份提回来；不比较内容的话两台设备会来回互推。
+fn accept_text(state: &mut State, source: u64, text: String) -> Result<()> {
+    if state.local.text.as_deref() == Some(text.as_str())
+        && state.local.image.is_none()
+        && state.local.sources.is_empty()
+    {
+        return Ok(());
+    }
+    write_text(state, &text)?;
+    announce(state, Some(source))
+}
+
+/// 同上，图片按像素比较：同一张图经另一台设备重新编码成 DIB 时字节会变，比像素
+/// 才不会把回声当成一次新复制。文本和文件不参与这一份。
+fn accept_image(state: &mut State, source: u64, dib: &[u8]) -> Result<()> {
+    if let Some(current) = state.local.image.as_deref()
+        && state.local.text.is_none()
+        && (current == dib
+            || matches!((dib_to_rgba(dib), dib_to_rgba(current)), (Ok(a), Ok(b)) if a == b))
+    {
+        return Ok(());
+    }
+    write_image(state, dib)?;
+    announce(state, Some(source))
 }
 
 fn descriptor_format() -> u32 {
@@ -1658,8 +1688,24 @@ fn poll_local(state: &mut State, sides: Sides) -> Result<()> {
         state.published.clear();
         return Ok(());
     }
+    announce(state, None)
+}
+
+/// 把本地剪贴板当前这一份广告给所有会话，except 是刚把它送来的那个，不回发。
+///
+/// 这不只是把本地复制广播出去：远端复制写进本地剪贴板之后也要走这一遍，一台
+/// 设备复制的东西才能在主控上被另一台设备粘出来（剪贴板是几台机器共用的一个
+/// 中枢）。回声由 accept_text/accept_image 的内容比较挡住：对面收到广播会写
+/// 自己的剪贴板并把同一份再提回来，内容没变就什么都不做。
+fn announce(state: &mut State, except: Option<u64>) -> Result<()> {
     let ids = state.local.format_ids();
+    if ids.is_empty() {
+        return Ok(());
+    }
     for session in sessions(state) {
+        if except == Some(session.id) {
+            continue;
+        }
         let links = formats::outgoing(
             &ids,
             session.platform.load(Ordering::Acquire),
