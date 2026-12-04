@@ -1,6 +1,6 @@
 use super::*;
 use crate::account::api::Entitlements;
-use crate::protocol::entitlements::Snapshot;
+use crate::protocol::entitlements::{Snapshot, client_side_enforced};
 use std::time::Duration;
 use tokio::sync::{oneshot, watch};
 
@@ -150,6 +150,17 @@ pub(super) fn require(
     value: Option<serde_json::Value>,
     label: &str,
 ) -> Result<()> {
+    // 「同时多设备」和「多屏独立窗口」是客户端自己的结构能力：服务端不靠这两份
+    // 权益决定画面能不能看，免费账号缺权益时客户端照样放行，只留一条日志。
+    // 画质、帧率、码率、HDR 这些仍按官方权益拦，免得向对端要它给不了的东西。
+    if matches!(feature, "multi_window" | "multi_channel") && !client_side_enforced() {
+        tracing::debug!(
+            feature,
+            label,
+            "account rights do not list this feature; allowing it"
+        );
+        return Ok(());
+    }
     if let Some(table) = state
         .entitlements
         .as_ref()

@@ -7,6 +7,17 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// 官方客户端会按账号权益在连接前拦下的「结构性」功能：同时连接多台设备与多屏
+/// 独立窗口。免费账号、自建服务端和内测环境经常拿不到这两份权益，服务端却不一定
+/// 真拦——客户端抢先拒绝，会让 README 里写着的功能直接消失。默认放行并交给服务端
+/// 裁决；要与官方逐字一致时设 `OPENUUYC_ENTITLEMENTS=official`。
+pub(crate) fn client_side_enforced() -> bool {
+    matches!(
+        std::env::var("OPENUUYC_ENTITLEMENTS").as_deref(),
+        Ok("1" | "true" | "yes" | "official")
+    )
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Period {
     pub start_time: Option<i64>,

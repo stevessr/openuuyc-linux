@@ -109,7 +109,7 @@ niri 原生窗口（`NIRI_SOCKET`）。该功能经现有已授权会话的私�
 | --- | --- | --- | --- | --- | --- |
 | 登录方式 | ✅ 扫码 / 短信 | ✅ 未登录可游客协助 | ✅ 扫码 / 短信 | ✅ 未登录可游客协助 | ✅ 未登录可游客协助 |
 | 同账号连接 | ✅ 可同时连多台 | ✅ 需开“允许被控” | ✅ 可同时连多台 | ✅ 需开“允许被控” | ✅ 需开“允许被控” |
-| 账号权益 | ✅ 同步当前账号权益，多屏独立窗口需权益 | ✅ 按主控同步的权益放行 | ✅ 同左 | ✅ 同左 | ✅ 同左 |
+| 账号权益 | ✅ 同步当前账号权益；多设备/多屏独立窗口默认放行，`OPENUUYC_ENTITLEMENTS=official` 时按权益拦 | ✅ 按主控同步的权益放行 | ✅ 同左 | ✅ 同左 | ✅ 同左 |
 | 设备 ID / 验证码协助 | ✅ 含最近与收藏 | ✅ 账号及游客 | ✅ 含最近与收藏 | ✅ 账号及游客 | ✅ 账号及游客 |
 | 协助邀请链接 `uuremote://` | ✅ 可选接管协议 | — | ✅ 经 .desktop 登记 | — | — |
 | 画面采集 | — | ✅ DXGI 桌面复制 | — | ✅ NvFBC → MIT-SHM → 门户 | ⚠️ wlr-screencopy → 门户，需 XWayland；缩放桌面需 XWayland ≥ 23.1 |
@@ -491,7 +491,7 @@ sudo pacman -S --needed xdg-desktop-portal-gnome   # KDE 为 xdg-desktop-portal-
 - **更新**：「关于」页检查本 fork 的 Release，按基础版本再按 `linux.N` 构建号比较，有新版时打开发布页，由你下载 deb / AUR 包更新，不自动安装。发版构建的「关于」页显示完整 tag（如 `1.0.2-beta.5-linux.11`）；自己编译或 `openuuyc-git` 没有构建号，同一基础版本的任何发布都会提示更新。下面的「命令行更新」只适用于 Windows。
 - **Gamescope**：在 SteamOS 游戏模式中，将原生程序添加为非 Steam 游戏即可，无需指定兼容性工具。启动时处理显示连接与缩放，控制中心匹配当前屏幕尺寸；保留手动设置的缩放比例。登录凭据使用系统配置的 Secret Service，锁定时先请求解锁；KWallet 解锁窗口会关联到当前 Steam 应用。
 - **手柄**：Linux 主控通过系统 SDL2 2.0.6 及以上读取标准手柄（Arch 安装 `sdl2-compat`，Debian / Ubuntu 安装 `libsdl2-2.0-0`），支持双摇杆、十字键、按钮和双扳机，震动回传还需要 SDL2 2.0.9 及以上版本和兼容手柄。SteamDeck 的 Steam Input 选择手柄布局（例如「支持视角控制的手柄」）。开启远控输入、将焦点留在播放窗口并松开已有按键后开始转发；失焦、操作本地菜单、拔出或断开连接时释放远端状态并停止震动。
-- **环境变量**：`OPENUUYC_CAPTURE` 指定采集后端顺序（如 `nvfbc`、`wlr`、`x11,portal`）；VA-API 解码默认尝试通过 DMA-BUF 直接交给渲染器；不支持导入或导出失败时自动回退 CPU 回读，`OPENUUYC_ZEROCOPY=0` 可强制关闭（驱动接受导入但画面异常时也可使用）；门户采集默认请求 DMA-BUF 缓冲并在 GPU 上完成缩放与格式转换（零拷贝），合成器或驱动不支持时自动退回共享内存与 CPU 回读，`OPENUUYC_CAPTURE_DMABUF=0`、`OPENUUYC_GPU_CONVERT=0` 可分别强制关闭；`OPENUUYC_BACKEND=gl|vulkan` 指定界面后端；`WGPU_POWER_PREF=low|high|none` 控制适配器选择偏好（默认 `low`）；同账号同时连接多台设备默认交给服务端裁决，`OPENUUYC_MULTI_DEVICE=official` 恢复官方客户端按 `multi_channel` 权益抢先拒绝的行为。
+- **环境变量**：`OPENUUYC_CAPTURE` 指定采集后端顺序（如 `nvfbc`、`wlr`、`x11,portal`）；VA-API 解码默认尝试通过 DMA-BUF 直接交给渲染器；不支持导入或导出失败时自动回退 CPU 回读，`OPENUUYC_ZEROCOPY=0` 可强制关闭（驱动接受导入但画面异常时也可使用）；门户采集默认请求 DMA-BUF 缓冲并在 GPU 上完成缩放与格式转换（零拷贝），合成器或驱动不支持时自动退回共享内存与 CPU 回读，`OPENUUYC_CAPTURE_DMABUF=0`、`OPENUUYC_GPU_CONVERT=0` 可分别强制关闭；`OPENUUYC_BACKEND=gl|vulkan` 指定界面后端；`WGPU_POWER_PREF=low|high|none` 控制适配器选择偏好（默认 `low`）；同时连接多台设备与多屏独立窗口默认放行、交给服务端裁决（免费账号通常没有 `multi_channel`/`multi_window` 权益），`OPENUUYC_ENTITLEMENTS=official` 恢复官方客户端按这两份权益抢先拒绝的行为。
 
 `cargo dist` 只用于 Windows 打包，Linux 直接用 `cargo build`。
 

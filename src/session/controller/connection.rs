@@ -100,7 +100,7 @@ impl ResolvedConnection {
             })
             .await?;
             if shared::viewing_count(&self.client.account_generation()) > 0
-                && !super::multi_device_unrestricted()
+                && crate::protocol::entitlements::client_side_enforced()
                 && let Ok(table) = cancellable(cancel, self.client.account_entitlements()).await
             {
                 anyhow::ensure!(
