@@ -997,9 +997,11 @@ fn submit(
 ) -> Result<(u32, u32, Decoded, Surface), DecodeError> {
     // A driver-level failure is not worth retrying on the next keyframe; the
     // pool switches decoders immediately on HardwareFailure.
+    // 一个阶段失败就会让整个会话丢掉硬解（池子回退软解），所以这条值得 WARN：
+    // 只记 debug 时日志里只剩一句 "Fallback"，看不出是哪个 va* 调用拒绝的。
     let backend = |stage: &'static str| {
         move |error: cros_libva::VaError| {
-            tracing::debug!(%error, stage, "VA-API decode failed");
+            tracing::warn!(%error, stage, "VA-API decode failed");
             DecodeError::HardwareFailure
         }
     };

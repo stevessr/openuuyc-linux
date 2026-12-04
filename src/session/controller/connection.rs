@@ -100,11 +100,12 @@ impl ResolvedConnection {
             })
             .await?;
             if shared::viewing_count(&self.client.account_generation()) > 0
+                && !super::multi_device_unrestricted()
                 && let Ok(table) = cancellable(cancel, self.client.account_entitlements()).await
             {
                 anyhow::ensure!(
                     table.allows("multi_channel", None),
-                    "当前账号权益不支持同时连接多台设备"
+                    "当前账号权益不支持同时连接多台设备（OPENUUYC_MULTI_DEVICE=official 为官方行为）"
                 );
             }
             self.takeover = None;

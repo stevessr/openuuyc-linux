@@ -27,6 +27,16 @@ pub type ConnectionProgressReporter = Arc<dyn Fn(ConnectionProgress) + Send + Sy
 pub(crate) fn has_gui_connection(controller: &str, target: &str) -> bool {
     shared::get(&shared::key(controller, target)).is_some()
 }
+/// 官方把「同时连接多台设备」放在账号权益 `multi_channel` 里，客户端据此在第二路
+/// 连接前抢先拒绝。自建服务端、测试账号和内测环境往往没有这份权益，服务端却不一定
+/// 真拦第二路；抢先拒绝会让「同账号可同时连多台」这条功能对它们直接消失。所以默认
+/// 交给服务端裁决，想恢复官方行为设 `OPENUUYC_MULTI_DEVICE=official`。
+pub(crate) fn multi_device_unrestricted() -> bool {
+    !matches!(
+        std::env::var("OPENUUYC_MULTI_DEVICE").as_deref(),
+        Ok("0" | "false" | "no" | "off" | "official")
+    )
+}
 pub(crate) struct LocalConnectionActivity {
     pub viewing: bool,
     pub controlling: bool,
@@ -441,10 +451,11 @@ impl ControllerConnection {
                 crate::session::negotiation::ControlPurpose::Viewing
                     | crate::session::negotiation::ControlPurpose::Audio
             ) && shared::viewing_count(&account.account_generation()) > 0
+                && !multi_device_unrestricted()
             {
                 anyhow::ensure!(
                     table.allows("multi_channel", None),
-                    "当前账号权益不支持同时连接多台设备"
+                    "当前账号权益不支持同时连接多台设备（OPENUUYC_MULTI_DEVICE=official 为官方行为）"
                 );
             }
             crate::features::stream_control::constrain_initial(

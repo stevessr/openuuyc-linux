@@ -3460,15 +3460,11 @@ impl Player {
         let snapshot = control.snapshot();
         let selected = self.session.screen_id();
         let pending = self.pending.as_ref().map(|pending| pending.id);
-        let software = self.session.is_software();
-        // 拖出成独立窗口：软解一次只跟得上一条流，和 Windows 一样禁止；
-        // 只剩一块屏时拖出去会让原窗口空掉，也不允许。
-        let detachable = !software && tab_ids.len() > 1;
-        let detach_hint = if software {
-            "软解仅允许一个播放窗口，请使用标签切换屏幕"
-        } else {
-            "这个窗口只剩一块显示器，不能再拖出"
-        };
+        // 拖出成独立窗口：只剩一块屏时拖出去会让原窗口空掉，不允许。软解也允许
+        // 拖出——每块屏各用一个解码器，代价是 CPU 占用随窗口数线性增长，能不能
+        // 跑满由机器和画面负载决定，不再由客户端一刀切禁掉。
+        let detachable = tab_ids.len() > 1;
+        let detach_hint = "这个窗口只剩一块显示器，不能再拖出";
         // 刷新远端屏目录：窗口源在主机上按模拟屏上报（另有 1s 定时刷新），这里让
         // 对端立刻重新枚举一次——新开/关掉的窗口、改过的标题和尺寸。只读操作，正在
         // 切屏时也给点（切屏与重建目录不冲突），但 TEXT/PB 通道没就绪就没意义。
@@ -3537,7 +3533,7 @@ impl Player {
                                     &name,
                                     selected == id,
                                     pending == Some(id) || control.display_change_pending(id),
-                                    !software,
+                                    detachable,
                                     closable,
                                 )
                             })
