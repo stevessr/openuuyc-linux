@@ -734,7 +734,12 @@ impl DeviceCenterApp {
                     .inner_margin(egui::Margin::symmetric(12, 20)),
             )
             .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 6.0;
+                // 竖屏、平铺分栏、或者用户自己把窗口拖小的时候，侧栏高度不够，
+                // 6px 行距会把「本机诊断/关于」挤到账号卡片下面去；矮的时候收紧
+                // 行距和分组留白，让整组仍然放得下，不用滚。
+                let compact = ui.available_height() < 820.0;
+                ui.spacing_mut().item_spacing.y = if compact { 3.0 } else { 6.0 };
+                let group_gap = if compact { 8.0 } else { 14.0 };
                 let (row, response) =
                     ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
                 let response = response
@@ -790,7 +795,7 @@ impl DeviceCenterApp {
                         egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
                     )
                     .show(ui, |ui| {
-                        ui.add_space(24.0);
+                        ui.add_space(if compact { 10.0 } else { 24.0 });
                         let count = self
                             .devices
                             .as_ref()
@@ -824,7 +829,7 @@ impl DeviceCenterApp {
                             self.center_ui.page = Page::Management;
                         }
                         let terminals = crate::features::host::terminal::running();
-                        ui.add_space(14.0);
+                        ui.add_space(group_gap);
                         ui.label(RichText::new("本机被控").small().color(MUTED));
                         if nav_item(
                             ui,
@@ -835,7 +840,7 @@ impl DeviceCenterApp {
                         ) {
                             self.center_ui.page = Page::TerminalSessions;
                         }
-                        ui.add_space(14.0);
+                        ui.add_space(group_gap);
                         ui.label(RichText::new("远程协助").small().color(MUTED));
                         if nav_item(
                             ui,
@@ -859,7 +864,7 @@ impl DeviceCenterApp {
                         }
                         #[cfg(target_os = "linux")]
                         {
-                            ui.add_space(14.0);
+                            ui.add_space(group_gap);
                             ui.label(RichText::new("头显与串流").small().color(MUTED));
                             if nav_item(
                                 ui,
@@ -871,9 +876,9 @@ impl DeviceCenterApp {
                                 self.center_ui.page = Page::MrDevices;
                             }
                         }
-                        ui.add_space(14.0);
+                        ui.add_space(group_gap);
                         ui.separator();
-                        ui.add_space(8.0);
+                        ui.add_space(if compact { 4.0 } else { 8.0 });
                         if nav_item(
                             ui,
                             Icon::Settings,

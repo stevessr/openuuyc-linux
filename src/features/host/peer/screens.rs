@@ -353,9 +353,12 @@ impl Screens {
             headless: Default::default(),
             terminal: crate::features::host::terminal::shared(),
         };
-        state.refresh()?;
+        state.refresh().context("读取被控显示器清单")?;
         if let Some(selected) = selected {
-            state.start_at(0, selected, initial).await?;
+            state
+                .start_at(0, selected, initial)
+                .await
+                .context("启动被控视频采集")?;
         }
         Ok(state)
     }

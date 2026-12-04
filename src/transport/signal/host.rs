@@ -500,10 +500,19 @@ impl Session {
                                 }),
                             )
                         } else {
-                            let screen = displays.prepare(options.clone()).await?;
+                            let screen = displays
+                                .prepare(options.clone())
+                                .await
+                                .context("选择被控显示器")?;
                             display_ms = preparation_started.elapsed().as_millis();
                             let media_started = std::time::Instant::now();
-                            let media = lease.prepare_media(screen.clone(), encoding_settings.gpu_compatibility).await?;
+                            let media = lease
+                                .prepare_media(
+                                    screen.clone(),
+                                    encoding_settings.gpu_compatibility,
+                                )
+                                .await
+                                .context("准备被控媒体能力")?;
                             media_ms = media_started.elapsed().as_millis();
                             anyhow::ensure!(lease.requested(), "本次被控许可已失效");
                             let capabilities = encoding_settings.select(&media.codecs)?;
@@ -570,7 +579,8 @@ impl Session {
                                 .and_then(|data|crate::protocol::entitlements::Snapshot::new(data,options.current_server_time))
                                 .ok(),
                         )
-                        .await?;
+                        .await
+                        .context("启动被控会话")?;
                         tracing::info!(display_ms, media_ms,
                             peer_ms=peer_started.elapsed().as_millis(),
                             total_ms=preparation_started.elapsed().as_millis(),

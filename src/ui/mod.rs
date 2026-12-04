@@ -22,6 +22,7 @@ pub(crate) mod control;
 pub(crate) mod shutdown;
 
 pub(crate) mod window_manager;
+mod window_size;
 mod windows;
 
 mod app;

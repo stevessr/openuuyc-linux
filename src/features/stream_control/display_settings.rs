@@ -302,7 +302,10 @@ impl DisplayChanges {
 }
 
 pub(super) fn supported(state: &StreamControlState) -> bool {
-    state.features.as_ref().is_some_and(|p| p.is_windows())
+    state
+        .features
+        .as_ref()
+        .is_some_and(|p| p.is_windows() || p.is_linux())
         && protocol(state) == StreamControlProtocol::CaptureSetting
 }
 

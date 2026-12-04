@@ -690,7 +690,10 @@ async fn apply_setting(
     {
         return Ok(validation_errors);
     }
+    #[cfg(windows)]
     let mut conversion = false;
+    #[cfg(not(windows))]
+    let conversion = false;
     let mut current_id = id;
     if let Some(size) = size {
         if size != (info.screen.width, info.screen.height) {
@@ -699,6 +702,7 @@ async fn apply_setting(
                     .iter()
                     .any(|m| m.width == size.0 && m.height == size.1)
             });
+            #[cfg(windows)]
             if info.kind == 0 && !supported && setting.resolution_type == 2 {
                 let result = session.enter_super(size.0, size.1, 0, false).await;
                 match result {
@@ -716,6 +720,21 @@ async fn apply_setting(
                 }
             } else {
                 current_id = session.set_resolution(info.clone(), size.0, size.1).await?;
+            }
+            #[cfg(not(windows))]
+            if supported {
+                current_id = session.set_resolution(info.clone(), size.0, size.1).await?;
+            } else {
+                // Linux 没有 Windows 的超级屏驱动。主控请求一个本机不存在的
+                // 分辨率时保留当前物理模式，让主控自己缩放，而不是把整条会话
+                // 用「没有虚拟显示驱动」拒掉。窗口源不走这里，另有私有窗口拓展。
+                tracing::warn!(
+                    width = size.0,
+                    height = size.1,
+                    current_width = info.screen.width,
+                    current_height = info.screen.height,
+                    "Linux 被控端没有主控请求的分辨率，保留当前物理模式"
+                );
             }
             info = session.info(current_id)?;
         }

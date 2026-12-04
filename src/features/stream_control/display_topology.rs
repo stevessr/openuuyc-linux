@@ -203,7 +203,15 @@ impl DisplayTopology {
 }
 
 pub(super) fn support(state: &StreamControlState) -> DisplayTopologySupport {
-    let available = display_settings::supported(state) && state.peer_capture_setting >= 5;
+    // Virtual/super screen topology is still a Windows-host capability. Linux
+    // hosts now accept CaptureSetting for physical resolution and DPI, but must
+    // not advertise adding or removing virtual screens here.
+    let available = display_settings::supported(state)
+        && state
+            .features
+            .as_ref()
+            .is_some_and(|p| p.is_windows())
+        && state.peer_capture_setting >= 5;
     let super_screen = state.screens.iter().any(|s| s.display.screen_type == 2);
     let create_unavailable = if !available {
         Some("对端未开放虚拟屏")

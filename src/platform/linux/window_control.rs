@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MAX_REPLY: usize = 256 * 1024;
 const NIRI_PREFIX: &str = "niri:";
@@ -467,6 +467,47 @@ pub(crate) fn resize(id: &str, width: u32, height: u32) -> Result<()> {
     } else {
         bail!("unknown window ID")
     }
+}
+
+/// niri 的浮动窗口尺寸由客户端给（映射时发 0×0 configure），但客户端自己
+/// 没有协议请求"把我在合成器里改成多大"——只能在映射后走 niri 的 IPC。
+/// 控制中心用它把记住的页面大小收回来（`height` 已含自绘标题栏）。
+///
+/// 平铺的窗口不动：那一列多宽、多高归布局管，客户端去抢只会让分栏乱掉。
+pub(crate) fn resize_own_window(pid: u32, title: &str, width: u32, height: u32) -> Result<()> {
+    ensure!(
+        width <= u32::from(u16::MAX) && height <= u32::from(u16::MAX),
+        "窗口尺寸超出范围"
+    );
+    // 窗口建出来到 niri 列出来之间有一小段路；值得等，但不值得等到卡住启动。
+    let deadline = Instant::now() + Duration::from_millis(800);
+    let id = loop {
+        if let Some(id) = own_floating_window(&ipc(json!("Windows"))?, pid, title) {
+            break id;
+        }
+        ensure!(Instant::now() < deadline, "窗口还没有出现在 niri 里");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    ipc_many(&[
+        json!({"Action": {"SetWindowWidth": {"id": id, "change": {"SetFixed": width as u16}}}}),
+        json!({"Action": {"SetWindowHeight": {"id": id, "change": {"SetFixed": height as u16}}}}),
+    ])?;
+    Ok(())
+}
+
+fn own_floating_window(reply: &Value, pid: u32, title: &str) -> Option<u64> {
+    let windows = reply
+        .get("Windows")
+        .and_then(Value::as_array)
+        .or_else(|| reply.as_array())?;
+    windows
+        .iter()
+        .find(|window| {
+            window.get("pid").and_then(Value::as_u64) == Some(u64::from(pid))
+                && window.get("title").and_then(Value::as_str) == Some(title)
+                && window.get("is_floating").and_then(Value::as_bool) == Some(true)
+        })
+        .and_then(|window| window.get("id").and_then(Value::as_u64))
 }
 
 #[cfg(test)]

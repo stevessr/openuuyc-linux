@@ -20,9 +20,17 @@ impl Driver {
         match *self {}
     }
     pub(crate) fn device_instance() -> Result<String> {
+        tracing::error!(
+            backtrace = %std::backtrace::Backtrace::force_capture(),
+            "Linux 虚拟显示驱动 device_instance 被调用"
+        );
         bail!("Linux 被控端没有虚拟显示驱动")
     }
     pub(crate) fn open() -> Result<Self> {
+        tracing::error!(
+            backtrace = %std::backtrace::Backtrace::force_capture(),
+            "Linux 虚拟显示驱动 open 被调用"
+        );
         bail!("Linux 被控端没有虚拟显示驱动")
     }
     pub(crate) fn add(&self, _id: Uuid, _width: u32, _height: u32, _hz: u32) -> Result<Output> {

@@ -311,6 +311,12 @@ impl FeaturePolicy {
         self.platform == 1
     }
 
+    /// Linux peers advertise platform 4 in the capability exchange. They use
+    /// the same CaptureSetting RPC as Windows for display resolution and DPI.
+    pub(crate) fn is_linux(&self) -> bool {
+        self.platform == 4
+    }
+
     pub(crate) fn supports(&self, feature: Feature) -> bool {
         if matches!(feature, Feature::PortMapping) && self.platform == 2 {
             // Built-in Linux usbip/TCP implementation is shipped locally.

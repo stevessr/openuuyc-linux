@@ -199,12 +199,8 @@ pub(crate) struct Frame {
 /// The active RandR outputs, in the protocol's terms. The identity is the
 /// one the display topology uses, so screens and targets pair up exactly.
 pub(crate) fn screens() -> Result<Vec<Screen>> {
-    let monitors = match super::display::topology::Topology::query(true).and_then(|topology| {
-        let monitors = topology.monitors();
-        ensure!(!monitors.is_empty(), "没有检测到 X11 显示器");
-        Ok(monitors)
-    }) {
-        Ok(monitors) => monitors,
+    let topology = match super::display::topology::Topology::query(true) {
+        Ok(topology) => topology,
         Err(error) if wayland_session() => {
             if let Some(layout) = super::display::compositor_layout_soon() {
                 let screens = wayland_screens(&layout)?;
@@ -217,7 +213,9 @@ pub(crate) fn screens() -> Result<Vec<Screen>> {
         }
         Err(error) => return Err(error),
     };
-    ensure!(!monitors.is_empty(), "没有检测到显示器");
+    let monitors = topology.monitors();
+    ensure!(!monitors.is_empty(), "没有检测到 X11 显示器");
+    let targets = topology.targets().unwrap_or_default();
     monitors
         .into_iter()
         .map(|monitor| {
@@ -231,8 +229,11 @@ pub(crate) fn screens() -> Result<Vec<Screen>> {
                 top: monitor.top,
                 primary: monitor.primary,
                 fps: monitor.hz.filter(|hz| *hz > 1).unwrap_or(60),
-                // X11 has no per-output scale to report.
-                dpi_scale: None,
+                dpi_scale: targets
+                    .iter()
+                    .find(|target| target.identity == monitor.identity)
+                    .and_then(|target| target.dpi.as_ref())
+                    .map(|dpi| dpi.current),
                 hdr: false,
                 adapter: 0,
                 render_adapter: None,

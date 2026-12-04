@@ -169,6 +169,8 @@ impl State {
             screens = screens.len(),
             forced_virtual = options.force_virtual,
             saved_virtual = self.preferences.default_virtual,
+            saved_super = self.preferences.super_enabled,
+            saved_manual = self.preferences.manual.len(),
             "host initial display selection"
         );
         let choice = options.params.as_ref().map_or(0, |p| p.resolution_type);
@@ -194,7 +196,26 @@ impl State {
             screens = capture::screens()?;
         }
         if !options.force_virtual && self.preferences.super_enabled {
-            return self.enter_super(virtual_size.0, virtual_size.1, 0, true, lease);
+            // 自动重建只是恢复上次的偏好，不是主控这次的明确要求。多虚拟驱动
+            // 并存的环境里热插拔可能超时（「虚拟显示器创建后未出现」），或者旧
+            // 偏好来自另一套 Linux 上并不存在的驱动；为它把整次连接挡死会让这台
+            // 机器再也连不上。学 default_virtual 的降级：记警告、退回物理屏。
+            // 主控仍可在会话内重新手动进入超级屏。
+            match self.enter_super(virtual_size.0, virtual_size.1, 0, true, lease) {
+                Ok(screen) => return Ok(screen),
+                Err(error) => {
+                    tracing::warn!(
+                        error = %format!("{error:#}"),
+                        "按保存的偏好重建超级屏失败，改用物理显示器"
+                    );
+                    screens = capture::screens()?;
+                    if screens.is_empty() && !has_display {
+                        automatic =
+                            self.ensure_fallback_screen(virtual_size.0, virtual_size.1)?;
+                        screens = capture::screens()?;
+                    }
+                }
+            }
         }
         if options.force_virtual || self.preferences.default_virtual {
             // 「只用虚拟屏启动」在 Linux 上还没做：它要的是本机屏幕不再显示操作内容，
@@ -324,6 +345,21 @@ impl State {
                 .iter()
                 .any(|m| m.width == width && m.height == height)
             {
+                // 主控要的尺寸本机物理屏没有。Windows 借此进「超级屏」现造一个
+                // 模式；Linux 没有虚拟显示驱动，进超级屏只会把整次连接挡死。
+                // 保留被控端当前模式继续串流，让主控自己缩放，比连不上强。
+                #[cfg(not(windows))]
+                {
+                    tracing::warn!(
+                        requested_width = width,
+                        requested_height = height,
+                        width = selected.width,
+                        height = selected.height,
+                        "Linux 被控端没有主控请求的分辨率，保留当前物理模式继续连接"
+                    );
+                    return Ok(selected);
+                }
+                #[cfg(windows)]
                 return self.enter_super(width, height, 0, false, lease);
             }
             self.begin()?;

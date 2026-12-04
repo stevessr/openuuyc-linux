@@ -297,6 +297,14 @@ impl Topology {
         self.targets()
     }
     pub(crate) fn targets(&self) -> Result<Vec<Target>> {
+        // niri is the only backend that can change an output's logical scale or
+        // pick a physical mode through the compositor. Its JSON reply is the
+        // authority for both; RandR below only supplies the X11 rectangle.
+        let niri = if super::compositor::available() {
+            super::compositor::outputs().ok()
+        } else {
+            None
+        };
         Ok(self
             .visible()
             .map(|output| {
@@ -351,7 +359,14 @@ impl Topology {
                     virtual_provider: None,
                     modes,
                     preferred_mode,
-                    dpi: None,
+                    dpi: niri.as_ref().and_then(|outputs| outputs.get(&output.name)).map(|state| {
+                        let current = super::compositor::dpi_percent(state.scale);
+                        Dpi {
+                            current,
+                            recommended: current,
+                            supported: super::compositor::dpi_choices(current),
+                        }
+                    }),
                 }
             })
             .collect())
@@ -604,8 +619,21 @@ impl Target {
             .find(|t| t.identity == self.identity && t.available)
             .context("目标显示器已断开")
     }
-    pub(crate) fn set_dpi(&self, _requested: u32, _active: impl Fn() -> bool) -> Result<()> {
-        bail!("X11 不支持按显示器调整缩放")
+    pub(crate) fn set_dpi(&self, requested: u32, active: impl Fn() -> bool) -> Result<()> {
+        ensure!(
+            (100..=400).contains(&requested),
+            "不支持的缩放比例：{requested}%"
+        );
+        ensure!(
+            super::compositor::available(),
+            "当前桌面不能按显示器调整缩放（只有 niri 提供输出缩放接口）"
+        );
+        ensure!(active(), "显示操作已取消");
+        let connector = output_name(&self.identity);
+        let scale = f64::from(requested) / 100.0;
+        super::compositor::set_scale(connector, scale)?;
+        ensure!(active(), "显示操作已取消");
+        Ok(())
     }
     pub(crate) fn set_resolution(
         &self,
@@ -615,6 +643,30 @@ impl Target {
     ) -> Result<()> {
         let target = self.revalidate()?;
         ensure!(target.active, "目标显示器未启用");
+        if super::compositor::available() {
+            if let Ok(outputs) = super::compositor::outputs()
+                && outputs.contains_key(output_name(&self.identity))
+            {
+                ensure!(active(), "显示操作已取消");
+                super::compositor::set_logical_mode(output_name(&self.identity), width, height)?;
+                let deadline =
+                    std::time::Instant::now() + std::time::Duration::from_secs(3);
+                loop {
+                    ensure!(active(), "显示操作已取消");
+                    if Topology::query(true)?.monitors().iter().any(|monitor| {
+                        monitor.identity == self.identity
+                            && (monitor.width, monitor.height) == (width, height)
+                    }) {
+                        return Ok(());
+                    }
+                    ensure!(
+                        std::time::Instant::now() < deadline,
+                        "合成器没有确认显示模式 {width} × {height}"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+        }
         // Xwayland presents RandR as a shim over the Wayland compositor, which
         // owns the real modes; switching one there always fails with BadMatch
         // and can leave CRTCs switched off. Treat the mode as refused so the

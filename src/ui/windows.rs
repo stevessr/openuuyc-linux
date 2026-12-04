@@ -252,6 +252,32 @@ struct DesktopWindow {
     window: Arc<Window>,
     notification: Option<crate::platform::notifications::Placement>,
     floating: bool,
+    /// 控制中心主窗口把大小记下来；通知、观看和拖拽目标窗口不记。
+    remember_size: bool,
+    /// 拖动中拿到的新页面大小，停手之后再写盘。
+    pending_size: Option<egui::Vec2>,
+    /// 最近一次收到 `Resized` 的时刻，用来判断是否已经停手。
+    resized_at: Option<Instant>,
+}
+
+/// 把记住的页面大小夹到这次能用的大小里：不小于页面的最小尺寸，不大于主
+/// 显示器（减掉自绘标题栏）。换了小屏或者改了最小尺寸，记录不会变成一个
+/// 拖不到边角、或者干脆比屏幕还大的窗口。
+fn clamp_page(
+    page: egui::Vec2,
+    min: Option<egui::Vec2>,
+    caption_height: f32,
+    event_loop: &ActiveEventLoop,
+) -> egui::Vec2 {
+    let mut page = page.max(min.unwrap_or(egui::Vec2::ZERO));
+    if let Some(monitor) = event_loop.primary_monitor() {
+        let area = monitor.size().to_logical::<f32>(monitor.scale_factor());
+        page = page.min(egui::vec2(
+            area.width,
+            (area.height - caption_height).max(1.0),
+        ));
+    }
+    page
 }
 
 impl Runner {
@@ -272,6 +298,9 @@ impl Runner {
     // there; the destroy-and-recreate path exists for Wayland only.
     #[cfg_attr(windows, allow(unreachable_code, unused_variables, unused_mut))]
     fn hide_main(&mut self) {
+        if let Some(state) = self.state.as_mut() {
+            state.flush_size(true);
+        }
         let Some(state) = self.state.take() else {
             return;
         };
@@ -367,6 +396,23 @@ impl Runner {
             size.y += caption_height;
         }
         let min_inner_size = viewport_builder.min_inner_size;
+        // 上次退出时的页面大小，只在新建控制中心主窗口时用（从托盘恢复的窗口有
+        // 自己的物理尺寸，通知和拖拽目标窗口另有尺寸规则）。先夹进这次能用的范围，
+        // 免得换了显示器之后要一个比屏幕还大的窗口。
+        let restored_page = (restore.is_none()
+            && self.root
+            && !self.config.notification
+            && !self.config.floating)
+            .then(super::window_size::load)
+            .flatten()
+            .map(|page| clamp_page(page, min_inner_size, caption_height, event_loop));
+        if let Some(page) = restored_page {
+            viewport_builder = viewport_builder.with_inner_size(page);
+        }
+        // Wayland 的 app_id / X11 的 WM_CLASS：平铺合成器靠它给窗口配规则
+        // （niri 里一条 `match app-id="openuuyc"; open-floating true` 就把它当普通
+        // 浮动窗口），任务栏和截图工具也靠它认出这是 OpenUUYC。
+        viewport_builder = viewport_builder.with_app_id("openuuyc");
         let viewport_builder = viewport_builder.with_visible(false).with_decorations(false);
         // A window rebuilt for a second start takes that start's token. The
         // first control center window takes the token its launcher left in
@@ -504,18 +550,35 @@ impl Runner {
             window,
             notification,
             floating: self.config.floating,
+            remember_size: self.root && !self.config.notification && !self.config.floating,
+            pending_size: None,
+            resized_at: None,
         });
         if self.root {
             crate::application::bootstrap::ready();
         }
         let state = self.state.as_mut().expect("created desktop state");
         state.render()?;
+        // niri 的浮动窗口先按最小尺寸出现；映射完之后再请它按记住的大小摆。
+        #[cfg(target_os = "linux")]
+        if let Some(page) = restored_page {
+            super::window_size::restore_in_niri(state.window.title(), page);
+        }
         state.app.0.on_focus_changed(state.window.has_focus());
         self.finish_close(event_loop);
         Ok(())
     }
 
     fn finish_close(&mut self, event_loop: &ActiveEventLoop) {
+        // 收进托盘与真正退出，都让下一次打开沿用这一次拖出来的大小。
+        if self
+            .state
+            .as_ref()
+            .is_some_and(|state| state.hide_requested || state.close_requested)
+            && let Some(state) = self.state.as_mut()
+        {
+            state.flush_size(true);
+        }
         if self
             .state
             .as_ref()
@@ -537,6 +600,50 @@ impl Runner {
 }
 
 impl DesktopWindow {
+    /// 拖动中收到的新页面大小（不含自绘标题栏）。只对控制中心主窗口记：
+    /// 通知、观看窗口有自己的尺寸规则。
+    fn note_size(&mut self) {
+        if !self.remember_size {
+            return;
+        }
+        let size = self
+            .window
+            .inner_size()
+            .to_logical::<f32>(self.window.scale_factor());
+        if size.width < 1.0 || size.height < 1.0 {
+            return;
+        }
+        self.pending_size = Some(egui::vec2(
+            size.width,
+            (size.height - super::chrome::title_bar_height()).max(1.0),
+        ));
+        self.resized_at = Some(Instant::now());
+    }
+
+    /// 松手 300ms 之后才写盘：拖动时 `Resized` 每帧都来，没必要每帧建一个
+    /// 文件。最大化、全屏时的尺寸是合成器给的临时值，也不写。
+    fn flush_size(&mut self, force: bool) {
+        if !self.remember_size {
+            return;
+        }
+        let Some(page) = self.pending_size else {
+            return;
+        };
+        if !force
+            && self
+                .resized_at
+                .is_some_and(|at| at.elapsed() < Duration::from_millis(300))
+        {
+            return;
+        }
+        self.pending_size = None;
+        self.resized_at = None;
+        if self.window.is_maximized() || self.window.fullscreen().is_some() {
+            return;
+        }
+        super::window_size::save(page);
+    }
+
     /// Show the control center for a launch elsewhere. With the launcher's
     /// token the window is raised past focus-stealing prevention and the
     /// launch feedback ends; without one, or if that fails, it is shown as
@@ -570,6 +677,8 @@ impl DesktopWindow {
     }
 
     fn render(&mut self) -> Result<()> {
+        // 拖动改大小停下来一段时间后，才把最后的大小写进设置。
+        self.flush_size(false);
         self.next_repaint = None;
         self.last_frame = Some(Instant::now());
         if let Some(placement) = &mut self.notification {
@@ -776,6 +885,9 @@ impl ApplicationHandler<Event> for Runner {
                 state.schedule(Instant::now());
                 if let Some(placement) = &mut state.notification {
                     placement.refresh(&state.window);
+                }
+                if size.width != 0 && size.height != 0 {
+                    state.note_size();
                 }
                 state.presenter.resize(size)
             }

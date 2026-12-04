@@ -9,7 +9,10 @@
 //! 目前只有 niri 一个后端，因为它就在开发机上、能实测。加别的合成器时按同样的形状
 //! 加一条即可——**没有实测过的不要写进来**，那只会让人以为支持。
 use anyhow::{Context, Result, bail, ensure};
+use serde_json::Value;
+use std::collections::HashMap;
 use std::process::{Command, Stdio};
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 /// `niri msg` 是几毫秒的事，但它要先连上合成器的套接字。
@@ -123,6 +126,261 @@ fn niri(connector: &str, width: u32, height: u32, hz: u32) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OutputMode {
+    pub width: u32,
+    pub height: u32,
+    /// niri keeps millihertz so 59.939 Hz does not collapse into 60 Hz.
+    pub refresh_mhz: u32,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct OutputState {
+    pub width: u32,
+    pub height: u32,
+    pub scale: f64,
+    pub transform: String,
+    pub modes: Vec<OutputMode>,
+    pub current_mode: usize,
+}
+
+/// niri's own view of the outputs, including the scale it actually applies and
+/// the modes the panel advertises. Xwayland's RandR only mirrors part of this;
+/// a physical mode or DPI change has to be asked of the compositor.
+static OUTPUTS: LazyLock<Mutex<Option<(Instant, HashMap<String, OutputState>)>>> =
+    LazyLock::new(|| Mutex::new(None));
+const OUTPUTS_TTL: Duration = Duration::from_secs(1);
+
+pub(crate) fn outputs() -> Result<HashMap<String, OutputState>> {
+    let cache = OUTPUTS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, value)) = cache.as_ref()
+        && at.elapsed() < OUTPUTS_TTL
+    {
+        return Ok(value.clone());
+    }
+    drop(cache);
+    refresh_outputs()
+}
+
+fn refresh_outputs() -> Result<HashMap<String, OutputState>> {
+    let value = query_outputs()?;
+    *OUTPUTS.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), value.clone()));
+    Ok(value)
+}
+
+fn query_outputs() -> Result<HashMap<String, OutputState>> {
+    let text = niri_output(&["outputs"])?;
+    let reply: Value = serde_json::from_str(&text).context("解析 niri 输出列表失败")?;
+    let object = reply.as_object().context("niri 输出列表不是对象")?;
+    let mut result = HashMap::new();
+    for (name, output) in object {
+        let logical = output.get("logical").context("niri 输出缺少逻辑布局")?;
+        let number = |value: Option<&Value>| {
+            value
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+        };
+        let width = number(logical.get("width")).unwrap_or(0);
+        let height = number(logical.get("height")).unwrap_or(0);
+        if width == 0 || height == 0 {
+            continue;
+        }
+        let scale = logical
+            .get("scale")
+            .and_then(Value::as_f64)
+            .filter(|scale| scale.is_finite() && *scale > 0.0)
+            .unwrap_or(1.0);
+        let transform = logical
+            .get("transform")
+            .and_then(Value::as_str)
+            .unwrap_or("Normal")
+            .to_owned();
+        let modes = output
+            .get("modes")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|mode| {
+                Some(OutputMode {
+                    width: number(mode.get("width"))?,
+                    height: number(mode.get("height"))?,
+                    refresh_mhz: number(mode.get("refresh_rate")).unwrap_or(0),
+                })
+            })
+            .collect();
+        let current_mode = output
+            .get("current_mode")
+            .and_then(Value::as_u64)
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(0);
+        result.insert(
+            name.clone(),
+            OutputState {
+                width,
+                height,
+                scale,
+                transform,
+                modes,
+                current_mode,
+            },
+        );
+    }
+    Ok(result)
+}
+
+/// Whether this transform presents the panel with its physical width and height
+/// exchanged. niri keeps the same mode list and only swaps the view.
+fn transformed(transform: &str) -> bool {
+    let degrees: u32 = transform
+        .chars()
+        .filter(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .parse()
+        .unwrap_or(0);
+    matches!(degrees, 90 | 270)
+}
+
+/// Percent as the display-settings menus express it.
+pub(crate) fn dpi_percent(scale: f64) -> u32 {
+    if !scale.is_finite() {
+        return 100;
+    }
+    (scale * 100.0).round().clamp(100.0, 400.0) as u32
+}
+
+/// Common desktop scaling steps. niri also accepts fractional values, but a
+/// controller's DPI menu is a pick list and should stay short and predictable.
+pub(crate) fn dpi_choices(current: u32) -> Vec<u32> {
+    const COMMON: [u32; 10] = [100, 125, 150, 175, 200, 225, 250, 300, 350, 400];
+    let mut result = COMMON.to_vec();
+    if !result.contains(&current) {
+        result.push(current);
+        result.sort_unstable();
+    }
+    result
+}
+
+/// Ask niri to flip an output's logical scale. The caller verifies the result;
+/// niri can clamp a fractional value.
+pub(crate) fn set_scale(connector: &str, scale: f64) -> Result<()> {
+    ensure!(
+        !connector.is_empty() && connector.len() <= 64,
+        "连接器名无效：{connector}"
+    );
+    ensure!(
+        scale.is_finite() && (1.0..=4.0).contains(&scale),
+        "缩放比例超出范围"
+    );
+    let text = format!("{scale:.4}")
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .to_owned();
+    niri_msg(&["output", connector, "scale", &text])
+        .with_context(|| format!("无法把 {connector} 的缩放设为 {scale}"))?;
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if refresh_outputs()?
+            .get(connector)
+            .is_some_and(|state| (state.scale - scale).abs() < 0.005)
+        {
+            return Ok(());
+        }
+        ensure!(Instant::now() < deadline, "合成器没有把缩放切到 {scale}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Change one physical output to the mode that presents this logical size.
+/// Rotation is preserved, so a 90° panel is asked for height × width.
+pub(crate) fn set_logical_mode(connector: &str, width: u32, height: u32) -> Result<()> {
+    ensure!(
+        !connector.is_empty() && connector.len() <= 64,
+        "连接器名无效：{connector}"
+    );
+    ensure!(width > 0 && height > 0, "无效显示尺寸");
+    let outputs = outputs()?;
+    let output = outputs
+        .get(connector)
+        .with_context(|| format!("合成器没有输出 {connector}"))?;
+    let (physical_width, physical_height) = if transformed(&output.transform) {
+        (height, width)
+    } else {
+        (width, height)
+    };
+    let scale = output.scale;
+    // width/height are the mode's dimensions after the output transform, which
+    // is what a controller picks. niri reports the compositor's logical size, so
+    // the scale divides those oriented edges, not the pre-transform mode.
+    let expected_width = (f64::from(width) / scale).floor().max(1.0) as u32;
+    let expected_height = (f64::from(height) / scale).floor().max(1.0) as u32;
+    if (output.width, output.height) == (expected_width, expected_height) {
+        return Ok(());
+    }
+    let current_refresh = output.modes.get(output.current_mode).map(|mode| mode.refresh_mhz);
+    let same = |mode: &OutputMode| mode.width == physical_width && mode.height == physical_height;
+    let mode = output
+        .modes
+        .iter()
+        .find(|mode| same(mode) && Some(mode.refresh_mhz) == current_refresh)
+        .or_else(|| output.modes.iter().find(|mode| same(mode)))
+        .with_context(|| format!("显示器不支持 {width} × {height}"))?;
+    let spec = if mode.refresh_mhz > 0 {
+        let hz = format!("{:.3}", f64::from(mode.refresh_mhz) / 1000.0);
+        let hz = hz.trim_end_matches('0').trim_end_matches('.');
+        format!("{}x{}@{hz}", mode.width, mode.height)
+    } else {
+        format!("{}x{}", mode.width, mode.height)
+    };
+    niri_msg(&["output", connector, "mode", &spec])
+        .with_context(|| format!("无法把 {connector} 切到 {width} × {height}"))?;
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        if refresh_outputs()?
+            .get(connector)
+            .is_some_and(|state| (state.width, state.height) == (expected_width, expected_height))
+        {
+            return Ok(());
+        }
+        ensure!(Instant::now() < deadline, "合成器没有切到 {width} × {height}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Runs a JSON query and returns its stdout; separate from [`niri_msg`]
+/// because a query has a useful reply.
+fn niri_output(args: &[&str]) -> Result<String> {
+    let program = niri_binary();
+    let mut child = Command::new(&program)
+        .args(["msg", "--json"])
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("无法运行 {program}"))?;
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        match child.try_wait()? {
+            Some(_) => {
+                let output = child.wait_with_output()?;
+                ensure!(
+                    output.status.success(),
+                    "{program} msg --json {} 失败：{}",
+                    args.join(" "),
+                    String::from_utf8_lossy(&output.stderr).trim()
+                );
+                return String::from_utf8(output.stdout).context("niri 输出不是 UTF-8");
+            }
+            None if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                bail!("{program} msg --json {} 超时", args.join(" "));
+            }
+        }
+    }
+}
+
 fn niri_msg(args: &[&str]) -> Result<()> {
     let program = niri_binary();
     let mut child = Command::new(&program)
@@ -201,5 +459,46 @@ mod tests {
         // 没有 pid 的文件名不是我们能认的形式。
         assert_eq!(niri_pid("/run/user/1000/niri.sock"), None);
         assert_eq!(niri_pid(""), None);
+    }
+
+    #[test]
+    fn quarter_turns_exchange_the_mode_edges() {
+        assert!(transformed("90"));
+        assert!(transformed("Rotate270"));
+        assert!(transformed("Flipped90"));
+        assert!(!transformed("Normal"));
+        assert!(!transformed("180"));
+        assert!(!transformed("Flipped"));
+    }
+
+    #[test]
+    fn dpi_choices_keep_the_active_scale() {
+        assert!(dpi_choices(150).contains(&150));
+        let unusual = dpi_choices(133);
+        assert!(unusual.contains(&133));
+        assert!(unusual.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(dpi_percent(1.5), 150);
+    }
+
+    /// Needs a running niri session with at least one output:
+    /// cargo test --lib platform::linux::display::compositor::tests::niri_reports_real_output -- --ignored
+    #[test]
+    #[ignore]
+    fn niri_reports_real_output() {
+        let all = outputs().unwrap();
+        let (name, output) = all
+            .iter()
+            .find(|(_, output)| !output.modes.is_empty())
+            .expect("no niri output with modes");
+        assert!(output.width > 0 && output.height > 0);
+        assert!(output.scale > 0.0);
+        set_scale(name, output.scale).unwrap();
+        let current = output.modes[output.current_mode];
+        let (width, height) = if transformed(&output.transform) {
+            (current.height, current.width)
+        } else {
+            (current.width, current.height)
+        };
+        set_logical_mode(name, width, height).unwrap();
     }
 }

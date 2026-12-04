@@ -89,12 +89,17 @@ pub fn run(options: GuiOptions) -> Result<()> {
         .resolve(local_display)
         .context("invalid initial GUI media options")?;
 
+    // 最小尺寸是「还能用」的下限，不是设计稿尺寸：1280×800 的笔记本、平铺
+    // 合成器分出来的一列、或者用户嫌它挡事时都要能缩到这个数。页面按可用宽度
+    // 排版（设备行在 760 以下折成两行，各页都有滚动条），见 README 的「窗口大小」。
+    // 上次关窗时的大小由 `ui::window_size` 记住，这里的 `inner_size` 只是
+    // 第一次启动时的默认值。
     let viewport = egui::ViewportBuilder::default()
         .with_visible(!options.background)
         .with_title(format!("{} · 控制中心", crate::APP_NAME))
         .with_icon(crate::ui::branding::icon(false))
         .with_inner_size([1180.0, 760.0])
-        .with_min_inner_size([1024.0, 720.0]);
+        .with_min_inner_size([940.0, 620.0]);
     crate::ui::run(
         crate::ui::WindowConfig {
             viewport,

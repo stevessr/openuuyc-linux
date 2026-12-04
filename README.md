@@ -131,7 +131,7 @@ niri 原生窗口（`NIRI_SOCKET`）。该功能经现有已授权会话的私�
 | 多显示器切屏 | ✅ | ✅ | ✅ 顶栏屏标签，跟随远端拓扑 | ✅ | ✅ 门户需共享多屏 |
 | 播放中切换设备 | ✅ | — | ⚠️ 顶栏与全屏浮动栏，未实测 | — | — |
 | 多屏独立窗口 | ✅ 标签拖出 | — | ⚠️ 标签拖出，独立窗口各一块屏；仅硬解，Wayland 摆位由合成器决定 | — | — |
-| 分辨率 / DPI 调整 | ✅ 远端设置、本地拉伸 | ✅ | ✅ 远端设置、本地拉伸 | ⚠️ RandR 分辨率（新尺寸首帧确认；30 秒未出帧回滚），无 DPI | ⚠️ 物理屏保持原分辨率（XWayland 不能改，按拒绝处理）；niri 虚拟屏与兜底屏切换后确认新尺寸首帧，30 秒未确认回滚；无 DPI |
+| 分辨率 / DPI 调整 | ✅ 远端设置、本地拉伸 | ✅ | ✅ 远端设置、本地拉伸 | ⚠️ RandR 分辨率（新尺寸首帧确认；30 秒未出帧回滚），无 DPI | ✅ niri 物理屏分辨率与 DPI（新尺寸首帧确认；30 秒未确认回滚）；其他合成器仍拒绝，虚拟屏按原规则 |
 | 虚拟屏 / 超级屏 / 无屏兜底 | ✅ 操作远端 | ✅ 需显示驱动 | ✅ 操作远端 | ❌ | ⚠️ 仅 niri：虚拟屏与无屏兜底，内核 ≥ 6.19，需启用 openuuyc-vkms |
 | 桌面声音 | ✅ 播放、调音质 | ✅ | ✅ Pulse / PipeWire / ALSA | ✅ 录监听源 | ✅ 录监听源 |
 | 仅音频连接 | ✅ | ✅ | ✅ | ✅ | ✅ |
@@ -481,6 +481,7 @@ sudo pacman -S --needed xdg-desktop-portal-gnome   # KDE 为 xdg-desktop-portal-
 
 - **运行环境**：登录态存在系统密钥环（Secret Service，需要 gnome-keyring、KWallet 等，没有明文回退）。托盘用 StatusNotifierItem，GNOME 需要 AppIndicator 扩展（Ubuntu 默认启用），桌面没有托盘时关闭窗口即退出；面板比程序晚起来时每 2 秒重试，托盘一出现就改回关闭收进托盘。粘贴远端文件要 `fuse3`。Wayland 会话被控也要有 XWayland（显示器列表与输入注入器都先连 X 服务器）；缩放（含分数缩放）的桌面上，门户共享的屏幕按合成器 `xdg-output` 布局里的输出名与所选显示器配对，需要 XWayland 23.1 及以上（输出以连接器命名）且程序能拿到 `WAYLAND_DISPLAY`，配不上时报错，不会采错屏。拖出文件的预览图要 `gio` 与 `rsvg-convert`。
 - **开机自启**：桌面接进 `graphical-session.target` 时是 systemd 用户单元 `app-openuuyc.service`（`journalctl --user -u app-openuuyc` 看日志）。单元名与 `openuuyc.desktop` 对应，门户才认得出这是 OpenUUYC，KDE 记下的屏幕共享授权才能沿用；旧版本启用的 `openuuyc.service` 在程序启动时迁移过去，迁移前的那次登录由它转发。否则写 `~/.config/autostart/openuuyc.desktop`。两者都不处理的合成器（无 uwsm 的 sway、Hyprland 等）请自行启动 `OpenUUYC gui --background`。再次启动程序会经 `$XDG_RUNTIME_DIR/openuuyc/control.sock` 唤起已运行的控制中心。
+- **窗口大小**：控制中心是自绘标题栏的无边框窗口，拖动窗口边缘或四个角即可改变大小（边框 6px 内是抓手），实际落位由窗口管理器负责。最小 940×664（含 44px 标题栏），1280×800 的笔记本、平铺合成器分出的一列，或临时挪到一边都够用；页面按可用宽度重排（设备行在 760 以下折成两行，各页自带滚动条）。关窗或收进托盘前的大小记在 ~/.local/share/OpenUUYC/window-size.json，下次按它打开，换到更小的屏幕会夹到屏幕内。Wayland 平铺合成器默认把窗口排成一列、边缘拖动归合成器管，此时给窗口一条浮动规则就能恢复普通窗口的拖拽：niri 用 window-rule { match app-id="openuuyc"; open-floating true; }，sway 用 for_window [app_id="openuuyc"] floating enable，Hyprland 用 windowrulev2 = float,class:^(openuuyc)$。窗口的 app-id 是 openuuyc。
 - **协助邀请链接**：安装包的 `openuuyc.desktop` 登记了 `x-scheme-handler/uuremote`，没有 Windows 那样的接管开关，可用 `xdg-mime default <程序>.desktop x-scheme-handler/uuremote` 改。便携运行时把链接作为唯一参数传给程序。
 - **被控终端**：默认关闭，在被控设置的访问权限里打开，打开时会确认一次；以 root 运行时不提供，本机也不能新建。shell 跑在 pty 上，断线后保留、重连可接回（重开同一会话即接管，旧连接不再收输出），接回时重画当前屏幕，不带回已滚出屏幕的输出；主控开的会话在退出或切换账号、关闭终端开关、禁止被控或在本机断开连接时结束，两端都没有附着 30 分钟后也会结束。设置页显示运行中的会话数，可一键结束全部。
   - **终端会话页**：侧边栏常驻，列出全部会话，可结束；也能在本机新建会话，或用系统终端接上任一会话（`$TERMINAL` 优先，再找常见的终端模拟器）。命令行是 `OpenUUYC terminal [编号或名字]`、`--list`、`--new [名字]`，控制中心没在跑时新建和接入会以 `gui --background` 把它拉起来。本机经 `$XDG_RUNTIME_DIR/openuuyc/terminal.sock` 接入，只有同一用户能连。本机与主控同时附着时输入输出同步，终端按两边较小的尺寸显示；关掉本地终端只断开这一端。本机开的会话不会因空闲被结束，shell 退出后从列表消失。

@@ -702,10 +702,17 @@ impl Session {
         })
         .await
     }
-    /// Linux 上不报 DPI，主控也就不会给出这个选项；真收到了就直说做不到。
+    /// niri 的每个输出都有自己的逻辑缩放；改它等于 Windows 上的 DPI 缩放。
     #[cfg(not(windows))]
-    pub(crate) async fn set_dpi(&self, _target: Target, _dpi: u32) -> Result<()> {
-        anyhow::bail!("Linux 被控端不能改显示器的 DPI")
+    pub(crate) async fn set_dpi(&self, target: Target, dpi: u32) -> Result<()> {
+        self.run(move |state, lease| {
+            state.begin()?;
+            state.intend_dpi(&target.identity, dpi)?;
+            target.set_dpi(dpi, || lease.requested())?;
+            state.applied()?;
+            state.remember_physical(&target.identity, None)
+        })
+        .await
     }
 
     #[cfg(windows)]
