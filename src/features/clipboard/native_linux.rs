@@ -216,6 +216,7 @@ impl FileOffer {
                         offset,
                         length.min(FILE_BLOCK),
                         2,
+                        || offer.valid().is_ok(),
                     )?;
                     progress.record(index, offset, data.len());
                     Ok(data)
@@ -262,6 +263,7 @@ impl FileOffer {
             offset,
             length,
             2,
+            || self.0.valid().is_ok(),
         )
     }
     /// A drop is complete once the target has read every file to its end.
@@ -1285,6 +1287,7 @@ fn accept_files(state: &mut State, session: &Arc<Inner>, epoch: u64) -> Result<(
                 offset,
                 length.min(FILE_BLOCK),
                 2,
+                || true,
             )
         })
     };
