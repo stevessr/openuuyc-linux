@@ -239,6 +239,7 @@ pub(super) async fn gui_worker_loop(
                             .or_else(|| guest.client.as_ref().map(|c| c.host.clone()))
                     {
                         host.persist_settings().await;
+                        crate::platform::host_service::settings_saved();
                     }
                 }
                 GuiCommand::View {
@@ -248,6 +249,7 @@ pub(super) async fn gui_worker_loop(
                     device_id,
                     assist,
                     options,
+                    viewer_window_mode,
                     background,
                     takeover,
                 } => {
@@ -261,6 +263,7 @@ pub(super) async fn gui_worker_loop(
                                     device_id.clone(),
                                     assist,
                                     options,
+                                    viewer_window_mode,
                                     background,
                                     takeover,
                                 )

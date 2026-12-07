@@ -35,6 +35,7 @@ pub(crate) mod maintenance;
 mod phone;
 mod power;
 mod remote_terminal;
+mod tray_startup;
 mod updates;
 mod view;
 
@@ -84,18 +85,46 @@ pub fn run(options: GuiOptions) -> Result<()> {
         (Some(a), Some(b)) => Some(format!("{a}；{b}")),
         (a, b) => a.or(b),
     };
+    let (viewer_window_mode, mode_warning) =
+        match crate::application::viewer::ViewerWindowMode::load() {
+            Ok(mode) => (mode, None),
+            Err(error) => (
+                crate::application::viewer::ViewerWindowMode::default(),
+                Some(format!("读取设备窗口模式失败，暂用独立窗口：{error:#}")),
+            ),
+        };
+    let display_warning = match (display_warning, mode_warning) {
+        (Some(a), Some(b)) => Some(format!("{a}；{b}")),
+        (a, b) => a.or(b),
+    };
     options
         .media
         .resolve(local_display)
         .context("invalid initial GUI media options")?;
 
+    let background = options.background && options.link.is_none();
+    // Windows' resident starts the user backend at logon; with login startup
+    // off it must not show a tray icon then. Nothing starts a Linux control
+    // center but the user (an autostart entry, a compositor's exec line, the
+    // command line), so its tray always comes up.
+    let tray_on_start = !cfg!(windows)
+        || tray_startup::show_on_launch(background, || {
+            use crate::platform::host_service::startup::{self, State};
+            match startup::state() {
+                Ok(state) => state == State::Enabled,
+                Err(error) => {
+                    tracing::warn!(%error, "login startup state unreadable; deferring tray");
+                    false
+                }
+            }
+        });
     // 最小尺寸是「还能用」的下限，不是设计稿尺寸：1280×800 的笔记本、平铺
     // 合成器分出来的一列、或者用户嫌它挡事时都要能缩到这个数。页面按可用宽度
     // 排版（设备行在 760 以下折成两行，各页都有滚动条），见 README 的「窗口大小」。
     // 上次关窗时的大小由 `ui::window_size` 记住，这里的 `inner_size` 只是
     // 第一次启动时的默认值。
     let viewport = egui::ViewportBuilder::default()
-        .with_visible(!options.background)
+        .with_visible(!background)
         .with_title(format!("{} · 控制中心", crate::APP_NAME))
         .with_icon(crate::ui::branding::icon(false))
         .with_inner_size([1180.0, 760.0])
@@ -106,11 +135,18 @@ pub fn run(options: GuiOptions) -> Result<()> {
             centered: true,
             notification: false,
             floating: false,
+            tray_on_start,
         },
         Box::new(move |ctx, graphics| {
             configure_visuals(ctx);
             ctx.request_repaint();
-            let mut app = DeviceCenterApp::new(ctx, local_display, options.media, display_warning);
+            let mut app = DeviceCenterApp::new(
+                ctx,
+                local_display,
+                options.media,
+                viewer_window_mode,
+                display_warning,
+            );
             if let Some(graphics) = graphics {
                 app.diagnostics.graphics.push(graphics);
             }
@@ -207,6 +243,7 @@ struct DeviceCenterApp {
     selected_device_id: Option<String>,
     local_display: LocalDisplayInfo,
     media: ConnectionMediaOptions,
+    viewer_window_mode: crate::application::viewer::ViewerWindowMode,
     media_inventory: media_preferences::Inventory,
     presence: PresenceState,
     host: Option<crate::features::host::Handle>,
@@ -241,6 +278,7 @@ impl DeviceCenterApp {
         ctx: &egui::Context,
         local_display: LocalDisplayInfo,
         media: ConnectionMediaOptions,
+        viewer_window_mode: crate::application::viewer::ViewerWindowMode,
         display_warning: Option<String>,
     ) -> Self {
         let worker = GuiWorker::spawn();
@@ -268,6 +306,7 @@ impl DeviceCenterApp {
             selected_device_id: None,
             local_display,
             media,
+            viewer_window_mode,
             media_inventory: media_preferences::Inventory::new(),
             presence: PresenceState::Connecting,
             host: None,
@@ -724,6 +763,7 @@ impl DeviceCenterApp {
                                 self.assist.list_failure(error.clone());
                             } else {
                                 self.assist.last_list_error = None;
+                                self.assist.user_refresh = false;
                             }
                             self.assist.lists = Some(lists);
                         }
@@ -777,7 +817,7 @@ impl DeviceCenterApp {
             };
             if self.devices.is_some() && !self.logout_pending {
                 self.refresh_pending = self.worker.commands.send(GuiCommand::Refresh).is_ok();
-                self.request_assist_refresh();
+                self.request_assist_refresh_quietly();
             }
         }
         if self.takeover_confirmation.is_none() && !self.logout_pending && !self.exit_requested {
@@ -1180,10 +1220,7 @@ impl DeviceCenterApp {
             return;
         };
         if let Some(session) = self.viewers.active.iter().find(|s| {
-            s.key == key
-                || device_id
-                    .as_ref()
-                    .is_some_and(|id| s.device_id.as_ref() == Some(id))
+            s.matches_key(&key) || device_id.as_ref().is_some_and(|id| s.matches_device(id))
         }) {
             if !session.closing {
                 session.handle.request_audio_only(audio_only);
@@ -1214,6 +1251,7 @@ impl DeviceCenterApp {
                 alias,
                 device_id,
                 assist: assist_request,
+                viewer_window_mode: self.viewer_window_mode,
                 options: ConnectionMediaOptions {
                     audio_only,
                     ..self.media
@@ -1393,7 +1431,7 @@ fn all_devices(devices: &DeviceList) -> impl Iterator<Item = (&'static str, &Dev
 }
 
 fn screen_viewing_platform(platform: i32) -> bool {
-    matches!(platform, 1 | 2 | 4)
+    matches!(platform, 1 | 2 | 4 | 8)
 }
 
 fn connectability_error(device: &DeviceInfo) -> std::result::Result<(), String> {

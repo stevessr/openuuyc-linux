@@ -5,7 +5,7 @@ use super::{Published, media};
 use crate::features::host::{
     Lease, VideoConfig, capture, format::Negotiated, lock, track::VideoTrack, transport::Transport,
 };
-use crate::platform::display::topology::{Target, Topology};
+use crate::platform::display::topology::{Target, Topology, modes};
 use anyhow::{Context, Result, ensure};
 use std::{
     collections::BTreeMap,
@@ -24,53 +24,90 @@ use webrtc::{
 
 pub(crate) const TRACK_COUNT: usize = 5;
 
+#[derive(Clone, Copy, Debug)]
+pub(super) enum ModeList {
+    Enumerate,
+    Defer,
+}
+
 pub(super) struct Inventory {
-    targets: Vec<Target>,
-    screens: Vec<capture::Screen>,
+    mode_list: ModeList,
+    screens: Vec<(capture::Screen, Option<Target>)>,
     // Restoration bookkeeping needs a complete, identified layout. A transient
     // failure there must not discard an otherwise valid live screen inventory.
     layout: Result<crate::platform::display::topology::SavedTopology>,
 }
 impl Inventory {
-    pub fn read() -> Result<Self> {
-        let topology = Topology::query(false)?;
-        let targets = topology.targets()?;
+    pub fn read(mode_list: ModeList) -> Result<Self> {
+        let started = std::time::Instant::now();
+        let targets = Topology::query(false)?.metadata()?;
+        let metadata_ms = started.elapsed().as_millis();
+        let started = std::time::Instant::now();
         // Linux：零输出是合法状态，兜底屏要处理的正是它。枚举不到屏时按空清单
         // 继续；连 X11 都连不上时上面的 query 已经报过错了。
-        #[cfg(windows)]
-        let screens = capture::screens()?;
-        #[cfg(not(windows))]
-        let screens = {
-            let mut screens = match capture::screens() {
-                Ok(screens) => screens,
-                Err(_) if targets.iter().all(|t| !t.active) => Vec::new(),
-                Err(error) => return Err(error),
-            };
-            // Waypipe 风格的窗口级源（X11）：应用窗口作为可选"屏幕"与显示器
-            // 并列。枚举失败不算目录失败——窗口源只是缺席，不是不可用。
-            match capture::window_screens() {
-                Ok(windows) => {
-                    // 输入几何与协议目录都把清单限制在 32 块屏内。
-                    let room = 32usize.saturating_sub(screens.len());
-                    screens.extend(windows.into_iter().take(room));
-                }
-                Err(error) => {
-                    tracing::debug!(error = %format!("{error:#}"), "window sources unavailable")
+        let mut screens = match capture::screens() {
+            Ok(screens) => screens,
+            #[cfg(not(windows))]
+            Err(_) if targets.iter().all(|t| !t.active) => Vec::new(),
+            Err(error) => return Err(error),
+        };
+        #[cfg(target_os = "linux")]
+        match capture::window_screens() {
+            Ok(windows) => {
+                let room = 32usize.saturating_sub(screens.len());
+                screens.extend(windows.into_iter().take(room));
+            }
+            Err(error) => tracing::debug!(error = %format!("{error:#}"), "window sources unavailable"),
+        }
+        let mut screens = screens
+            .into_iter()
+            .map(|screen| {
+                let target = targets
+                    .iter()
+                    .find(|target| {
+                        screen
+                            .identity
+                            .as_ref()
+                            .map_or(target.source == screen.device_name, |identity| {
+                                *identity == target.identity
+                            })
+                    })
+                    .cloned();
+                (screen, target)
+            })
+            .collect::<Vec<_>>();
+        let capture_ms = started.elapsed().as_millis();
+        let started = std::time::Instant::now();
+        if matches!(mode_list, ModeList::Enumerate) {
+            for (_, target) in &mut screens {
+                if let Some(target) = target.as_mut().filter(|target| !target.source.is_empty()) {
+                    target.modes = modes(&target.source)?;
                 }
             }
-            screens
-        };
+        }
+        let modes_ms = started.elapsed().as_millis();
+        let started = std::time::Instant::now();
+        let layout = Topology::query(true).and_then(|topology| topology.snapshot());
+        tracing::debug!(
+            ?mode_list,
+            metadata_ms,
+            capture_ms,
+            modes_ms,
+            layout_ms = started.elapsed().as_millis(),
+            screens = screens.len(),
+            "host display inventory read"
+        );
         Ok(Self {
-            targets,
+            mode_list,
             screens,
-            layout: Topology::query(true).and_then(|topology| topology.snapshot()),
+            layout,
         })
     }
-    pub async fn collect(cancel: &CancellationToken) -> Result<Option<Self>> {
+    pub async fn collect(cancel: &CancellationToken, mode_list: ModeList) -> Result<Option<Self>> {
         if cancel.is_cancelled() {
             return Ok(None);
         }
-        let mut task = tokio::task::spawn_blocking(Self::read);
+        let mut task = tokio::task::spawn_blocking(move || Self::read(mode_list));
         tokio::select! {
             biased;
             _=cancel.cancelled()=>{let _=task.await;Ok(None)},
@@ -81,6 +118,7 @@ impl Inventory {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ScreenInfo {
+    pub(super) modes_enumerated: bool,
     pub screen: capture::Screen,
     pub initial: capture::Screen,
     pub target: Option<Target>,
@@ -125,6 +163,7 @@ pub(crate) struct Slot {
     awaiting_source: bool,
 }
 pub(crate) struct Screens {
+    transfer_rates: crate::features::transfer_rate::Rates,
     entitlements: Option<crate::protocol::entitlements::Snapshot>,
     inventory_revision: u64,
     layout_error: Option<String>,
@@ -286,6 +325,7 @@ impl Screens {
         displays: Arc<crate::features::host::displays::Session>,
         deferred: Option<Deferred>,
         entitlements: Option<crate::protocol::entitlements::Snapshot>,
+        transfer_rates: crate::features::transfer_rate::Rates,
     ) -> Result<Self> {
         let reports = Arc::new(Reports {
             media_ready: Arc::new(AtomicBool::new(false)),
@@ -333,6 +373,7 @@ impl Screens {
             });
         }
         let mut state = Self {
+            transfer_rates,
             entitlements,
             inventory_revision: 0,
             layout_error: None,
@@ -353,7 +394,15 @@ impl Screens {
             headless: Default::default(),
             terminal: crate::features::host::terminal::shared(),
         };
-        state.refresh().context("读取被控显示器清单")?;
+        let started = std::time::Instant::now();
+        let inventory = Inventory::collect(&state.cancel, ModeList::Enumerate)
+            .await?
+            .context("初始显示器枚举已取消")?;
+        state.apply_inventory(inventory)?;
+        tracing::debug!(
+            elapsed_ms = started.elapsed().as_millis(),
+            "host initial screen inventory installed"
+        );
         if let Some(selected) = selected {
             state
                 .start_at(0, selected, initial)
@@ -368,6 +417,7 @@ impl Screens {
             crate::protocol::entitlements::Snapshot::new(schedule, server_time)
         });
         self.entitlements = snapshot.as_ref().ok().cloned();
+        self.transfer_rates.snapshot(self.entitlements.clone());
         self.refresh_entitlement_limits();
         if let Ok(snapshot) = &snapshot {
             tracing::info!(
@@ -386,7 +436,7 @@ impl Screens {
     }
 
     pub fn refresh_entitlement_limits(&mut self) {
-        // 4.48.1 preserves the running capture on an entitlement update or
+        // 4.48.1/4.50.0 preserve the running capture on an entitlement update or
         // period boundary. A new capture/settings request resolves the current
         // limit; the transition notification itself does not reconfigure video.
         self.base.entitlement_quality_limit = self.entitlement_quality_limit();
@@ -395,14 +445,14 @@ impl Screens {
         self.entitlements.as_ref().map_or(2, |e| e.quality_limit())
     }
     pub(crate) fn refresh(&mut self) -> Result<()> {
-        self.apply_inventory(Inventory::read()?)
+        self.apply_inventory(Inventory::read(ModeList::Enumerate)?)
     }
     pub(super) fn inventory_revision(&self) -> u64 {
         self.inventory_revision
     }
     fn apply_inventory(&mut self, inventory: Inventory) -> Result<()> {
         let Inventory {
-            targets,
+            mode_list,
             screens,
             layout,
         } = inventory;
@@ -425,18 +475,7 @@ impl Screens {
             }
         }
         let mut catalog = Vec::new();
-        for mut screen in screens {
-            let mut target = targets
-                .iter()
-                .find(|target| {
-                    screen
-                        .identity
-                        .as_ref()
-                        .map_or(target.source == screen.device_name, |identity| {
-                            *identity == target.identity
-                        })
-                })
-                .cloned();
+        for (mut screen, mut target) in screens {
             let (kind, resolution_type) = self.displays.annotate(&mut screen, &mut target)?;
             let initial = self
                 .originals
@@ -444,6 +483,7 @@ impl Screens {
                 .or_insert_with(|| self.displays.initial_screen(&screen))
                 .clone();
             catalog.push(ScreenInfo {
+                modes_enumerated: matches!(mode_list, ModeList::Enumerate),
                 screen,
                 initial,
                 target,
@@ -504,6 +544,9 @@ impl Screens {
         );
         let id = self.prepare_video().await?.unwrap_or(id);
         self.refresh()?;
+        self.start_from_catalog(id).await
+    }
+    async fn start_from_catalog(&mut self, id: i32) -> Result<()> {
         let screen = self.info(id)?.screen;
         self.headless.choose(id);
         if let Some(index) = self.active_slot(id) {
@@ -702,7 +745,7 @@ impl Screens {
     pub(super) async fn maintain(&mut self, revision: u64, inventory: Inventory) -> Result<()> {
         // A user-requested layout operation may have completed during the read.
         // Its newer catalog wins over the late periodic result.
-        if revision != self.inventory_revision {
+        if self.cancel.is_cancelled() || revision != self.inventory_revision {
             return Ok(());
         }
         self.apply_inventory(inventory)?;

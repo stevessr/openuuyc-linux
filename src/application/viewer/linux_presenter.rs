@@ -45,7 +45,24 @@ pub(super) use crate::application::viewer_shortcuts::Action as ViewerShortcut;
 /// Space the caption keeps for the brand logo and the device alias.
 const TITLE_CAPTION_WIDTH: f32 = 220.0;
 
+/// Who a viewer window is for, so a second request for the same device
+/// focuses it instead of opening another (`Request::FocusViewer`).
+pub(crate) struct ViewerIdentity {
+    pub account: String,
+    pub target:
+        tokio::sync::watch::Receiver<Option<crate::session::controller::windows::ViewerTarget>>,
+}
+
+/// The same configuration the Windows presenter takes. Linux opens every
+/// device in its own window (`ViewerWindowMode::SHARED_AVAILABLE`), so the
+/// connection tabs only ever hold this window's own device.
 pub(crate) struct ConnectingWindowsRunConfig {
+    pub connection_key: String,
+    pub connection_tabs: super::connection_tabs::ConnectionTabs,
+    #[allow(dead_code)]
+    pub window_mode: super::ViewerWindowMode,
+    pub identity: Option<ViewerIdentity>,
+    pub cancel: tokio_util::sync::CancellationToken,
     pub alias: String,
     pub progress: std_mpsc::Receiver<ConnectionProgress>,
     pub session: std_mpsc::Receiver<ViewerWindowEvent>,
@@ -64,6 +81,11 @@ pub(super) fn run(session: NativeViewerSession) -> Result<()> {
         .map_err(|_| anyhow!("queue existing viewer session"))?;
     run_player(
         ConnectingWindowsRunConfig {
+            connection_key: format!("standalone:{alias}"),
+            connection_tabs: Default::default(),
+            window_mode: super::ViewerWindowMode::Separate,
+            identity: None,
+            cancel: tokio_util::sync::CancellationToken::new(),
             alias,
             progress: std_mpsc::channel().1,
             session: receiver,
@@ -103,6 +125,14 @@ fn ui_frame_interval(window: &Window) -> Duration {
 }
 
 pub(crate) struct ConnectingWindowsRunner {
+    connection_key: String,
+    connection_tabs: super::connection_tabs::ConnectionTabs,
+    pub(crate) identity: Option<ViewerIdentity>,
+    cancel: tokio_util::sync::CancellationToken,
+    /// Whether the workspace shows this viewer's main window. Always true
+    /// while every device has its own window.
+    root_visible: bool,
+    audio_only: bool,
     embedded: bool,
     alias: String,
     attributes: WindowAttributes,
@@ -189,8 +219,10 @@ fn draw_window_chrome(
     if let Some(player) = player.as_deref_mut() {
         // 用上一帧的浮动栏矩形判断，和 Windows 的 display_transition 一样；
         // 指针在栏上时本机接管输入，按键不再发给远端。主窗口和独立窗口都走这里。
-        let relative = player.input().relative_mode();
-        player.chrome_hovered = floating.owns_pointer(&ctx, relative);
+        // Like Windows, the bar stays out of the way only while the local
+        // pointer is actually locked, not merely while the peer asks for it.
+        let grabbed = player.pointer_locked;
+        player.chrome_hovered = floating.owns_pointer(&ctx, grabbed);
     }
     // Windows 的 caption 里，别名那一格是可以点开的设备切换菜单；没有可切换
     // 的设备时才是普通标签。这里跟着它走，所以标题那一格由播放器自己画。
@@ -256,7 +288,7 @@ fn draw_window_chrome(
     let Some(player) = player else {
         return false;
     };
-    let relative = player.input().relative_mode();
+    let grabbed = player.pointer_locked;
     if floating.dismisses_menu(&ctx) {
         player.stream_control_ui.open = false;
     }
@@ -264,7 +296,7 @@ fn draw_window_chrome(
     // 切屏、切设备期间浮动栏不收起，等待态一直看得见（Windows 传的是
     // `screen_tabs.is_pending()`，同一个判断）。
     let pending = player.is_pending();
-    let close = floating.show(&ctx, relative, menu_open, pending, |ui| {
+    let close = floating.show(&ctx, grabbed, menu_open, pending, |ui| {
         let bar = ui.available_rect_before_wrap();
         let close = caption(ui, None, true);
         player.title_bar_controls(ui, bar, window);
@@ -422,7 +454,16 @@ impl ConnectingWindowsRunner {
         embedded: bool,
     ) -> Self {
         let (requests, request_rx) = std_mpsc::channel();
+        config
+            .connection_tabs
+            .add(config.connection_key.clone(), config.alias.clone());
         Self {
+            connection_key: config.connection_key,
+            connection_tabs: config.connection_tabs,
+            identity: config.identity,
+            cancel: config.cancel,
+            root_visible: true,
+            audio_only: false,
             attributes: WindowAttributes::default()
                 .with_visible(false)
                 .with_title(format!("{}{}", crate::VIEWER_TITLE_PREFIX, config.alias))
@@ -479,7 +520,81 @@ impl ConnectingWindowsRunner {
         }
     }
 
-    fn exit(&mut self, event_loop: &ActiveEventLoop) {
+    pub(crate) fn cancelled(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+
+    pub(crate) fn audio_only(&self) -> bool {
+        self.audio_only
+    }
+
+    /// A device switch never moves a screen into a hidden workspace here: no
+    /// window of this viewer is ever hidden by a shared group.
+    pub(crate) fn take_separate_request(&mut self) -> bool {
+        false
+    }
+
+    pub(crate) fn matches_target(&self, account: &str, device: &str) -> bool {
+        !self.closed()
+            && !self.cancelled()
+            && self.identity.as_ref().is_some_and(|identity| {
+                identity.account == account
+                    && identity
+                        .target
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(|target| target.device_id == device)
+            })
+    }
+
+    pub(crate) fn primary_window(&self) -> Option<&Window> {
+        self.window.as_deref()
+    }
+
+    pub(crate) fn initial_geometry(
+        &mut self,
+        position: winit::dpi::PhysicalPosition<i32>,
+        size: winit::dpi::PhysicalSize<u32>,
+    ) {
+        self.attributes = self
+            .attributes
+            .clone()
+            .with_position(position)
+            .with_inner_size(size);
+    }
+
+    pub(crate) fn set_connection_tabs(&mut self, tabs: super::connection_tabs::ConnectionTabs) {
+        self.connection_tabs = tabs;
+    }
+
+    pub(crate) fn root_visible(&self) -> bool {
+        self.root_visible
+    }
+
+    pub(crate) fn set_root_visible(&mut self, visible: bool) {
+        self.root_visible = visible;
+        if let Some(window) = &self.window {
+            window.set_visible(visible);
+            if visible {
+                window.request_redraw();
+            }
+        }
+    }
+
+    /// Leaving a shared group: un-maximize and move to where the tab was
+    /// dropped. Only reachable from a shared group, which Linux never forms.
+    pub(crate) fn detach_position(&self, at: Option<winit::dpi::PhysicalPosition<i32>>) {
+        let Some(window) = self.window.as_ref() else {
+            return;
+        };
+        set_fullscreen(window, None);
+        window.set_maximized(false);
+        if let Some(at) = at {
+            window.set_outer_position(at);
+        }
+    }
+
+    pub(crate) fn exit(&mut self, event_loop: &ActiveEventLoop) {
         self.close_requested = true;
         self.stage = Stage::Finished;
         self.close_detached_all();
@@ -591,6 +706,8 @@ impl ConnectingWindowsRunner {
                     return;
                 }
                 ViewerWindowEvent::Listening(audio) => {
+                    self.audio_only = true;
+                    self.connection_tabs.set_ready(&self.connection_key);
                     let Some(window) = self.window.clone() else {
                         return;
                     };
@@ -607,6 +724,8 @@ impl ConnectingWindowsRunner {
                     window.request_redraw();
                 }
                 ViewerWindowEvent::Playing(session) => {
+                    self.audio_only = false;
+                    self.connection_tabs.set_ready(&self.connection_key);
                     let Some(window) = self.window.clone() else {
                         return;
                     };
@@ -683,10 +802,16 @@ impl ConnectingWindowsRunner {
                 }
                 ViewerWindowEvent::Reconnect {
                     alias,
+                    audio_only,
                     window: _,
                     progress,
                     display,
                 } => {
+                    self.audio_only = audio_only;
+                    self.connection_tabs
+                        .set_alias(&self.connection_key, alias.clone());
+                    self.connection_tabs
+                        .set_progress(&self.connection_key, "正在重新连接");
                     self.close_detached_all();
                     self.screens = None;
                     self.alias = alias.clone();
@@ -1725,7 +1850,7 @@ impl ApplicationHandler<UiEvent> for ConnectingWindowsRunner {
             return;
         }
         if let Some(window) = &self.window {
-            window.set_visible(true);
+            window.set_visible(self.root_visible);
         }
     }
 
@@ -1870,6 +1995,9 @@ impl ApplicationHandler<UiEvent> for ConnectingWindowsRunner {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.cancel.is_cancelled() {
+            self.close_requested = true;
+        }
         self.poll_session(event_loop);
         if self.close_requested {
             self.exit(event_loop);
@@ -1969,6 +2097,7 @@ impl ApplicationHandler<UiEvent> for ConnectingWindowsRunner {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.cancel.cancel();
         self.close_detached_all();
         self.stage = Stage::Finished;
         self.shell = None;

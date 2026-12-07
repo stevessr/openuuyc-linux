@@ -18,6 +18,7 @@ pub(crate) use recovery::{InputRecovery, InputWork};
 pub(crate) use touch::{Phase, Spot};
 
 const MAX_EVENTS: usize = 512;
+
 const MOTION_JITTER: Duration = Duration::from_micros(100);
 pub(crate) const BUTTONS: [u32; 5] = [1, 2, 16, 32, 64];
 
@@ -217,6 +218,7 @@ struct GamepadFeedback {
 
 #[derive(Default)]
 struct State {
+    power_epoch: u64,
     assists: BTreeMap<u64, AssistOwner>,
     assist_button_owner: Option<u64>,
     assist_down: bool,
@@ -275,11 +277,24 @@ struct State {
     listeners: Vec<Weak<dyn Fn() + Send + Sync>>,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct RemoteInput {
     state: Arc<Mutex<State>>,
     wake: Arc<Notify>,
     drained: Arc<Notify>,
+}
+
+impl Default for RemoteInput {
+    fn default() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(State {
+                power_epoch: crate::platform::suspend::state().epoch,
+                ..Default::default()
+            })),
+            wake: Arc::new(Notify::new()),
+            drained: Arc::new(Notify::new()),
+        }
+    }
 }
 
 impl RemoteInput {
@@ -288,7 +303,8 @@ impl RemoteInput {
     }
 
     pub(crate) fn accepts_host_input(&self) -> bool {
-        self.lock().accept_host_input
+        let state = self.lock();
+        state.accept_host_input && crate::platform::suspend::valid(state.power_epoch)
     }
 
     /// 手机屏幕共享是只读的：置位后键鼠与手柄都进不了控制模式。
@@ -433,6 +449,10 @@ impl RemoteInput {
     /// Explicit viewer command, never injected into the local Windows desktop.
     pub fn send_ctrl_alt_del(&self, owner: u64) -> Result<()> {
         let mut s = self.lock();
+        anyhow::ensure!(
+            crate::platform::suspend::valid(s.power_epoch),
+            "系统已休眠，原控制会话已结束"
+        );
         if s.keyboard_platform != 1 {
             bail!("仅支持向 Windows 设备发送 Ctrl+Alt+Del");
         }
@@ -728,7 +748,12 @@ impl RemoteInput {
     }
 
     pub fn mode(&self) -> MouseMode {
-        self.lock().mode
+        let state = self.lock();
+        if crate::platform::suspend::valid(state.power_epoch) {
+            state.mode
+        } else {
+            MouseMode::View
+        }
     }
     pub fn relative_mode(&self) -> bool {
         self.lock().relative
@@ -1083,7 +1108,8 @@ impl RemoteInput {
     }
 
     fn claim(s: &mut State, owner: u64) -> bool {
-        if !s.ready
+        if !crate::platform::suspend::valid(s.power_epoch)
+            || !s.ready
             || s.stopping
             || s.mode == MouseMode::View
             || s.waiting_for_neutral
@@ -1412,6 +1438,17 @@ impl RemoteInput {
     }
 
     fn pending_current(s: &State, event: &InputEvent) -> bool {
+        // Releases remain obligations even after suspend invalidates presses,
+        // motion and heartbeat messages from the previous awake period.
+        let release = matches!(
+            event,
+            InputEvent::Key { down: false, .. }
+                | InputEvent::Button { down: false, .. }
+                | InputEvent::AssistButton { down: false, .. }
+        );
+        if !release && !crate::platform::suspend::valid(s.power_epoch) {
+            return false;
+        }
         match *event {
             InputEvent::Correction { lease, expires, .. } => {
                 s.assists.get(&lease).is_some_and(|(owner, guard)| {

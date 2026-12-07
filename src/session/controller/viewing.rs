@@ -37,6 +37,20 @@ pub(super) async fn run_viewer_window(
     let background = hosted.as_ref().and_then(|h| h.background.clone());
     let takeover = hosted.as_mut().and_then(|h| h.takeover.take());
     let window_key = hosted.as_ref().map(|h| h.key.clone());
+    let identity = hosted
+        .as_ref()
+        .map(|h| crate::application::viewer::presenter::ViewerIdentity {
+            account: h.client.account_generation(),
+            target: h.target.subscribe(),
+        });
+    let window_mode = if options.audio_only {
+        crate::application::viewer::ViewerWindowMode::Separate
+    } else {
+        hosted.as_ref().map_or(
+            crate::application::viewer::ViewerWindowMode::Separate,
+            |h| h.window_mode,
+        )
+    };
     let (progress_sender, progress_receiver) = std::sync::mpsc::channel();
     let (viewer_sender, viewer_receiver) = std::sync::mpsc::channel();
     let reporter: ConnectionProgressReporter = Arc::new(move |progress| {
@@ -150,8 +164,14 @@ pub(super) async fn run_viewer_window(
 
     let window_result = if let Some(key) = window_key {
         crate::ui::window_manager::viewer(
-            key,
+            key.clone(),
             crate::application::viewer::presenter::ConnectingWindowsRunConfig {
+                connection_key: key.clone(),
+                connection_tabs:
+                    crate::application::viewer::connection_tabs::ConnectionTabs::default(),
+                window_mode,
+                identity,
+                cancel: cancel.clone(),
                 alias,
                 progress: progress_receiver,
                 session: viewer_receiver,
@@ -311,7 +331,11 @@ pub(super) async fn run_viewer_connection_owner(
                     if update_attempt && !cancel.is_cancelled() && retry_session_failure(&error) && retries<5 {
                         retries+=1;
                         resolved.refresh_after_upgrade=true;
-                        display=update_reconnect_display(&resolved,reporter,cancel,&viewer_sender,update_started.context("更新等待状态已丢失")?).await?;
+                        display = match update_started {
+                            Some(started) => update_reconnect_display(&resolved,reporter,cancel,&viewer_sender,started).await?,
+                            None if resolved.waiting_for_session => session_reconnect_display(&resolved,reporter,cancel,&viewer_sender).await?,
+                            None => anyhow::bail!("更新等待状态已丢失"),
+                        };
                         cancellable(cancel,async {tokio::time::sleep(crate::features::remote_upgrade::UPDATE_PROBE_INTERVAL).await;Ok(())}).await?;
                         continue;
                     }
@@ -373,7 +397,7 @@ pub(super) async fn run_viewer_connection_owner(
                         *reporter = Arc::new(move |progress| { let _ = progress_tx.send(progress); });
                         reporter(ConnectionProgress::working(1, if wanted { "切换为仅音频" } else { "恢复画面" }, "正在切换媒体模式"));
                         viewer_sender.send(ViewerWindowEvent::Reconnect {
-                            alias:resolved.summary.alias.clone(), window:None, progress:progress_rx, display:display_tx,
+                            alias:resolved.summary.alias.clone(), audio_only: wanted, window:None, progress:progress_rx, display:display_tx,
                         }).map_err(|_| anyhow!("媒体窗口已关闭"))?;
                         let mode_display = cancellable(cancel, async { display_rx.await.context("媒体窗口未完成切换") }).await?;
                         close = None;
@@ -406,6 +430,16 @@ pub(super) async fn run_viewer_connection_owner(
                     }
                     Some(request) = switch_receiver.recv() => {
                         if request.from != resolved.target_device_id || request.device.device_id == resolved.target_device_id { continue; }
+                        if hosted_client.is_some() {
+                            let focused = cancellable(cancel, crate::ui::window_manager::focus_viewer(
+                                resolved.client.account_generation(), request.device.device_id.clone(),
+                            )).await;
+                            match focused {
+                                Ok(true) => { switcher.focused_existing(); continue; }
+                                Ok(false) => {}
+                                Err(error) => { switcher.failed(format!("无法切换：{error}")); continue; }
+                            }
+                        }
                         // Revalidate the real ID while the old room continues playing.
                         let next = cancellable(cancel, resolve_connection_with_client(
                             Arc::clone(&resolved.client), &request.device.alias, options, None,
@@ -425,12 +459,16 @@ pub(super) async fn run_viewer_connection_owner(
                         let (display_tx, display_rx) = oneshot::channel();
                         *reporter = Arc::new(move |progress| { let _ = progress_tx.send(progress); });
                         reporter(ConnectionProgress::working(1, "切换设备", format!("正在连接 {}", next.summary.alias)));
+                        target.send_replace(Some(windows::ViewerTarget {
+                            device_id: next.target_device_id.clone(), alias: next.summary.alias.clone(),
+                        }));
                         if let Some(background)=next.background.clone(){reporter(ConnectionProgress::background(background));}
                         // The UI releases input and joins every old screen/decoder,
                         // retaining the window in which the user selected the device.
                         let replacement = async {
                             viewer_sender.send(ViewerWindowEvent::Reconnect {
                                 alias: next.summary.alias.clone(), window: Some(request.window),
+                                audio_only: next.profile.audio_only,
                                 progress: progress_rx, display: display_tx,
                             }).map_err(|_| anyhow!("player window closed during device switch"))?;
                             display_rx.await.context("player did not acknowledge device switch")
@@ -476,6 +514,21 @@ pub(super) async fn run_viewer_connection_owner(
                 continue;
             }
             if let Some(upgrade) = &upgrade { upgrade.retire(); }
+            if !cancel.is_cancelled() && session_control.session_changed_recently() {
+                // The host said its system session changed and then left the
+                // room: the Linux login-screen service hands over to the
+                // desktop at login. Wait for the device to come back online
+                // and rejoin, as after an update, instead of ending here.
+                tracing::info!("host left the room after a session change; waiting for it to return");
+                resolved.preferences = Some(session_control.preferences());
+                resolved.audio_preferences = Some(session_control.audio().settings());
+                resolved.refresh_after_upgrade = true;
+                resolved.waiting_for_session = true;
+                resolved.takeover = None;
+                retries = 0;
+                display = session_reconnect_display(&resolved,reporter,cancel,&viewer_sender).await?;
+                continue;
+            }
             match result {
                 Err(error) if retry_session_failure(&error) => {
                     resolved.preferences = Some(session_control.preferences());
@@ -486,7 +539,7 @@ pub(super) async fn run_viewer_connection_owner(
                     *reporter = Arc::new(move |progress| { let _ = progress_tx.send(progress); });
                     reporter(ConnectionProgress::working(4, "重建观看会话", format!("{error:#}；正在重新加入房间（{retries}/5）")));
                     if let Some(background)=resolved.background.clone(){reporter(ConnectionProgress::background(background));}
-                    viewer_sender.send(ViewerWindowEvent::Reconnect { alias: resolved.summary.alias.clone(), window: None, progress: progress_rx, display: display_tx })
+                    viewer_sender.send(ViewerWindowEvent::Reconnect { alias: resolved.summary.alias.clone(), audio_only: resolved.profile.audio_only, window: None, progress: progress_rx, display: display_tx })
                         .map_err(|_| anyhow!("player window closed during reconnect"))?;
                     display = cancellable(cancel, async { display_rx.await.context("player did not acknowledge room replacement") }).await?;
                 }
@@ -511,6 +564,40 @@ pub(super) async fn run_viewer_connection_owner(
     }
 }
 
+async fn session_reconnect_display(
+    resolved: &ResolvedConnection,
+    reporter: &mut ConnectionProgressReporter,
+    cancel: &CancellationToken,
+    sender: &std::sync::mpsc::Sender<ViewerWindowEvent>,
+) -> Result<ViewerDisplayHandle> {
+    let (progress_tx, progress_rx) = std::sync::mpsc::channel();
+    let (display_tx, display_rx) = oneshot::channel();
+    *reporter = Arc::new(move |progress| {
+        let _ = progress_tx.send(progress);
+    });
+    reporter(ConnectionProgress::working(
+        1,
+        "等待被控端重新上线",
+        "被控端切换了系统会话（例如有人登录），重新上线后自动连接",
+    ));
+    if let Some(background) = resolved.background.clone() {
+        reporter(ConnectionProgress::background(background));
+    }
+    sender
+        .send(ViewerWindowEvent::Reconnect {
+            alias: resolved.summary.alias.clone(),
+            audio_only: resolved.profile.audio_only,
+            window: None,
+            progress: progress_rx,
+            display: display_tx,
+        })
+        .map_err(|_| anyhow!("等待窗口已关闭"))?;
+    cancellable(cancel, async {
+        display_rx.await.context("等待窗口已关闭")
+    })
+    .await
+}
+
 async fn update_reconnect_display(
     resolved: &ResolvedConnection,
     reporter: &mut ConnectionProgressReporter,
@@ -530,6 +617,7 @@ async fn update_reconnect_display(
     sender
         .send(ViewerWindowEvent::Reconnect {
             alias: resolved.summary.alias.clone(),
+            audio_only: resolved.profile.audio_only,
             window: None,
             progress: progress_rx,
             display: display_tx,

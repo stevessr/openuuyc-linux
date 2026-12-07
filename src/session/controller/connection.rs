@@ -15,6 +15,7 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 pub(super) struct ResolvedConnection {
+    pub(super) power_epoch: u64,
     pub(super) client: Arc<AuthenticatedClient>,
     pub(super) target_device_id: String,
     pub(super) controller_device_id: String,
@@ -28,6 +29,9 @@ pub(super) struct ResolvedConnection {
     pub(super) target_platform: i32,
     pub(super) target_version: String,
     pub(super) refresh_after_upgrade: bool,
+    /// The wait before rejoining is for a host that changed system session
+    /// (see `StreamControlHandle::session_changed_recently`), not an update.
+    pub(super) waiting_for_session: bool,
     pub(super) background: Option<crate::application::wallpaper::Source>,
     pub(super) takeover: Option<takeover::Approval>,
 }
@@ -65,19 +69,34 @@ impl ResolvedConnection {
                     );
                     return Ok(());
                 }
-                report_progress(
-                    reporter,
-                    1,
-                    "等待被控端更新完成",
-                    "更新尚未完成或被控端正在恢复上线，可关闭窗口取消等待",
-                );
+                if self.waiting_for_session {
+                    report_progress(
+                        reporter,
+                        1,
+                        "等待被控端重新上线",
+                        "被控端切换了系统会话（例如有人登录），重新上线后自动连接，可关闭窗口取消等待",
+                    );
+                } else {
+                    report_progress(
+                        reporter,
+                        1,
+                        "等待被控端更新完成",
+                        "更新尚未完成或被控端正在恢复上线，可关闭窗口取消等待",
+                    );
+                }
                 tokio::time::sleep(crate::features::remote_upgrade::UPDATE_PROBE_INTERVAL).await;
             }
         };
         cancellable(cancel, async {
             tokio::time::timeout_at(deadline, operation)
                 .await
-                .context("等待被控端更新完成超时，请稍后重新连接")?
+                .with_context(|| {
+                    if self.waiting_for_session {
+                        "等待被控端重新上线超时，请稍后重新连接"
+                    } else {
+                        "等待被控端更新完成超时，请稍后重新连接"
+                    }
+                })?
         })
         .await
     }
@@ -89,6 +108,10 @@ impl ResolvedConnection {
     ) -> Result<ControllerConnection> {
         let key = shared::key(&self.controller_device_id, &self.target_device_id);
         let _gate = shared::acquire_connection(&key, cancel).await?;
+        anyhow::ensure!(
+            crate::platform::suspend::valid(self.power_epoch),
+            "系统已休眠，原连接请求已结束，请重新连接"
+        );
         if self.refresh_after_upgrade && self.assist.is_none() {
             self.wait_for_updated_target(reporter, cancel).await?;
         }
@@ -260,6 +283,7 @@ impl ResolvedConnection {
             );
             self.target_version = device.version_name.clone();
             self.refresh_after_upgrade = false;
+            self.waiting_for_session = false;
         }
         let bitrate_limit = if room.international_connect {
             match cancellable(cancel, self.client.international_bitrate_limit()).await {
@@ -463,6 +487,7 @@ pub(super) async fn resolve_connection_with_client(
     takeover: Option<takeover::Approval>,
     force_takeover: bool,
 ) -> Result<ResolvedConnection> {
+    let power = crate::platform::suspend::Bound::new()?;
     report_progress(
         reporter,
         1,
@@ -570,6 +595,7 @@ pub(super) async fn resolve_connection_with_client(
         display_detection_warning,
     };
     Ok(ResolvedConnection {
+        power_epoch: power.epoch(),
         client,
         target_device_id,
         controller_device_id,
@@ -583,6 +609,7 @@ pub(super) async fn resolve_connection_with_client(
         target_platform: device.platform,
         target_version: device.version_name.clone(),
         refresh_after_upgrade: false,
+        waiting_for_session: false,
         background: Some(background),
         takeover,
     })
