@@ -8,6 +8,7 @@
 //! known from `ScreenSources`.
 
 mod audio_quality;
+pub(crate) mod easter_egg;
 mod entitlements;
 use crate::diagnostics::performance::PerformanceMonitor;
 pub use crate::features::network_control::NetworkControlSnapshot;
@@ -81,6 +82,10 @@ const UNCHANGED_PHYSICAL_DIMENSION: i32 = -1;
 const DEFAULT_CUSTOM_BITRATE_MBPS: u32 = 30;
 pub const MAX_CUSTOM_BITRATE_MBPS: u32 = 500;
 const CAPTURE_RESULT_FPS_ADJUSTED: i32 = -3;
+
+/// How long after a session change notice the end of the room is read as the
+/// host coming back elsewhere, not as an ordinary disconnect.
+const SESSION_CHANGE_RECONNECT: std::time::Duration = std::time::Duration::from_secs(15);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -441,6 +446,7 @@ pub struct StreamControlSnapshot {
 
 #[derive(Clone)]
 pub struct StreamControlHandle {
+    pub(crate) transfer_rates: crate::features::transfer_rate::Rates,
     entitlement_connection: tokio::sync::watch::Sender<u64>,
     audio_mode: tokio::sync::watch::Sender<bool>,
     audio_quality: Arc<Mutex<audio_quality::State>>,
@@ -537,6 +543,8 @@ struct StreamControlState {
     custom_bitrate_limit: u32,
     features: Option<crate::account::feature_ability::FeaturePolicy>,
     remote_notice: Option<(Instant, &'static str)>,
+    /// When the host last reported a system session change (ReportError -9).
+    session_changed_at: Option<Instant>,
     device_preferences: crate::features::viewing_settings::DevicePreferences,
     device_preferences_loaded: bool,
     device_preference_updates:
@@ -631,6 +639,7 @@ impl StreamControlHandle {
             device_persistence_error: None,
             restore_input_pending: false,
             remote_notice: None,
+            session_changed_at: None,
             remote_cursor: cursor.clone(),
             peer_mouse_relative: None,
             cursor_sync_needed: false,
@@ -720,6 +729,13 @@ impl StreamControlHandle {
         };
         state.performance.set_quality(viewing_quality_label(&state));
         let audio = crate::media::audio::AudioPlayback::new();
+        let transfer_rates = crate::features::transfer_rate::Rates::default();
+        let clipboard = crate::features::clipboard::Clipboard::new();
+        clipboard.set_file_limiter(transfer_rates.clipboard.clone());
+        let files = Arc::new(crate::features::file_transfer::Transport::default());
+        files.set_file_limiter(transfer_rates.file.clone());
+        let drag_drop = crate::features::drag_drop::controller::Controller::default();
+        drag_drop.set_file_limiter(transfer_rates.clipboard.clone());
         audio.set_settings(crate::media::audio::AudioSettings {
             volume: 100,
             muted: profile.muted,
@@ -730,9 +746,10 @@ impl StreamControlHandle {
                 audio_mode: tokio::sync::watch::channel(profile.audio_only).0,
                 audio_quality: Arc::new(Mutex::new(audio_quality::State::new(profile.audio_only))),
                 microphone: crate::media::microphone::Microphone::new(),
-                clipboard: crate::features::clipboard::Clipboard::new(),
-                drag_drop: Default::default(),
-                files: Arc::new(crate::features::file_transfer::Transport::default()),
+                clipboard,
+                drag_drop,
+                files,
+                transfer_rates,
                 diagnostics: Default::default(),
                 terminal: Default::default(),
                 mouse,
@@ -1006,6 +1023,16 @@ impl StreamControlHandle {
 
     pub(crate) fn remote_upgrade(&self) -> Option<crate::features::remote_upgrade::RemoteUpgrade> {
         lock(&self.shared).remote_upgrade.clone()
+    }
+
+    /// The host reported a system session change shortly before now. An
+    /// official Windows host keeps the connection through one; a host that
+    /// ends the room right after it (the Linux login-screen service handing
+    /// over to the desktop at login) comes back as a new process.
+    pub(crate) fn session_changed_recently(&self) -> bool {
+        lock(&self.shared)
+            .session_changed_at
+            .is_some_and(|at| at.elapsed() < SESSION_CHANGE_RECONNECT)
     }
 
     pub(crate) fn preference_updates(
