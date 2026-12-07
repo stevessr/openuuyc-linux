@@ -105,7 +105,7 @@ impl State {
                 tracing::warn!(
                     width,
                     height,
-                    "initial mode did not produce a fresh frame; retaining current mode"
+                    "initial display mode not applied; retaining the current mode for connection"
                 );
             }
             return Ok(changed);
@@ -363,7 +363,28 @@ impl State {
                 return self.enter_super(width, height, 0, false, lease);
             }
             self.begin()?;
+            #[cfg(windows)]
             let changed = self.initial_resolution(&target, width, height, lease)?;
+            // Linux 没有虚拟显示驱动可以退：合成器没有这档模式、缩放后尺寸对
+            // 不上、切换命令失败……都只该保留当前模式继续串流，让主控自己缩放。
+            // 把整次连接挡死，这台机器就再也连不上了，而原因可能只是主控那边
+            // 记着一个本机做不到的窗口尺寸。
+            #[cfg(not(windows))]
+            let changed = match self.initial_resolution(&target, width, height, lease) {
+                Ok(changed) => changed,
+                Err(error) => {
+                    ensure!(!lease.requested(), "显示操作已取消");
+                    tracing::warn!(
+                        error = %format!("{error:#}"),
+                        requested_width = width,
+                        requested_height = height,
+                        width = selected.width,
+                        height = selected.height,
+                        "被控端没能切到主控请求的分辨率，保留当前模式继续连接"
+                    );
+                    return Ok(selected);
+                }
+            };
             self.applied()?;
             if changed {
                 self.remember_physical(&target.identity, Some(choice))?;

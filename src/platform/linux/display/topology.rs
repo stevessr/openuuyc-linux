@@ -643,28 +643,34 @@ impl Target {
     ) -> Result<()> {
         let target = self.revalidate()?;
         ensure!(target.active, "目标显示器未启用");
-        if super::compositor::available() {
-            if let Ok(outputs) = super::compositor::outputs()
-                && outputs.contains_key(output_name(&self.identity))
-            {
+        if super::compositor::available()
+            && let Ok(outputs) = super::compositor::outputs()
+            && let Some(output) = outputs.get(output_name(&self.identity))
+        {
+            ensure!(active(), "显示操作已取消");
+            // 主控的分辨率清单来自 RandR，合成器这边未必真有这档模式：niri 只切
+            // 输出自己模式表里的模式，Xwayland 额外报出来的缩放模式切不了。当成
+            // 「屏拒绝该模式」交给上层：连接保留当前模式继续，而不是换来一次注定
+            // 失败的模式事务。
+            if !super::compositor::supports_mode(output, width, height) {
+                return Err(anyhow::Error::new(ModeTestRejected)
+                    .context(format!("显示器没有 {width} × {height} 这个模式")));
+            }
+            super::compositor::set_logical_mode(output_name(&self.identity), width, height)?;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            loop {
                 ensure!(active(), "显示操作已取消");
-                super::compositor::set_logical_mode(output_name(&self.identity), width, height)?;
-                let deadline =
-                    std::time::Instant::now() + std::time::Duration::from_secs(3);
-                loop {
-                    ensure!(active(), "显示操作已取消");
-                    if Topology::query(true)?.monitors().iter().any(|monitor| {
-                        monitor.identity == self.identity
-                            && (monitor.width, monitor.height) == (width, height)
-                    }) {
-                        return Ok(());
-                    }
-                    ensure!(
-                        std::time::Instant::now() < deadline,
-                        "合成器没有确认显示模式 {width} × {height}"
-                    );
-                    std::thread::sleep(std::time::Duration::from_millis(50));
+                if Topology::query(true)?.monitors().iter().any(|monitor| {
+                    monitor.identity == self.identity
+                        && (monitor.width, monitor.height) == (width, height)
+                }) {
+                    return Ok(());
                 }
+                ensure!(
+                    std::time::Instant::now() < deadline,
+                    "合成器没有确认显示模式 {width} × {height}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(50));
             }
         }
         // Xwayland presents RandR as a shim over the Wayland compositor, which

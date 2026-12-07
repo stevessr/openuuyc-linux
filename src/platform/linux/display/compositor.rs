@@ -260,6 +260,35 @@ pub(crate) fn dpi_choices(current: u32) -> Vec<u32> {
     result
 }
 
+/// The panel mode that presents `width × height` once the output transform is
+/// applied. niri keeps its mode list unrotated, so a quarter-turn output
+/// exchanges the edges the controller picked; among several rates for one size
+/// the refresh of the current mode wins.
+fn mode_for(output: &OutputState, width: u32, height: u32) -> Option<&OutputMode> {
+    let (physical_width, physical_height) = if transformed(&output.transform) {
+        (height, width)
+    } else {
+        (width, height)
+    };
+    let current_refresh = output
+        .modes
+        .get(output.current_mode)
+        .map(|mode| mode.refresh_mhz);
+    let same = |mode: &OutputMode| mode.width == physical_width && mode.height == physical_height;
+    output
+        .modes
+        .iter()
+        .find(|mode| same(mode) && Some(mode.refresh_mhz) == current_refresh)
+        .or_else(|| output.modes.iter().find(|mode| same(mode)))
+}
+
+/// Whether niri's own mode table has this size. The compositor only switches an
+/// output to a mode the panel advertises, while Xwayland adds scaled modes of
+/// its own that niri cannot pick, so that list must not authorize a switch.
+pub(crate) fn supports_mode(output: &OutputState, width: u32, height: u32) -> bool {
+    mode_for(output, width, height).is_some()
+}
+
 /// Ask niri to flip an output's logical scale. The caller verifies the result;
 /// niri can clamp a fractional value.
 pub(crate) fn set_scale(connector: &str, scale: f64) -> Result<()> {
@@ -302,11 +331,6 @@ pub(crate) fn set_logical_mode(connector: &str, width: u32, height: u32) -> Resu
     let output = outputs
         .get(connector)
         .with_context(|| format!("合成器没有输出 {connector}"))?;
-    let (physical_width, physical_height) = if transformed(&output.transform) {
-        (height, width)
-    } else {
-        (width, height)
-    };
     let scale = output.scale;
     // width/height are the mode's dimensions after the output transform, which
     // is what a controller picks. niri reports the compositor's logical size, so
@@ -316,13 +340,7 @@ pub(crate) fn set_logical_mode(connector: &str, width: u32, height: u32) -> Resu
     if (output.width, output.height) == (expected_width, expected_height) {
         return Ok(());
     }
-    let current_refresh = output.modes.get(output.current_mode).map(|mode| mode.refresh_mhz);
-    let same = |mode: &OutputMode| mode.width == physical_width && mode.height == physical_height;
-    let mode = output
-        .modes
-        .iter()
-        .find(|mode| same(mode) && Some(mode.refresh_mhz) == current_refresh)
-        .or_else(|| output.modes.iter().find(|mode| same(mode)))
+    let mode = mode_for(output, width, height)
         .with_context(|| format!("显示器不支持 {width} × {height}"))?;
     let spec = if mode.refresh_mhz > 0 {
         let hz = format!("{:.3}", f64::from(mode.refresh_mhz) / 1000.0);
@@ -469,6 +487,51 @@ mod tests {
         assert!(!transformed("Normal"));
         assert!(!transformed("180"));
         assert!(!transformed("Flipped"));
+    }
+
+    fn state(transform: &str, scale: f64, modes: &[(u32, u32)]) -> OutputState {
+        let modes: Vec<_> = modes
+            .iter()
+            .map(|&(width, height)| OutputMode {
+                width,
+                height,
+                refresh_mhz: 60_000,
+            })
+            .collect();
+        let first = modes.first().copied().unwrap_or(OutputMode {
+            width: 0,
+            height: 0,
+            refresh_mhz: 0,
+        });
+        OutputState {
+            width: (f64::from(first.width) / scale).floor().max(1.0) as u32,
+            height: (f64::from(first.height) / scale).floor().max(1.0) as u32,
+            scale,
+            transform: transform.into(),
+            modes,
+            current_mode: 0,
+        }
+    }
+
+    #[test]
+    fn a_quarter_turn_output_is_matched_in_the_controller_edges() {
+        let output = state("90", 1.0, &[(1920, 1200), (1152, 864)]);
+        // The controller sees the panel rotated, so it picks 864 × 1152.
+        assert!(supports_mode(&output, 864, 1152));
+        assert!(supports_mode(&output, 1200, 1920));
+        // The unrotated size is a real panel mode but not one the controller can
+        // pick; a switch to it would move the desktop, not present this size.
+        assert!(!supports_mode(&output, 1152, 864));
+    }
+
+    #[test]
+    fn only_modes_niri_lists_count_as_supported() {
+        // A 2560 × 1600 panel at 150 %: Xwayland advertises 1152 × 864 and
+        // friends, niri's own table only has the two panel rates.
+        let output = state("Normal", 1.5, &[(2560, 1600)]);
+        assert!(supports_mode(&output, 2560, 1600));
+        assert!(!supports_mode(&output, 1152, 864));
+        assert!(!supports_mode(&output, 1920, 1080));
     }
 
     #[test]
