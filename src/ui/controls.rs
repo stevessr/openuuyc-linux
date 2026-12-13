@@ -7,6 +7,8 @@ pub(crate) use audio_quality::{
     audio_quality, audio_quality_segments, remote_audio_quality, remote_audio_quality_inline,
 };
 mod dialogs;
+#[cfg(windows)]
+pub(crate) use diagnostics::diagnostics_action;
 pub(crate) use diagnostics::{
     diagnostics_empty, diagnostics_label, diagnostics_row, diagnostics_table,
 };

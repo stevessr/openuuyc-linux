@@ -911,6 +911,7 @@ mod tests {
             target: None,
             kind: 0,
             resolution_type: 1,
+            modes_enumerated: false,
         }
     }
 

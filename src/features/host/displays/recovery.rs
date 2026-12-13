@@ -742,6 +742,7 @@ mod tests {
         let mut changes = Vec::new();
         record_changes(&mut changes, before, after);
         Journal {
+            recovery: Progress::default(),
             mode_changes: Some(changes),
             owner_pid: 0,
             owner_birth: 0,
