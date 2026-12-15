@@ -896,6 +896,11 @@ pub(crate) fn screens() -> Result<Vec<Screen>> {
         let Some((width, height)) = cached_size(&toplevel) else {
             continue;
         };
+        // 与 X11 一致：小于设置下限的悬浮窗（通知、提示框等）不作为屏幕源上报。
+        // 裁剪在占用 WINDOW_LIMIT 名额之前，避免小窗口挤掉真正要看的窗口。
+        if !crate::features::host::window_device::admits(width, height) {
+            continue;
+        }
         let id = crate::media::capture::source_id(&identity(&toplevel.identifier))?;
         register(id, &toplevel);
         let fps = placement(id)

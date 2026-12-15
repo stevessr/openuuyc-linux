@@ -126,6 +126,17 @@ GetImage），窗口作为普通 `Screen` 条目（identity `x11-window/<XID>`�
 边界：只做展示/分组，不是第二台真实设备，也不建立独立账号设备或独立会话；
 官方 UU 主控不会显示这个分组。
 
+### 最小窗口尺寸
+
+被控设置新增 `window_min_width` / `window_min_height`（「最小窗口尺寸」，默认
+32 × 32，0 表示该边不限制，上限 8192，校验后持久化在 `features/host/settings.rs`
+的 Record，并经 `Request::Settings` / `Snapshot` 与 Windows 常驻服务同步）。
+运行时全局状态在 `features/host/window_device.rs`；X11 的
+`capture::x11_window::list` 与 niri/Wayland 的 `capture::wlr_window::screens` 在
+占用 `WINDOW_LIMIT` 名额之前调用 `admits(width, height)`，宽或高不足的窗口不进入
+屏幕目录。修改后随 1 秒一次的目录刷新生效；已被观看的窗口缩到下限以下时，目录中
+不再有条目，走既有「源已消失」的恢复路径。
+
 ### 私有窗口拓展：聚焦与调整大小
 
 `features/window_control.rs` 的私有协议在 `list`/`focus` 之外新增 `resize`。

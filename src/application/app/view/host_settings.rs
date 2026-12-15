@@ -310,6 +310,39 @@ impl DeviceCenterApp {
                         }
                     },
                 );
+                let (min_width, min_height) = host.window_min_size();
+                let (mut width, mut height) = (min_width, min_height);
+                form_row(
+                    ui,
+                    "最小窗口尺寸",
+                    "宽和高都达到该值的应用窗口才会出现在主控的屏幕/窗口列表；0 表示该边不限制",
+                    |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("宽");
+                            crate::ui::controls::number_input(
+                                ui,
+                                vec2(78.0, crate::ui::controls::HEIGHT),
+                                egui::DragValue::new(&mut width)
+                                    .range(0..=crate::features::host::window_device::MAX_MIN_EDGE)
+                                    .suffix(" px"),
+                            );
+                            ui.label("高");
+                            crate::ui::controls::number_input(
+                                ui,
+                                vec2(78.0, crate::ui::controls::HEIGHT),
+                                egui::DragValue::new(&mut height)
+                                    .range(0..=crate::features::host::window_device::MAX_MIN_EDGE)
+                                    .suffix(" px"),
+                            );
+                        });
+                    },
+                );
+                if (width, height) != (min_width, min_height) {
+                    match host.set_window_min_size(width, height) {
+                        Ok(()) => self.save_host_settings(),
+                        Err(error) => self.status = StatusMessage::error(error.to_string()),
+                    }
+                }
             }
             if host.request_audio_devices()
                 && self

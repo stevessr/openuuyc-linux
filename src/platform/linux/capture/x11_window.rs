@@ -23,8 +23,6 @@ use x11rb::rust_connection::RustConnection;
 
 /// 目录里最多同时列出的窗口数；输入几何整体上限是 32 块屏。
 const WINDOW_LIMIT: usize = 16;
-/// 过滤掉通知气泡之类的极小窗口。
-const MIN_SIZE: u32 = 32;
 
 /// 一个可采集的顶层窗口。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -187,7 +185,8 @@ pub(crate) fn list() -> Result<Vec<WindowInfo>> {
             Ok(rect) => rect,
             Err(_) => continue,
         };
-        if width < MIN_SIZE || height < MIN_SIZE {
+        // 过滤掉通知气泡之类的极小窗口；下限由被控设置「最小窗口尺寸」决定。
+        if !crate::features::host::window_device::admits(width, height) {
             continue;
         }
         let (title, class) = describe(&connection, *window);

@@ -56,6 +56,10 @@ pub(crate) enum Request {
         wol: bool,
         #[serde(default = "window_device_default")]
         window_device: bool,
+        #[serde(default = "window_min_edge_default")]
+        window_min_width: u32,
+        #[serde(default = "window_min_edge_default")]
+        window_min_height: u32,
     },
     Disconnect {
         account: String,
@@ -106,11 +110,18 @@ pub(crate) struct Snapshot {
     pub wol: bool,
     #[serde(default = "window_device_default")]
     pub window_device: bool,
+    #[serde(default = "window_min_edge_default")]
+    pub window_min_width: u32,
+    #[serde(default = "window_min_edge_default")]
+    pub window_min_height: u32,
     pub status: host::Status,
     pub capabilities: Option<host::desktop::Capabilities>,
 }
 fn window_device_default() -> bool {
     true
+}
+fn window_min_edge_default() -> u32 {
+    crate::features::host::window_device::DEFAULT_MIN_EDGE
 }
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Reply {
