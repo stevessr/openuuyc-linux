@@ -137,6 +137,11 @@ GetImage），窗口作为普通 `Screen` 条目（identity `x11-window/<XID>`�
 屏幕目录。修改后随 1 秒一次的目录刷新生效；已被观看的窗口缩到下限以下时，目录中
 不再有条目，走既有「源已消失」的恢复路径。
 
+同一 Record 还有一个 `window_sources` 布尔开关（「窗口级上报」，默认开启）。关闭时
+`platform/linux/capture/mod.rs::window_screens()` 直接返回空列表，不进入 X11 / Wayland
+窗口枚举，主控目录只剩显示器；仍在采集的窗口源因目录条目消失，走同一「源已消失」
+路径停止，重新开启后由定期目录刷新恢复。
+
 ### 私有窗口拓展：聚焦与调整大小
 
 `features/window_control.rs` 的私有协议在 `list`/`focus` 之外新增 `resize`。

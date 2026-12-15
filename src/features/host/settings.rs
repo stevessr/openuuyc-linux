@@ -58,6 +58,10 @@ struct Record {
     wol: bool,
     #[serde(default = "window_device_default")]
     window_device: bool,
+    /// Whether application windows are reported as extra screen sources at
+    /// all. Off means the controller sees displays only.
+    #[serde(default = "window_sources_default")]
+    window_sources: bool,
     /// Minimum client width/height for an application window to be mapped as a
     /// screen source. Smaller floating windows (tooltips, notifications) stay
     /// out of the controller's screen catalog; 0 disables that edge's limit.
@@ -70,6 +74,9 @@ fn file_transfer_default() -> bool {
     true
 }
 fn window_device_default() -> bool {
+    true
+}
+fn window_sources_default() -> bool {
     true
 }
 fn window_min_edge_default() -> u32 {
@@ -149,6 +156,7 @@ impl Store {
         bool,
         bool,
         bool,
+        bool,
         u32,
         u32,
     )> {
@@ -169,6 +177,7 @@ impl Store {
                     false,
                     false,
                     false,
+                    true,
                     true,
                     super::window_device::DEFAULT_MIN_EDGE,
                     super::window_device::DEFAULT_MIN_EDGE,
@@ -203,6 +212,7 @@ impl Store {
             record.wol,
             record.terminal_local,
             record.window_device,
+            record.window_sources,
             record.window_min_width,
             record.window_min_height,
         ))
@@ -223,6 +233,7 @@ impl Store {
         wol: bool,
         terminal_local: bool,
         window_device: bool,
+        window_sources: bool,
         window_min_width: u32,
         window_min_height: u32,
     ) -> Result<()> {
@@ -242,6 +253,7 @@ impl Store {
             remote_power,
             wol,
             window_device,
+            window_sources,
             window_min_width,
             window_min_height,
         };
@@ -324,6 +336,7 @@ mod login_screen_tests {
             record.window_min_height,
             super::super::window_device::DEFAULT_MIN_EDGE
         );
+        assert!(record.window_sources);
     }
 
     #[test]
@@ -331,6 +344,7 @@ mod login_screen_tests {
         let record = serde_json::json!({
             "schema": 1,
             "allow_control": true,
+            "window_sources": false,
             "window_min_width": 200,
             "window_min_height": 120
         });
@@ -340,5 +354,6 @@ mod login_screen_tests {
         .unwrap();
         assert_eq!(narrowed["window_min_width"], 200);
         assert_eq!(narrowed["window_min_height"], 120);
+        assert_eq!(narrowed["window_sources"], false);
     }
 }

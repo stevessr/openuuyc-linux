@@ -136,6 +136,7 @@ struct Ownership {
     remote_power: bool,
     wol: bool,
     window_device: bool,
+    window_sources: bool,
     window_min_width: u32,
     window_min_height: u32,
     power_executing: bool,
@@ -199,6 +200,7 @@ impl Default for Handle {
                 remote_power: false,
                 wol: false,
                 window_device: true,
+                window_sources: true,
                 window_min_width: super::window_device::DEFAULT_MIN_EDGE,
                 window_min_height: super::window_device::DEFAULT_MIN_EDGE,
                 power_executing: false,
@@ -382,6 +384,8 @@ impl Handle {
         state.wol = snapshot.wol;
         state.window_device = snapshot.window_device;
         super::window_device::set_enabled(snapshot.window_device);
+        state.window_sources = snapshot.window_sources;
+        super::window_device::set_sources_enabled(snapshot.window_sources);
         state.window_min_width = snapshot.window_min_width;
         state.window_min_height = snapshot.window_min_height;
         super::window_device::set_minimum_size(
@@ -478,6 +482,7 @@ impl Handle {
                 wol,
                 terminal_local,
                 window_device,
+                window_sources,
                 window_min_width,
                 window_min_height,
             )) => {
@@ -501,6 +506,8 @@ impl Handle {
                 state.wol = wol;
                 state.window_device = window_device;
                 super::window_device::set_enabled(window_device);
+                state.window_sources = window_sources;
+                super::window_device::set_sources_enabled(window_sources);
                 state.window_min_width = window_min_width;
                 state.window_min_height = window_min_height;
                 super::window_device::set_minimum_size(window_min_width, window_min_height);
@@ -525,6 +532,22 @@ impl Handle {
     }
     pub(crate) fn window_device_enabled(&self) -> bool {
         lock(&self.ownership).window_device
+    }
+    pub(crate) fn window_sources_enabled(&self) -> bool {
+        lock(&self.ownership).window_sources
+    }
+    pub(crate) fn set_window_sources_enabled(&self, enabled: bool) -> anyhow::Result<()> {
+        let mut state = lock(&self.ownership);
+        anyhow::ensure!(state.active, "账号会话已结束");
+        if state.window_sources != enabled {
+            state.window_sources = enabled;
+            super::window_device::set_sources_enabled(enabled);
+            state.settings_revision = state.settings_revision.wrapping_add(1);
+            state.dirty = true;
+            state.status.saving = true;
+            state.status.settings_error = None;
+        }
+        Ok(())
     }
     pub(crate) fn window_min_size(&self) -> (u32, u32) {
         let state = lock(&self.ownership);
@@ -957,6 +980,7 @@ impl Handle {
                 wol,
                 terminal_local,
                 window_device,
+                window_sources,
                 window_min_width,
                 window_min_height,
             ) = {
@@ -980,6 +1004,7 @@ impl Handle {
                     state.wol,
                     state.terminal_local,
                     state.window_device,
+                    state.window_sources,
                     state.window_min_width,
                     state.window_min_height,
                 )
@@ -1002,6 +1027,7 @@ impl Handle {
                         remote_power,
                         wol,
                         window_device,
+                        window_sources,
                         window_min_width,
                         window_min_height,
                     },
@@ -1025,6 +1051,7 @@ impl Handle {
                         wol,
                         terminal_local,
                         window_device,
+                        window_sources,
                         window_min_width,
                         window_min_height,
                     )

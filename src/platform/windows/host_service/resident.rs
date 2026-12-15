@@ -699,6 +699,7 @@ async fn run_authorized_account(
                                     remote_power: current.host.power_allowed(),
                                     wol: current.host.wol_allowed(),
                                     window_device: current.host.window_device_enabled(),
+                                    window_sources: current.host.window_sources_enabled(),
                                     window_min_width: current.host.window_min_size().0,
                                     window_min_height: current.host.window_min_size().1,
                                     status: current.host.status(),
@@ -732,6 +733,7 @@ async fn run_authorized_account(
                                     remote_power,
                                     wol,
                                     window_device,
+                                    window_sources,
                                     window_min_width,
                                     window_min_height,
                                 } => {
@@ -751,6 +753,7 @@ async fn run_authorized_account(
                                     current.host.set_power_allowed(remote_power)?;
                                     current.host.set_wol_allowed(wol)?;
                                     current.host.set_window_device_enabled(window_device)?;
+                                    current.host.set_window_sources_enabled(window_sources)?;
                                     current.host.set_window_min_size(window_min_width, window_min_height)?;
                                     current.host.set_allowed(allowed);
                                     current.host.persist_settings().await;

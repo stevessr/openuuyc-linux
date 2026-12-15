@@ -296,6 +296,20 @@ impl DeviceCenterApp {
         if let Some(host) = host.as_ref() {
             #[cfg(target_os = "linux")]
             {
+                let mut window_sources = host.window_sources_enabled();
+                form_row(
+                    ui,
+                    "窗口级上报",
+                    "将应用窗口作为额外的屏幕源上报给主控；关闭后主控只看到显示器，正在观看的窗口源会停止",
+                    |ui| {
+                        if crate::ui::controls::switch(ui, &mut window_sources).changed() {
+                            match host.set_window_sources_enabled(window_sources) {
+                                Ok(()) => self.save_host_settings(),
+                                Err(error) => self.status = StatusMessage::error(error.to_string()),
+                            }
+                        }
+                    },
+                );
                 let mut window_device = host.window_device_enabled();
                 form_row(
                     ui,

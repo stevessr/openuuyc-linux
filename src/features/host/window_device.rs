@@ -1,6 +1,7 @@
-//! Host settings for how application window sources are reported: whether they
-//! form an independent simulated device, and how small a window may be before
-//! it is left out of the screen catalog.
+//! Host settings for how application window sources are reported: whether
+//! windows are reported at all, whether they form an independent simulated
+//! device, and how small a window may be before it is left out of the screen
+//! catalog.
 use anyhow::{Result, ensure};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -12,8 +13,19 @@ pub(crate) const DEFAULT_MIN_EDGE: u32 = 32;
 pub(crate) const MAX_MIN_EDGE: u32 = 8192;
 
 static ENABLED: AtomicBool = AtomicBool::new(true);
+static SOURCES: AtomicBool = AtomicBool::new(true);
 static MIN_WIDTH: AtomicU32 = AtomicU32::new(DEFAULT_MIN_EDGE);
 static MIN_HEIGHT: AtomicU32 = AtomicU32::new(DEFAULT_MIN_EDGE);
+
+/// 是否把应用窗口作为额外的屏幕源上报给主控。关闭后窗口枚举被完全跳过，
+/// 主控只看到显示器；已经在观看的窗口源按「源已消失」停止。
+pub(crate) fn sources_enabled() -> bool {
+    SOURCES.load(Ordering::Acquire)
+}
+
+pub(crate) fn set_sources_enabled(value: bool) {
+    SOURCES.store(value, Ordering::Release);
+}
 
 pub(crate) fn enabled() -> bool {
     ENABLED.load(Ordering::Acquire)
