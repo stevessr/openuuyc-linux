@@ -14,6 +14,7 @@ pub(crate) const MAX_MIN_EDGE: u32 = 8192;
 
 static ENABLED: AtomicBool = AtomicBool::new(true);
 static SOURCES: AtomicBool = AtomicBool::new(true);
+static EXCLUDE_FLOATING: AtomicBool = AtomicBool::new(true);
 static MIN_WIDTH: AtomicU32 = AtomicU32::new(DEFAULT_MIN_EDGE);
 static MIN_HEIGHT: AtomicU32 = AtomicU32::new(DEFAULT_MIN_EDGE);
 
@@ -25,6 +26,15 @@ pub(crate) fn sources_enabled() -> bool {
 
 pub(crate) fn set_sources_enabled(value: bool) {
     SOURCES.store(value, Ordering::Release);
+}
+
+/// 对话框、工具面板、通知、菜单等悬浮窗是否排除在窗口源目录之外。
+pub(crate) fn exclude_floating_windows() -> bool {
+    EXCLUDE_FLOATING.load(Ordering::Acquire)
+}
+
+pub(crate) fn set_exclude_floating_windows(value: bool) {
+    EXCLUDE_FLOATING.store(value, Ordering::Release);
 }
 
 pub(crate) fn enabled() -> bool {

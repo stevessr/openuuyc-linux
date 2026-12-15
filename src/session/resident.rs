@@ -58,6 +58,8 @@ pub(crate) enum Request {
         window_device: bool,
         #[serde(default = "window_sources_default")]
         window_sources: bool,
+        #[serde(default = "window_exclude_floating_default")]
+        window_exclude_floating: bool,
         #[serde(default = "window_min_edge_default")]
         window_min_width: u32,
         #[serde(default = "window_min_edge_default")]
@@ -114,6 +116,8 @@ pub(crate) struct Snapshot {
     pub window_device: bool,
     #[serde(default = "window_sources_default")]
     pub window_sources: bool,
+    #[serde(default = "window_exclude_floating_default")]
+    pub window_exclude_floating: bool,
     #[serde(default = "window_min_edge_default")]
     pub window_min_width: u32,
     #[serde(default = "window_min_edge_default")]
@@ -125,6 +129,9 @@ fn window_device_default() -> bool {
     true
 }
 fn window_sources_default() -> bool {
+    true
+}
+fn window_exclude_floating_default() -> bool {
     true
 }
 fn window_min_edge_default() -> u32 {

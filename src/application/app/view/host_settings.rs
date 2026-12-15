@@ -310,6 +310,20 @@ impl DeviceCenterApp {
                         }
                     },
                 );
+                let mut exclude_floating = host.window_exclude_floating();
+                form_row(
+                    ui,
+                    "排除悬浮窗",
+                    "不把对话框、工具面板、通知、菜单、置顶助手等悬浮窗作为窗口源上报；关闭后按普通窗口处理",
+                    |ui| {
+                        if crate::ui::controls::switch(ui, &mut exclude_floating).changed() {
+                            match host.set_window_exclude_floating(exclude_floating) {
+                                Ok(()) => self.save_host_settings(),
+                                Err(error) => self.status = StatusMessage::error(error.to_string()),
+                            }
+                        }
+                    },
+                );
                 let mut window_device = host.window_device_enabled();
                 form_row(
                     ui,

@@ -62,6 +62,10 @@ struct Record {
     /// all. Off means the controller sees displays only.
     #[serde(default = "window_sources_default")]
     window_sources: bool,
+    /// Whether floating windows (dialogs, utilities, notifications, menus and
+    /// always-on-top helpers) stay out of the window source catalog.
+    #[serde(default = "window_exclude_floating_default")]
+    window_exclude_floating: bool,
     /// Minimum client width/height for an application window to be mapped as a
     /// screen source. Smaller floating windows (tooltips, notifications) stay
     /// out of the controller's screen catalog; 0 disables that edge's limit.
@@ -77,6 +81,9 @@ fn window_device_default() -> bool {
     true
 }
 fn window_sources_default() -> bool {
+    true
+}
+fn window_exclude_floating_default() -> bool {
     true
 }
 fn window_min_edge_default() -> u32 {
@@ -157,6 +164,7 @@ impl Store {
         bool,
         bool,
         bool,
+        bool,
         u32,
         u32,
     )> {
@@ -177,6 +185,7 @@ impl Store {
                     false,
                     false,
                     false,
+                    true,
                     true,
                     true,
                     super::window_device::DEFAULT_MIN_EDGE,
@@ -213,6 +222,7 @@ impl Store {
             record.terminal_local,
             record.window_device,
             record.window_sources,
+            record.window_exclude_floating,
             record.window_min_width,
             record.window_min_height,
         ))
@@ -234,6 +244,7 @@ impl Store {
         terminal_local: bool,
         window_device: bool,
         window_sources: bool,
+        window_exclude_floating: bool,
         window_min_width: u32,
         window_min_height: u32,
     ) -> Result<()> {
@@ -254,6 +265,7 @@ impl Store {
             wol,
             window_device,
             window_sources,
+            window_exclude_floating,
             window_min_width,
             window_min_height,
         };
@@ -337,6 +349,7 @@ mod login_screen_tests {
             super::super::window_device::DEFAULT_MIN_EDGE
         );
         assert!(record.window_sources);
+        assert!(record.window_exclude_floating);
     }
 
     #[test]
@@ -345,6 +358,7 @@ mod login_screen_tests {
             "schema": 1,
             "allow_control": true,
             "window_sources": false,
+            "window_exclude_floating": false,
             "window_min_width": 200,
             "window_min_height": 120
         });
@@ -355,5 +369,6 @@ mod login_screen_tests {
         assert_eq!(narrowed["window_min_width"], 200);
         assert_eq!(narrowed["window_min_height"], 120);
         assert_eq!(narrowed["window_sources"], false);
+        assert_eq!(narrowed["window_exclude_floating"], false);
     }
 }

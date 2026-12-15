@@ -700,6 +700,7 @@ async fn run_authorized_account(
                                     wol: current.host.wol_allowed(),
                                     window_device: current.host.window_device_enabled(),
                                     window_sources: current.host.window_sources_enabled(),
+                                    window_exclude_floating: current.host.window_exclude_floating(),
                                     window_min_width: current.host.window_min_size().0,
                                     window_min_height: current.host.window_min_size().1,
                                     status: current.host.status(),
@@ -734,6 +735,7 @@ async fn run_authorized_account(
                                     wol,
                                     window_device,
                                     window_sources,
+                                    window_exclude_floating,
                                     window_min_width,
                                     window_min_height,
                                 } => {
@@ -754,6 +756,7 @@ async fn run_authorized_account(
                                     current.host.set_wol_allowed(wol)?;
                                     current.host.set_window_device_enabled(window_device)?;
                                     current.host.set_window_sources_enabled(window_sources)?;
+                                    current.host.set_window_exclude_floating(window_exclude_floating)?;
                                     current.host.set_window_min_size(window_min_width, window_min_height)?;
                                     current.host.set_allowed(allowed);
                                     current.host.persist_settings().await;

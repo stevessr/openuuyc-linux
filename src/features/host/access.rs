@@ -137,6 +137,7 @@ struct Ownership {
     wol: bool,
     window_device: bool,
     window_sources: bool,
+    window_exclude_floating: bool,
     window_min_width: u32,
     window_min_height: u32,
     power_executing: bool,
@@ -201,6 +202,7 @@ impl Default for Handle {
                 wol: false,
                 window_device: true,
                 window_sources: true,
+                window_exclude_floating: true,
                 window_min_width: super::window_device::DEFAULT_MIN_EDGE,
                 window_min_height: super::window_device::DEFAULT_MIN_EDGE,
                 power_executing: false,
@@ -386,6 +388,8 @@ impl Handle {
         super::window_device::set_enabled(snapshot.window_device);
         state.window_sources = snapshot.window_sources;
         super::window_device::set_sources_enabled(snapshot.window_sources);
+        state.window_exclude_floating = snapshot.window_exclude_floating;
+        super::window_device::set_exclude_floating_windows(snapshot.window_exclude_floating);
         state.window_min_width = snapshot.window_min_width;
         state.window_min_height = snapshot.window_min_height;
         super::window_device::set_minimum_size(
@@ -483,6 +487,7 @@ impl Handle {
                 terminal_local,
                 window_device,
                 window_sources,
+                window_exclude_floating,
                 window_min_width,
                 window_min_height,
             )) => {
@@ -508,6 +513,8 @@ impl Handle {
                 super::window_device::set_enabled(window_device);
                 state.window_sources = window_sources;
                 super::window_device::set_sources_enabled(window_sources);
+                state.window_exclude_floating = window_exclude_floating;
+                super::window_device::set_exclude_floating_windows(window_exclude_floating);
                 state.window_min_width = window_min_width;
                 state.window_min_height = window_min_height;
                 super::window_device::set_minimum_size(window_min_width, window_min_height);
@@ -542,6 +549,22 @@ impl Handle {
         if state.window_sources != enabled {
             state.window_sources = enabled;
             super::window_device::set_sources_enabled(enabled);
+            state.settings_revision = state.settings_revision.wrapping_add(1);
+            state.dirty = true;
+            state.status.saving = true;
+            state.status.settings_error = None;
+        }
+        Ok(())
+    }
+    pub(crate) fn window_exclude_floating(&self) -> bool {
+        lock(&self.ownership).window_exclude_floating
+    }
+    pub(crate) fn set_window_exclude_floating(&self, enabled: bool) -> anyhow::Result<()> {
+        let mut state = lock(&self.ownership);
+        anyhow::ensure!(state.active, "账号会话已结束");
+        if state.window_exclude_floating != enabled {
+            state.window_exclude_floating = enabled;
+            super::window_device::set_exclude_floating_windows(enabled);
             state.settings_revision = state.settings_revision.wrapping_add(1);
             state.dirty = true;
             state.status.saving = true;
@@ -981,6 +1004,7 @@ impl Handle {
                 terminal_local,
                 window_device,
                 window_sources,
+                window_exclude_floating,
                 window_min_width,
                 window_min_height,
             ) = {
@@ -1005,6 +1029,7 @@ impl Handle {
                     state.terminal_local,
                     state.window_device,
                     state.window_sources,
+                    state.window_exclude_floating,
                     state.window_min_width,
                     state.window_min_height,
                 )
@@ -1028,6 +1053,7 @@ impl Handle {
                         wol,
                         window_device,
                         window_sources,
+                        window_exclude_floating,
                         window_min_width,
                         window_min_height,
                     },
@@ -1052,6 +1078,7 @@ impl Handle {
                         terminal_local,
                         window_device,
                         window_sources,
+                        window_exclude_floating,
                         window_min_width,
                         window_min_height,
                     )

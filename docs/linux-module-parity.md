@@ -142,6 +142,14 @@ GetImage），窗口作为普通 `Screen` 条目（identity `x11-window/<XID>`�
 窗口枚举，主控目录只剩显示器；仍在采集的窗口源因目录条目消失，走同一「源已消失」
 路径停止，重新开启后由定期目录刷新恢复。
 
+Record 另有 `window_exclude_floating`（「排除悬浮窗」，默认开启）。X11 的
+`capture::x11_window::list` 读取 `_NET_WM_WINDOW_TYPE` 的悬浮窗类型、
+`_NET_WM_STATE` 的 ABOVE/STAYS_ON_TOP/MODAL/SKIP_TASKBAR/SKIP_PAGER 以及
+`WM_TRANSIENT_FOR`；Wayland 的 `capture::wlr_window` 在 niri 会话把 IPC
+`Windows` 的 `is_floating == true` 记进位置快照，目录枚举在探测尺寸和占用
+`WINDOW_LIMIT` 之前跳过这些窗口。没有浮动状态接口的非 niri Wayland 合成器无法
+识别，仍只应用最小尺寸过滤。开关关闭时行为回到只按尺寸过滤。
+
 ### 私有窗口拓展：聚焦与调整大小
 
 `features/window_control.rs` 的私有协议在 `list`/`focus` 之外新增 `resize`。
