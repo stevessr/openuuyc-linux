@@ -119,7 +119,7 @@ impl DeviceCenterApp {
                     "登录界面被控",
                     "开机后停在登录界面时也能被控；需要安装后台服务（管理员授权）",
                     |ui| {
-                        let label = busy.map_or("安装后台服务", Job::pending);
+                        let label = busy.map_or("安装到系统", Job::pending);
                         if ui
                             .add_enabled(busy.is_none() && signed_in, egui::Button::new(label))
                             .on_disabled_hover_text(if signed_in {
