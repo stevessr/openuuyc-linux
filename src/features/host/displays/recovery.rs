@@ -165,6 +165,26 @@ fn same_mode(a: &SavedTarget, b: &SavedTarget) -> bool {
         == u64::from(b.refresh_numerator) * u64::from(a.refresh_denominator)
 }
 
+/// Restored targets whose wanted mode the server cannot produce at all.
+/// 读不到拓扑时不轻率放弃恢复，留给下一次尝试。
+#[cfg(not(windows))]
+fn unreachable_restore_targets(restore: &SavedTopology, restored: &[String]) -> Vec<String> {
+    let Ok(topology) = Topology::query(false) else {
+        return Vec::new();
+    };
+    restored
+        .iter()
+        .filter(|id| {
+            restore
+                .targets
+                .iter()
+                .find(|t| &t.identity == *id)
+                .is_some_and(|wanted| !topology.advertises(id, wanted))
+        })
+        .cloned()
+        .collect()
+}
+
 fn plan_restore(
     journal: &Journal,
     baseline: &SavedTopology,
@@ -291,7 +311,24 @@ impl State {
         let current = Topology::query(true)
             .and_then(|v| v.snapshot())
             .map_err(incomplete)?;
-        let (restore, mut restored) = plan_restore(&self.journal, baseline, &current, temporary);
+        let (mut restore, mut restored) = plan_restore(&self.journal, baseline, &current, temporary);
+        // A wanted mode the server no longer offers cannot be restored by any
+        // number of retries: applying would silently pick the nearest mode, and
+        // the verification below would keep the record pending forever,
+        // refusing every incoming connection. Give such targets up instead —
+        // the current mode stays, and the recovery record can complete.
+        #[cfg(not(windows))]
+        let give_up = unreachable_restore_targets(&restore, &restored);
+        #[cfg(windows)]
+        let give_up: Vec<String> = Vec::new();
+        if !give_up.is_empty() {
+            tracing::warn!(
+                targets = ?give_up,
+                "recovery target modes are no longer available; keeping the current mode"
+            );
+            restore.targets.retain(|t| !give_up.contains(&t.identity));
+            restored.retain(|id| !give_up.contains(id));
+        }
         let unchanged = restore.targets.len() == current.targets.len()
             && restore.targets.iter().all(|a| {
                 current
@@ -312,12 +349,14 @@ impl State {
         // existing fallback policy must still be able to retire our old screens.
         restored.retain(|id| !missing.contains(id));
         if let Some(changes) = &mut self.journal.mode_changes {
-            changes.retain(|change| !missing.contains(&change.identity));
+            changes.retain(|change| {
+                !missing.contains(&change.identity) && !give_up.contains(&change.identity)
+            });
         }
         // Carry only targets owned by this attempt forward. A later writer's
         // different mode will no longer match `after` on the next attempt.
         // This also preserves recovery when Windows accepted an adjusted mode.
-        if (!unchanged && !restored.is_empty()) || !missing.is_empty() {
+        if (!unchanged && !restored.is_empty()) || !missing.is_empty() || !give_up.is_empty() {
             let changes = self.journal.mode_changes.get_or_insert_with(Vec::new);
             for id in &restored {
                 let observed = actual.targets.iter().find(|t| &t.identity == id).cloned();
@@ -702,7 +741,15 @@ pub(crate) fn recover_abandoned() -> Result<()> {
             store::write(&path, &journal)?;
             journal.recovery.generation
         };
-        retry(&path, generation)?;
+        // 一条恢复不下来（目标模式已经不存在、服务器拒绝等）不能把后面的记录
+        // 和这台机器一起挡住：连接照常进行，记录留给下一次启动或连接再试。
+        if let Err(error) = retry(&path, generation) {
+            tracing::error!(
+                %error,
+                path = %path.display(),
+                "abandoned display recovery failed; continuing"
+            );
+        }
     }
     Ok(())
 }
@@ -742,6 +789,7 @@ mod tests {
         let mut changes = Vec::new();
         record_changes(&mut changes, before, after);
         Journal {
+            recovery: Default::default(),
             mode_changes: Some(changes),
             owner_pid: 0,
             owner_birth: 0,

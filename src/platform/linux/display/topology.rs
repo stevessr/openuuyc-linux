@@ -383,6 +383,48 @@ impl Topology {
             })
             .collect())
     }
+    /// Whether a connected output with this identity still advertises a mode
+    /// that exactly matches the saved target: size (in the target's rotation),
+    /// scan order and refresh as the same exact fraction [`refresh`] produces.
+    /// This is the only mode [`SavedTopology::apply`] could honestly pick; when
+    /// none matches it would silently select the nearest one instead, and a
+    /// caller that verifies the result would wait forever.
+    pub(crate) fn advertises(&self, identity: &str, saved: &SavedTarget) -> bool {
+        let Some(output) = self
+            .outputs
+            .iter()
+            .find(|o| o.connected() && o.identity() == identity)
+        else {
+            return false;
+        };
+        let rotation = match u16::try_from(saved.rotation) {
+            Ok(rotation) => Rotation::from(rotation),
+            Err(_) => return false,
+        };
+        let (width, height) = if sideways(rotation) {
+            (saved.height, saved.width)
+        } else {
+            (saved.width, saved.height)
+        };
+        let (wanted_numerator, wanted_denominator) = (
+            u64::from(saved.refresh_numerator),
+            u64::from(saved.refresh_denominator),
+        );
+        output
+            .info
+            .modes
+            .iter()
+            .filter_map(|&id| self.mode(id))
+            .any(|mode| {
+                (u32::from(mode.width), u32::from(mode.height)) == (width, height)
+                    && interlaced(mode) == (saved.scan_line_ordering == 2)
+                    && {
+                        let (numerator, denominator) = refresh(mode);
+                        u64::from(numerator) * wanted_denominator
+                            == wanted_numerator * u64::from(denominator)
+                    }
+            })
+    }
     /// The active outputs, in the capture's terms.
     pub(crate) fn monitors(&self) -> Vec<Monitor> {
         self.outputs
