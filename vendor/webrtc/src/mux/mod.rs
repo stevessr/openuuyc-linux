@@ -7,7 +7,7 @@ pub mod mux_func;
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use portable_atomic::AtomicUsize;
 use tokio::sync::{mpsc, Mutex};
@@ -127,8 +127,17 @@ impl Mux {
                 {
                     continue
                 }
+                Err(err) if err.is_ice_path_unavailable() => {
+                    // The ICE agent is revalidating or switching its selected
+                    // path; the datagram is lost, not the shared connection.
+                    // Reliable endpoints retain their own retransmission
+                    // state, so keep the mux and every endpoint alive.
+                    log::debug!("mux: ICE path unavailable, waiting: {err}");
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    continue;
+                }
                 Err(err) => {
-                    log::debug!("mux: read loop ended: {err}");
+                    log::warn!("mux: read loop ended: {err}");
                     break;
                 }
             };

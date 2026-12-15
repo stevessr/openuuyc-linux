@@ -567,7 +567,21 @@ async fn run_worker(
                 wait_reported = false;
             }
             received = endpoint.recv(&mut receive_buffer) => {
-                let size = received.context("receive UU mixed-KCP datagram")?;
+                // The shared transport closes the mux endpoints whenever the
+                // peer tears the connection down (a peer-initiated ABORT or
+                // DTLS close_notify is the normal path). That closure is the
+                // session ending, not a control-channel failure; reporting it
+                // as an error buried every real teardown under a scary warn.
+                let size = match received {
+                    Ok(size) => size,
+                    Err(error) if error.is_ice_path_unavailable() => {
+                        // ICE is revalidating or switching the path; the
+                        // datagram is lost, KCP retransmission owns recovery.
+                        tracing::debug!(%error, "UU mixed-KCP receive skipped during path switch");
+                        continue;
+                    }
+                    Err(error) => return Err(error).context("receive UU mixed-KCP datagram"),
+                };
                 worker.progress.store(Progress::Processing as u8, Ordering::Relaxed);
                 if let Err(error) = worker.receive_datagram(&receive_buffer[..size], &stream_control) {
                     tracing::warn!(%error, bytes = size, "discarding invalid UU mixed-KCP datagram");
