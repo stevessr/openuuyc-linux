@@ -19,7 +19,7 @@ pub(crate) fn singleline(value: &mut String, height: f32) -> egui::TextEdit<'_> 
         } else {
             theme::COMPACT_TEXT
         }))
-        .background_color(theme::SIDEBAR)
+        .background_color(theme::SURFACE_HIGH)
         .text_color(theme::TEXT)
         .prefix(egui::Atom {
             size: Some(vec2(
@@ -48,8 +48,8 @@ pub(crate) fn number_input(ui: &mut Ui, size: Vec2, value: egui::DragValue<'_>) 
             ui.spacing_mut().interact_size = size;
             ui.style_mut().drag_value_text_style = egui::TextStyle::Body;
             let inactive = &mut ui.style_mut().visuals.widgets.inactive;
-            inactive.bg_fill = theme::SIDEBAR;
-            inactive.weak_bg_fill = theme::SIDEBAR;
+            inactive.bg_fill = theme::SURFACE_HIGH;
+            inactive.weak_bg_fill = theme::SURFACE_HIGH;
             ui.add_sized(size, value)
         },
     )

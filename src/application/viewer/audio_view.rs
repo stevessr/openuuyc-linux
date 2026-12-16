@@ -289,7 +289,7 @@ impl AudioView {
                         c + vec2(8.0, 0.0),
                         c + vec2(-4.0, 8.0),
                     ],
-                    theme::TEXT,
+                    theme::ON_PRIMARY,
                     Stroke::NONE,
                 ));
             } else {
@@ -297,7 +297,7 @@ impl AudioView {
                     ui.painter().rect_filled(
                         Rect::from_center_size(c + vec2(x, 0.0), vec2(3.0, 15.0)),
                         1.0,
-                        theme::TEXT,
+                        theme::ON_PRIMARY,
                     );
                 }
             }

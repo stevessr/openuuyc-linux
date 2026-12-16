@@ -34,6 +34,8 @@ mod app;
 pub(crate) mod branding;
 pub(crate) mod controls;
 pub(crate) mod fonts;
+#[cfg(target_os = "linux")]
+pub(crate) mod gpui_center;
 pub(crate) mod theme;
 use app::AppFactory;
 

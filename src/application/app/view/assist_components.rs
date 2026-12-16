@@ -154,7 +154,7 @@ pub(super) fn connect_inputs(
             connect = ui
                 .add_sized(
                     [theme::ASSIST_SHARE_WIDTH, theme::CONTROL_HEIGHT],
-                    login_button("连接").fill(BLUE).stroke(Stroke::NONE),
+                    crate::ui::controls::centered_primary("连接"),
                 )
                 .clicked()
                 || ((input.has_focus() || password.has_focus())

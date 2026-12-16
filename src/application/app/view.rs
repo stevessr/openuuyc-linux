@@ -354,6 +354,7 @@ fn nav_item(
         vec2(ui.available_width(), theme::NAV_HEIGHT),
         Sense::click(),
     );
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     response.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::WidgetType::SelectableLabel,
@@ -362,38 +363,54 @@ fn nav_item(
             title,
         )
     });
+    let radius = rect.height() / 2.0;
     if selected || response.hovered() || response.has_focus() {
-        ui.painter()
-            .rect_filled(rect, 5.0, if selected { theme::SELECTED } else { SURFACE });
+        let fill = if selected {
+            if response.hovered() {
+                theme::ACTIVE
+            } else {
+                theme::SELECTED
+            }
+        } else {
+            theme::HOVER
+        };
+        ui.painter().rect_filled(rect, radius, fill);
     }
     if response.has_focus() {
         ui.painter().rect_stroke(
             rect,
-            theme::CONTROL_RADIUS,
-            Stroke::new(1.0, theme::BORDER_FOCUS),
+            radius,
+            Stroke::new(1.5, theme::BORDER_FOCUS),
             egui::StrokeKind::Inside,
         );
     }
+    let fg = if selected {
+        theme::ON_SELECTED
+    } else if response.hovered() {
+        TEXT
+    } else {
+        MUTED
+    };
     paint_icon(
         ui.painter(),
-        egui::Rect::from_center_size(rect.left_center() + vec2(20.0, 0.0), vec2(22.0, 22.0)),
+        egui::Rect::from_center_size(rect.left_center() + vec2(22.0, 0.0), vec2(20.0, 20.0)),
         icon,
-        if selected { BLUE } else { MUTED },
+        fg,
     );
     ui.painter().text(
-        rect.left_center() + vec2(42.0, 0.0),
+        rect.left_center() + vec2(44.0, 0.0),
         egui::Align2::LEFT_CENTER,
         title,
         FontId::proportional(crate::ui::theme::BODY),
-        TEXT,
+        if selected { theme::ON_SELECTED } else { TEXT },
     );
     if let Some(count) = count {
         ui.painter().text(
-            rect.right_center() - vec2(12.0, 0.0),
+            rect.right_center() - vec2(14.0, 0.0),
             egui::Align2::RIGHT_CENTER,
             count.to_string(),
             FontId::proportional(crate::ui::theme::SMALL),
-            MUTED,
+            if selected { theme::ON_SELECTED } else { MUTED },
         );
     }
     response.clicked()
@@ -444,9 +461,20 @@ fn section(ui: &mut egui::Ui, title: &str) {
     ui.label(
         RichText::new(title)
             .size(crate::ui::theme::SECTION)
+            .color(BLUE)
             .strong(),
     );
-    ui.add_space(8.0);
+    ui.add_space(10.0);
+}
+
+#[allow(dead_code)]
+fn settings_card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+    crate::ui::controls::section_frame()
+        .inner_margin(egui::Margin::symmetric(20, 14))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add_contents(ui);
+        });
 }
 
 fn login_scan_placeholder(p: &egui::Painter, rect: egui::Rect) {
@@ -532,14 +560,14 @@ fn login_surface(
             );
             let painter = ui.painter();
             painter.rect_filled(
-                card.translate(vec2(0.0, 8.0)),
-                theme::PANEL_RADIUS,
-                Color32::from_black_alpha(28),
+                card.translate(vec2(0.0, 10.0)),
+                theme::DIALOG_RADIUS,
+                Color32::from_black_alpha(52),
             );
-            painter.rect_filled(card, theme::PANEL_RADIUS, crate::ui::theme::SURFACE);
+            painter.rect_filled(card, theme::DIALOG_RADIUS, crate::ui::theme::SURFACE_HIGH);
             painter.rect_stroke(
                 card,
-                theme::PANEL_RADIUS,
+                theme::DIALOG_RADIUS,
                 Stroke::new(1.0, LINE),
                 egui::StrokeKind::Inside,
             );
@@ -625,13 +653,11 @@ fn qr_form(
         if overlay
             .add_enabled(
                 enabled,
-                login_button(if texture.is_some() {
+                crate::ui::controls::centered_primary(if texture.is_some() {
                     "刷新二维码"
                 } else {
                     "重试登录"
                 })
-                .fill(BLUE)
-                .stroke(Stroke::NONE)
                 .min_size(button.size()),
             )
             .clicked()
@@ -1003,7 +1029,7 @@ impl DeviceCenterApp {
                 egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "退出账号")
             });
             if response.hovered() {
-                ui.painter().rect_filled(exit, 5.0, SURFACE);
+                ui.painter().circle_filled(exit.center(), exit.width() / 2.0, theme::HOVER);
             }
             paint_icon(
                 ui.painter(),
@@ -2042,13 +2068,11 @@ fn phone_form(
             .add_enabled_ui(!busy && phone.can_submit(), |ui| {
                 ui.add_sized(
                     [width, theme::CONTROL_HEIGHT],
-                    login_button(if busy && !phone.sending {
+                    crate::ui::controls::centered_primary(if busy && !phone.sending {
                         "正在登录…"
                     } else {
                         "登录"
-                    })
-                    .fill(BLUE)
-                    .stroke(Stroke::NONE),
+                    }),
                 )
             })
             .inner

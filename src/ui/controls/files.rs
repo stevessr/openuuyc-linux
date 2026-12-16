@@ -88,9 +88,14 @@ pub(crate) fn button_at(
     } else {
         Stroke::NONE
     };
+    let radius = if matches!(style, ButtonStyle::Primary | ButtonStyle::Secondary) {
+        rect.height() / 2.0
+    } else {
+        f32::from(theme::CHIP_RADIUS)
+    };
     ui.painter().rect(
         rect,
-        theme::CONTROL_RADIUS,
+        radius,
         fill,
         stroke,
         egui::StrokeKind::Inside,
@@ -98,7 +103,7 @@ pub(crate) fn button_at(
     let color = if !enabled {
         theme::DISABLED
     } else if matches!(style, ButtonStyle::Primary) {
-        Color32::WHITE
+        theme::ON_PRIMARY
     } else {
         theme::TEXT
     };

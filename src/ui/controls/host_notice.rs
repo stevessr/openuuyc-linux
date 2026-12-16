@@ -48,12 +48,13 @@ fn button(ui: &mut Ui, rect: Rect, title: &str, kind: ButtonKind, enabled: bool)
     child.spacing_mut().interact_size.y = theme::NOTIFICATION_ACTION_HEIGHT;
     child.spacing_mut().button_padding = vec2(8., 3.);
     let mut button = egui::Button::new(RichText::new(title).size(theme::SMALL).color(
-        if matches!(kind, ButtonKind::Danger) {
-            theme::RED
-        } else {
-            theme::TEXT
+        match kind {
+            ButtonKind::Primary => theme::ON_PRIMARY,
+            ButtonKind::Danger => theme::RED,
+            _ => theme::TEXT,
         },
     ))
+    .corner_radius(theme::PILL_RADIUS)
     .min_size(rect.size());
     if matches!(kind, ButtonKind::Primary) {
         button = button.fill(theme::ACCENT).stroke(egui::Stroke::NONE);

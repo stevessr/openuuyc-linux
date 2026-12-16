@@ -71,19 +71,34 @@ fn system_cjk_candidates() -> Vec<PathBuf> {
     // is not linked in, so the list is walked directly.
     #[cfg(not(windows))]
     {
-        [
-            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
-            "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
-            "/usr/share/fonts/opentype/source-han-sans/SourceHanSans-Regular.otf",
-            "/usr/share/fonts/truetype/arphic/uming.ttc",
-            "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
-            "/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc",
-        ]
-        .into_iter()
-        .map(PathBuf::from)
-        .collect()
+        let mut candidates = Vec::new();
+        if let Ok(output) = std::process::Command::new("fc-match")
+            .args(["-f", "%{file}", "sans:lang=zh-cn"])
+            .output()
+            && output.status.success()
+        {
+            let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            if !path.is_empty() {
+                candidates.push(PathBuf::from(path));
+            }
+        }
+        candidates.extend(
+            [
+                "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/opentype/noto/NotoSansCJKsc-Regular.otf",
+                "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/opentype/source-han-sans/SourceHanSans-Regular.otf",
+                "/usr/share/fonts/adobe-source-han-sans/SourceHanSansCN-Regular.otf",
+                "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
+                "/usr/share/fonts/truetype/arphic/uming.ttc",
+                "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+                "/usr/share/fonts/wenquanyi/wqy-microhei/wqy-microhei.ttc",
+            ]
+            .into_iter()
+            .map(PathBuf::from),
+        );
+        candidates
     }
 }
 
@@ -97,8 +112,12 @@ pub(crate) fn install(ctx: &egui::Context) {
         fonts
             .font_data
             .insert(name.clone(), Arc::new(FontData::from_owned(bytes)));
+        // Place CJK right after the primary Latin face, before emoji/icon fonts,
+        // so CJK punctuation and symbols render cleanly.
         for family in [FontFamily::Proportional, FontFamily::Monospace] {
-            fonts.families.entry(family).or_default().push(name.clone());
+            let entry = fonts.families.entry(family).or_default();
+            let pos = entry.len().min(1);
+            entry.insert(pos, name.clone());
         }
         tracing::debug!(path = %path.display(), "installed system CJK font");
     } else {

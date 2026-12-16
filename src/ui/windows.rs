@@ -33,6 +33,11 @@ pub(super) fn run(config: WindowConfig, factory: AppFactory) -> Result<()> {
     // The Windows keyboard hook needs to see raw messages before winit does.
     #[cfg(windows)]
     builder.with_msg_hook(crate::application::viewer::desktop_input_message);
+    #[cfg(target_os = "linux")]
+    if crate::application::app::gpui_bridge::active() {
+        winit::platform::x11::EventLoopBuilderExtX11::with_any_thread(&mut builder, true);
+        winit::platform::wayland::EventLoopBuilderExtWayland::with_any_thread(&mut builder, true);
+    }
     let event_loop = builder.build().context("create desktop event loop")?;
     let _input_hook = crate::application::viewer::desktop_input_hook()?;
     let mut runner = Windows {
@@ -95,6 +100,10 @@ fn retry_tray(tray: &mut Option<super::tray::Tray>, wanted: bool, next: &mut Ins
         Ok(new) => {
             tracing::info!("通知区域可用了，窗口关闭改为收进托盘");
             *tray = Some(new);
+            #[cfg(target_os = "linux")]
+            if crate::application::app::gpui_bridge::active() {
+                crate::application::app::gpui_bridge::set_tray_available(true);
+            }
         }
         Err(error) => tracing::debug!(error = %format!("{error:#}"), "通知区域仍不可用"),
     }
@@ -129,6 +138,8 @@ struct Hidden {
     app: AppSession,
     context: egui::Context,
     tray: Option<super::tray::Tray>,
+    wants_tray: bool,
+    next_tray_attempt: Instant,
     /// egui 的纹理和管线都在绘制资源里，丢了就等于所有文字都要重新上载一遍。
     retained: Retained,
     size: Option<PhysicalSize<u32>>,
@@ -162,6 +173,7 @@ impl Hidden {
         if now < self.next_pass {
             return HiddenPass::Wait(self.next_pass);
         }
+        retry_tray(&mut self.tray, self.wants_tray, &mut self.next_tray_attempt);
         let mut input = egui::RawInput {
             screen_rect: Some(self.screen),
             time: Some(self.time + self.since.elapsed().as_secs_f64()),
@@ -176,6 +188,7 @@ impl Hidden {
             app.0.ui(ui);
             super::controls::show_notices(ui.ctx());
         });
+        sync_tray(self.tray.as_ref(), self.app.0.controlled());
         // Platform output (cursor, IME, clipboard, links) only follows user
         // input, which a window-less pass never has.
         let (drawing, _platform, mut viewports) = split_output(output);
@@ -188,6 +201,11 @@ impl Hidden {
         }
         if self.app.0.exit_ready() {
             return HiddenPass::Exit;
+        }
+        #[cfg(target_os = "linux")]
+        if show && crate::application::app::gpui_bridge::active() {
+            crate::application::app::gpui_bridge::request_show();
+            show = false;
         }
         if show {
             return HiddenPass::Show;
@@ -228,6 +246,8 @@ struct DesktopWindow {
     // Hide before field destruction, then release business and composition
     // resources before destroying the HWND.
     hide_on_drop: HideOnDrop,
+    #[cfg(target_os = "linux")]
+    gpui_service: bool,
     app: AppSession,
     presenter: UiPresenter,
     context: egui::Context,
@@ -324,6 +344,8 @@ impl Runner {
             app,
             context,
             tray,
+            wants_tray,
+            next_tray_attempt,
             presenter,
             input,
             mut viewport,
@@ -342,6 +364,8 @@ impl Runner {
             app,
             context,
             tray,
+            wants_tray,
+            next_tray_attempt,
             retained,
             size,
             position,
@@ -426,7 +450,9 @@ impl Runner {
         let window = {
             use winit::platform::startup_notify::EventLoopExtStartupNotify;
             let token = self.activation.take().or_else(|| {
-                (self.root && self.factory.is_some())
+                (self.root
+                    && self.factory.is_some()
+                    && !crate::application::app::gpui_bridge::active())
                     .then(|| event_loop.read_token_from_env())
                     .flatten()
             });
@@ -524,6 +550,10 @@ impl Runner {
                 ),
             }
         }
+        #[cfg(target_os = "linux")]
+        if uses_tray && crate::application::app::gpui_bridge::active() {
+            crate::application::app::gpui_bridge::set_tray_available(tray.is_some());
+        }
         let refresh = window
             .current_monitor()
             .and_then(|monitor| monitor.refresh_rate_millihertz())
@@ -533,6 +563,8 @@ impl Runner {
         sync_tray(tray.as_ref(), app.0.controlled());
         self.state = Some(DesktopWindow {
             hide_on_drop: HideOnDrop(window.clone()),
+            #[cfg(target_os = "linux")]
+            gpui_service: self.root && crate::application::app::gpui_bridge::active(),
             app,
             presenter,
             context,
@@ -565,6 +597,22 @@ impl Runner {
         }
         let state = self.state.as_mut().expect("created desktop state");
         state.render()?;
+        #[cfg(target_os = "linux")]
+        if state.gpui_service {
+            if can_hide(&state.window) {
+                state.window.set_visible(false);
+            } else {
+                // On Wayland, `set_visible(false)` is a no-op; destroy the
+                // placeholder winit window immediately so only the GPUI
+                // control center window exists on screen while `Hidden` keeps
+                // ticking the business model, tray, and viewer owner.
+                self.hide_main();
+                if let Some(hidden) = self.hidden.as_mut() {
+                    hidden.next_pass = Instant::now();
+                }
+            }
+            return Ok(());
+        }
         // niri 的浮动窗口先按最小尺寸出现；映射完之后再请它按记住的大小摆。
         #[cfg(target_os = "linux")]
         if let Some(page) = restored_page {
@@ -759,11 +807,19 @@ impl DesktopWindow {
                     _ => {}
                 }
             }
+            #[cfg(target_os = "linux")]
+            if self.gpui_service && wants_window(&root.commands) {
+                crate::application::app::gpui_bridge::request_show();
+            }
             let mut actions = Vec::new();
             egui_winit::process_viewport_commands(
                 &self.context,
                 &mut self.viewport,
                 root.commands.into_iter().filter(|command| {
+                    #[cfg(target_os = "linux")]
+                    if self.gpui_service && wants_window(std::slice::from_ref(command)) {
+                        return false;
+                    }
                     !matches!(
                         command,
                         egui::ViewportCommand::Close | egui::ViewportCommand::CancelClose
@@ -818,6 +874,13 @@ impl DesktopWindow {
         }
         if let Some(size) = self.window_resize.requested_render_size.take() {
             self.presenter.resize(size)?;
+        }
+        #[cfg(target_os = "linux")]
+        if self.gpui_service {
+            // Never present a surface frame for the hidden winit service owner;
+            // on Wayland committing a buffer would map a blank duplicate window.
+            self.presenter.defer_output(drawing);
+            return Ok(());
         }
         if !self.close_requested
             && (self.show_after_present || self.window.is_visible() != Some(false))
@@ -1081,6 +1144,11 @@ impl ApplicationHandler<Event> for Windows {
                 }
             }
             Event::Request(Request::ShowMain) => {
+                #[cfg(target_os = "linux")]
+                if crate::application::app::gpui_bridge::active() {
+                    crate::application::app::gpui_bridge::request_show();
+                    return;
+                }
                 if let Some(state) = &mut self.main.state {
                     // The service may have started the user backend without a
                     // tray. An explicit open restores the normal GUI lifecycle.
@@ -1107,6 +1175,10 @@ impl ApplicationHandler<Event> for Windows {
             }
             #[cfg(target_os = "linux")]
             Event::Request(Request::ActivateMain(token)) => {
+                if crate::application::app::gpui_bridge::active() {
+                    crate::application::app::gpui_bridge::request_show();
+                    return;
+                }
                 if let Some(state) = &mut self.main.state {
                     state.activate(&token);
                 } else if self.main.hidden.is_some() {

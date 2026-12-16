@@ -30,6 +30,8 @@ mod diagnostics;
 pub(crate) mod notifications;
 
 pub mod instance;
+#[cfg(target_os = "linux")]
+pub(crate) mod gpui_bridge;
 #[cfg(windows)]
 pub(crate) mod maintenance;
 mod phone;
@@ -123,40 +125,49 @@ pub fn run(options: GuiOptions) -> Result<()> {
     // 排版（设备行在 760 以下折成两行，各页都有滚动条），见 README 的「窗口大小」。
     // 上次关窗时的大小由 `ui::window_size` 记住，这里的 `inner_size` 只是
     // 第一次启动时的默认值。
+    let use_gpui = cfg!(target_os = "linux")
+        && std::env::var_os("OPENUUYC_LEGACY_EGUI").is_none();
     let viewport = egui::ViewportBuilder::default()
-        .with_visible(!background)
+        .with_visible(!background && !use_gpui)
         .with_title(format!("{} · 控制中心", crate::APP_NAME))
         .with_icon(crate::ui::branding::icon(false))
         .with_inner_size([1180.0, 760.0])
         .with_min_inner_size([940.0, 620.0]);
-    crate::ui::run(
-        crate::ui::WindowConfig {
-            viewport,
-            centered: true,
-            notification: false,
-            floating: false,
-            tray_on_start,
-        },
-        Box::new(move |ctx, graphics| {
-            configure_visuals(ctx);
-            ctx.request_repaint();
-            let mut app = DeviceCenterApp::new(
-                ctx,
-                local_display,
-                options.media,
-                viewer_window_mode,
-                display_warning,
-            );
-            if let Some(graphics) = graphics {
-                app.diagnostics.graphics.push(graphics);
-            }
-            // 投递箱是进程级的，界面建好之后投；第一帧就会去取。
-            if let Some(uri) = &options.link {
-                assist_link::receive(uri);
-            }
-            Box::new(app)
-        }),
-    )
+    let launch = move || {
+        crate::ui::run(
+            crate::ui::WindowConfig {
+                viewport,
+                centered: true,
+                notification: false,
+                floating: false,
+                tray_on_start,
+            },
+            Box::new(move |ctx, graphics| {
+                configure_visuals(ctx);
+                ctx.request_repaint();
+                let mut app = DeviceCenterApp::new(
+                    ctx,
+                    local_display,
+                    options.media,
+                    viewer_window_mode,
+                    display_warning,
+                );
+                if let Some(graphics) = graphics {
+                    app.diagnostics.graphics.push(graphics);
+                }
+                // 投递箱是进程级的，界面建好之后投；第一帧就会去取。
+                if let Some(uri) = &options.link {
+                    assist_link::receive(uri);
+                }
+                Box::new(app)
+            }),
+        )
+    };
+    #[cfg(target_os = "linux")]
+    if use_gpui {
+        return gpui_bridge::run(background, launch);
+    }
+    launch()
 }
 /// A Windows toast button relaunches the program with its protocol URI; Linux
 /// desktop notifications report their actions to the running process.
@@ -595,17 +606,24 @@ impl DeviceCenterApp {
                         LoginProgress::DeviceRegistered => {
                             self.login_status = "正在获取二维码…".to_owned();
                         }
-                        LoginProgress::QrReady(content) => match qr_texture(ctx, &content) {
-                            Ok(texture) => {
-                                self.login_qr = Some(texture);
-                                self.login_status = "使用 UU 远程手机端扫码".to_owned();
+                        LoginProgress::QrReady(content) => {
+                            #[cfg(target_os = "linux")]
+                            if gpui_bridge::active() {
+                                gpui_bridge::set_qr(Some(content.clone()));
                             }
-                            Err(error) => {
-                                self.cancel_qr_login();
-                                self.login_status = "二维码生成失败".into();
-                                self.login_error = Some(format!("生成登录二维码失败：{error:#}"));
+                            match qr_texture(ctx, &content) {
+                                Ok(texture) => {
+                                    self.login_qr = Some(texture);
+                                    self.login_status = "使用 UU 远程手机端扫码".to_owned();
+                                }
+                                Err(error) => {
+                                    self.cancel_qr_login();
+                                    self.login_status = "二维码生成失败".into();
+                                    self.login_error =
+                                        Some(format!("生成登录二维码失败：{error:#}"));
+                                }
                             }
-                        },
+                        }
                         LoginProgress::WaitingForScan => {
                             self.login_status = "使用 UU 远程手机端扫码".to_owned();
                         }
@@ -614,6 +632,8 @@ impl DeviceCenterApp {
                         }
                         LoginProgress::CanceledRefreshing => {
                             self.login_qr = None;
+                            #[cfg(target_os = "linux")]
+                            gpui_bridge::set_qr(None);
                             self.login_status = "正在刷新二维码…".to_owned();
                         }
                         LoginProgress::Confirmed => {
@@ -635,6 +655,8 @@ impl DeviceCenterApp {
                             self.login_generation = generation.wrapping_add(1);
                             self.qr_running = false;
                             self.login_qr = None;
+                            #[cfg(target_os = "linux")]
+                            gpui_bridge::set_qr(None);
                             self.phone.clear_private();
                             self.login_restoring = true;
                             self.startup_stage = StartupStage::Device;
@@ -911,6 +933,8 @@ impl DeviceCenterApp {
         self.qr_generation = self.qr_generation.wrapping_add(1);
         self.qr_running = false;
         self.login_qr = None;
+        #[cfg(target_os = "linux")]
+        gpui_bridge::set_qr(None);
         self.login_error = None;
         self.login_status.clear();
         self.sync_login_running();
@@ -1324,6 +1348,10 @@ impl crate::ui::App for DeviceCenterApp {
     }
 
     fn on_focus_changed(&mut self, focused: bool) {
+        #[cfg(target_os = "linux")]
+        if gpui_bridge::active() {
+            return;
+        }
         if !focused {
             self.center_ui.shortcuts.cancel_recording();
         }
@@ -1339,6 +1367,16 @@ impl crate::ui::App for DeviceCenterApp {
 
     fn ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        #[cfg(target_os = "linux")]
+        if gpui_bridge::active() {
+            let had_actions = self.gpui_tick(&ctx);
+            ctx.request_repaint_after(if had_actions {
+                Duration::from_millis(50)
+            } else {
+                WORKER_TICK
+            });
+            return;
+        }
         self.drain_events(&ctx);
         self.tick_assist_link();
         self.tick_notifications();

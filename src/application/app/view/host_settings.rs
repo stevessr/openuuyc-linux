@@ -38,7 +38,7 @@ impl DeviceCenterApp {
             self.notifications.reopen();
         }
     }
-    pub(super) fn save_host_settings(&mut self) {
+    pub(in crate::application::app) fn save_host_settings(&mut self) {
         if self
             .worker
             .commands

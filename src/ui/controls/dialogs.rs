@@ -20,7 +20,11 @@ fn paint_dialog_icon(ui: &mut egui::Ui, rect: Rect, icon: DialogIcon) {
         _ => theme::ACCENT,
     };
     let p = ui.painter_at(rect);
-    p.rect_filled(rect, theme::CONTROL_RADIUS, theme::SURFACE);
+    p.circle_filled(
+        rect.center(),
+        rect.width().min(rect.height()) / 2.0,
+        color.gamma_multiply(0.14),
+    );
     let c = rect.center();
     let s = Stroke::new(theme::ICON_STROKE, color);
     let line = |a: egui::Vec2, b: egui::Vec2| {
@@ -122,10 +126,12 @@ pub(crate) fn dialog_header(
         TEXT,
     );
     let close = if closable {
-        let response = ui.interact(close_rect, ui.id().with("dialog-close"), Sense::click());
+        let response = ui
+            .interact(close_rect, ui.id().with("dialog-close"), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
         if response.hovered() {
             ui.painter()
-                .rect_filled(close_rect, theme::CONTROL_RADIUS, HOVER);
+                .circle_filled(close_rect.center(), close_rect.width() / 2.0, HOVER);
         }
         paint_close(
             ui.painter(),
@@ -229,15 +235,16 @@ fn action_button(
     danger: bool,
     hint: &str,
 ) -> bool {
-    let button = if primary {
+    let button = if danger {
+        egui::Button::new(RichText::new(label).color(theme::ON_DANGER).strong())
+            .fill(theme::DANGER_FILL)
+            .stroke(Stroke::NONE)
+            .corner_radius(theme::PILL_RADIUS)
+            .min_size(vec2(72.0, theme::CONTROL_HEIGHT))
+    } else if primary {
         super::primary(label)
     } else {
         super::secondary(label)
-    };
-    let button = if danger {
-        button.fill(theme::DANGER_FILL)
-    } else {
-        button
     };
     ui.scope_builder(
         egui::UiBuilder::new()

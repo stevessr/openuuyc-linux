@@ -75,11 +75,14 @@ pub(crate) fn viewer_caption_button(
     } else {
         egui::Color32::TRANSPARENT
     };
-    ui.painter().rect_filled(rect, theme::CONTROL_RADIUS, fill);
+    ui.painter()
+        .rect_filled(rect, rect.height().min(rect.width()) / 2.0, fill);
     let color = if !ui.is_enabled() {
         theme::DISABLED
+    } else if matches!(icon, ViewerCaptionIcon::Close) && response.hovered() {
+        theme::ON_DANGER
     } else if selected {
-        crate::ui::theme::ACCENT
+        theme::ON_SELECTED
     } else if response.hovered() {
         theme::TEXT
     } else {

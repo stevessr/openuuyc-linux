@@ -1,34 +1,47 @@
-//! Shared visual language for every native UI surface.
+//! Shared visual language for every native UI surface (Material Design 3 dark tokens).
 //! Layout is page-specific; palette, typography and control density live here.
 use egui::{Color32, FontId, Stroke};
 
-pub const BG: Color32 = Color32::from_rgb(22, 26, 33);
-pub const SIDEBAR: Color32 = Color32::from_rgb(16, 20, 26);
-pub const SURFACE: Color32 = Color32::from_rgb(31, 37, 47);
-pub const LINE: Color32 = Color32::from_rgb(45, 53, 66);
-pub const TEXT: Color32 = Color32::from_rgb(231, 235, 242);
-pub const MUTED: Color32 = Color32::from_rgb(156, 167, 184);
-pub const ACCENT: Color32 = Color32::from_rgb(75, 136, 235);
-pub const GREEN: Color32 = Color32::from_rgb(102, 207, 156);
-pub const AMBER: Color32 = Color32::from_rgb(238, 190, 111);
-pub const RED: Color32 = Color32::from_rgb(241, 125, 132);
-pub const DANGER_FILL: Color32 = Color32::from_rgb(161, 56, 67);
-pub const CONTROLLED_TITLE_BG: Color32 = Color32::from_rgb(85, 34, 43);
-pub const CONTROLLED_TITLE_LINE: Color32 = Color32::from_rgb(140, 59, 72);
-pub const CONTROLLED_TITLE_TEXT: Color32 = Color32::from_rgb(255, 235, 238);
+// Material Design 3 dark tonal surface hierarchy
+pub const BG: Color32 = Color32::from_rgb(17, 19, 24);
+pub const SIDEBAR: Color32 = Color32::from_rgb(24, 27, 32);
+pub const SURFACE: Color32 = Color32::from_rgb(30, 33, 39);
+pub const SURFACE_HIGH: Color32 = Color32::from_rgb(40, 43, 50);
+pub const SURFACE_HIGHEST: Color32 = Color32::from_rgb(51, 55, 64);
+
+// Outline & content roles
+pub const LINE: Color32 = Color32::from_rgb(60, 65, 74);
+pub const OUTLINE: Color32 = Color32::from_rgb(139, 144, 154);
+pub const TEXT: Color32 = Color32::from_rgb(226, 226, 233);
+pub const MUTED: Color32 = Color32::from_rgb(185, 190, 201);
+
+// Primary, secondary container & semantic roles
+pub const ACCENT: Color32 = Color32::from_rgb(168, 199, 250);
+pub const ON_PRIMARY: Color32 = Color32::from_rgb(6, 46, 111);
+pub const GREEN: Color32 = Color32::from_rgb(126, 217, 164);
+pub const AMBER: Color32 = Color32::from_rgb(242, 201, 125);
+pub const RED: Color32 = Color32::from_rgb(255, 180, 171);
+pub const DANGER_FILL: Color32 = Color32::from_rgb(147, 0, 10);
+pub const ON_DANGER: Color32 = Color32::from_rgb(255, 218, 214);
+pub const CONTROLLED_TITLE_BG: Color32 = Color32::from_rgb(94, 27, 36);
+pub const CONTROLLED_TITLE_LINE: Color32 = Color32::from_rgb(147, 45, 59);
+pub const CONTROLLED_TITLE_TEXT: Color32 = Color32::from_rgb(255, 218, 214);
 pub const CONTROLLED_TITLE_BRAND_MAX: f32 = 210.0;
 pub const CONTROLLED_TITLE_GAP: f32 = 12.0;
-pub const HOVER: Color32 = Color32::from_rgb(44, 54, 69);
+
+// Interactive state layers
+pub const HOVER: Color32 = Color32::from_rgb(44, 49, 59);
 #[cfg_attr(not(windows), allow(dead_code))]
-pub const WINDOW_BORDER: Color32 = Color32::from_rgb(78, 101, 139);
-pub const BORDER_FOCUS: Color32 = Color32::from_rgb(81, 107, 142);
-pub const SELECTED: Color32 = Color32::from_rgb(33, 51, 77);
-pub const SELECTION: Color32 = Color32::from_rgb(40, 70, 112);
-pub const ACTIVE: Color32 = Color32::from_rgb(36, 60, 92);
-pub const DISABLED: Color32 = Color32::from_gray(90);
-pub const VIEWER_SCRIM: Color32 = Color32::from_rgba_premultiplied(8, 10, 14, 232);
-pub const CONNECTION_WALLPAPER_DIM: u8 = 166;
-pub const CONNECTION_WALLPAPER_DETAIL_DIM: u8 = 212;
+pub const WINDOW_BORDER: Color32 = Color32::from_rgb(76, 86, 104);
+pub const BORDER_FOCUS: Color32 = ACCENT;
+pub const SELECTED: Color32 = Color32::from_rgb(43, 62, 90);
+pub const ON_SELECTED: Color32 = Color32::from_rgb(211, 227, 253);
+pub const SELECTION: Color32 = Color32::from_rgb(31, 63, 107);
+pub const ACTIVE: Color32 = Color32::from_rgb(52, 76, 110);
+pub const DISABLED: Color32 = Color32::from_rgb(110, 115, 125);
+pub const VIEWER_SCRIM: Color32 = Color32::from_rgba_premultiplied(12, 14, 18, 232);
+pub const CONNECTION_WALLPAPER_DIM: u8 = 178;
+pub const CONNECTION_WALLPAPER_DETAIL_DIM: u8 = 218;
 
 pub const BODY: f32 = 14.0;
 // The file send target window exists on Windows only.
@@ -96,9 +109,9 @@ pub const UPDATE_MESSAGE_HEIGHT: f32 = 132.0;
 pub const RELEASE_NOTES_HEIGHT: f32 = 300.0;
 pub const TITLE: f32 = 25.0;
 pub const BRAND: f32 = 17.0;
-pub const CONTROL_HEIGHT: f32 = 34.0;
-pub const INPUT_MARGIN: egui::Margin = egui::Margin::symmetric(12, 6);
-pub const INPUT_COMPACT_MARGIN: egui::Margin = egui::Margin::symmetric(8, 4);
+pub const CONTROL_HEIGHT: f32 = 36.0;
+pub const INPUT_MARGIN: egui::Margin = egui::Margin::symmetric(14, 7);
+pub const INPUT_COMPACT_MARGIN: egui::Margin = egui::Margin::symmetric(10, 4);
 pub const MAPPING_WINDOW_SIZE: [f32; 2] = [920.0, 520.0];
 pub const FILES_WINDOW_SIZE: [f32; 2] = [1280.0, 820.0];
 pub const FILES_WINDOW_MIN: [f32; 2] = [940.0, 640.0];
@@ -124,8 +137,8 @@ pub const MAPPING_TABLE_HEADER: f32 = 34.0;
 pub const MAPPING_DIALOG_WIDTH: f32 = 560.0;
 pub const MAPPING_EMPTY_HEIGHT: f32 = 202.0;
 pub const MAPPING_ENDPOINT_HEIGHT: f32 = 192.0;
-pub const SWITCH_SIZE: egui::Vec2 = egui::vec2(48.0, 26.0);
-pub const COMPACT_SWITCH_SIZE: egui::Vec2 = egui::vec2(34.0, 20.0);
+pub const SWITCH_SIZE: egui::Vec2 = egui::vec2(52.0, 30.0);
+pub const COMPACT_SWITCH_SIZE: egui::Vec2 = egui::vec2(38.0, 22.0);
 pub const COMPACT_HEIGHT: f32 = 26.0;
 pub const DIAGNOSTICS_BODY_MIN_HEIGHT: f32 = 350.0;
 pub const DIAGNOSTICS_LABEL_WIDTH: f32 = 106.0;
@@ -172,8 +185,8 @@ pub const DEVICE_MENU_ROW_GAP: f32 = 2.0;
 pub const SCREEN_TAB_MIN_WIDTH: f32 = 108.0;
 pub const SCREEN_TAB_MAX_WIDTH: f32 = 184.0;
 pub const CONTEXT_MENU_WIDTH: f32 = 248.0;
-pub const NAV_HEIGHT: f32 = 36.0;
-pub const SIDEBAR_WIDTH: f32 = 188.0;
+pub const NAV_HEIGHT: f32 = 40.0;
+pub const SIDEBAR_WIDTH: f32 = 212.0;
 pub const AUTH_QR_SIZE: f32 = 216.0;
 pub const AUTH_COUNTRY_WIDTH: f32 = 64.0;
 pub const AUTH_CODE_ACTION_WIDTH: f32 = 128.0;
@@ -181,11 +194,14 @@ pub const ASSIST_ID_WIDTH: f32 = 216.0;
 pub const ASSIST_COLUMN_GAP: f32 = 24.0;
 pub const ASSIST_INPUT_WIDTH: f32 = 232.0;
 pub const ASSIST_SHARE_WIDTH: f32 = 112.0;
-pub const ASSIST_RECENT_SIZE: egui::Vec2 = egui::vec2(216.0, 52.0);
+pub const ASSIST_RECENT_SIZE: egui::Vec2 = egui::vec2(216.0, 56.0);
 pub const ASSIST_CARD_MARGIN: i8 = 20;
-pub const ASSIST_HEADER_MARGIN: egui::Margin = egui::Margin::symmetric(20, 12);
-pub const CONTROL_RADIUS: u8 = 5;
-pub const PANEL_RADIUS: u8 = 8;
+pub const ASSIST_HEADER_MARGIN: egui::Margin = egui::Margin::symmetric(20, 14);
+pub const CONTROL_RADIUS: u8 = 10;
+pub const CHIP_RADIUS: u8 = 8;
+pub const PANEL_RADIUS: u8 = 16;
+pub const DIALOG_RADIUS: u8 = 22;
+pub const PILL_RADIUS: u8 = 20;
 
 pub fn typography(style: &mut egui::Style, height: f32) {
     let size = if height < CONTROL_HEIGHT {
@@ -212,15 +228,29 @@ pub fn configure(ctx: &egui::Context) {
     let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
     style.visuals = egui::Visuals::dark();
     style.visuals.panel_fill = BG;
-    style.visuals.window_fill = BG;
-    style.visuals.extreme_bg_color = SIDEBAR;
+    style.visuals.window_fill = SURFACE_HIGH;
+    style.visuals.window_stroke = Stroke::new(1.0, LINE);
+    style.visuals.extreme_bg_color = SURFACE_HIGH;
     style.visuals.override_text_color = Some(TEXT);
     style.visuals.weak_text_color = Some(MUTED);
     style.visuals.error_fg_color = RED;
     style.visuals.warn_fg_color = AMBER;
     style.visuals.selection.bg_fill = SELECTION;
-    style.visuals.selection.stroke = Stroke::new(1.0, ACCENT);
+    style.visuals.selection.stroke = Stroke::new(1.5, ACCENT);
     style.visuals.window_corner_radius = PANEL_RADIUS.into();
+    style.visuals.menu_corner_radius = CONTROL_RADIUS.into();
+    style.visuals.popup_shadow = egui::epaint::Shadow {
+        offset: [0, 6],
+        blur: 18,
+        spread: 0,
+        color: Color32::from_black_alpha(96),
+    };
+    style.visuals.window_shadow = egui::epaint::Shadow {
+        offset: [0, 8],
+        blur: 24,
+        spread: 0,
+        color: Color32::from_black_alpha(110),
+    };
     super::controls::configure(&mut style, CONTROL_HEIGHT);
     style.spacing.item_spacing = egui::vec2(8.0, 8.0);
     style.interaction.selectable_labels = false;

@@ -85,15 +85,21 @@ pub(crate) fn device_status_badge(
     label: &str,
     color: Color32,
 ) {
+    let radius = rect.height() / 2.0;
+    ui.painter().rect(
+        rect,
+        radius,
+        color.gamma_multiply(0.14),
+        Stroke::new(0.75, color.gamma_multiply(0.32)),
+        egui::StrokeKind::Inside,
+    );
     ui.painter()
-        .rect_filled(rect, theme::CONTROL_RADIUS, color.gamma_multiply(0.09));
-    ui.painter()
-        .circle_filled(rect.left_center() + vec2(10.0, 0.0), 2.5, color);
+        .circle_filled(rect.left_center() + vec2(11.0, 0.0), 3.0, color);
     let mut badge = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(egui::Rect::from_min_max(
-                rect.min + vec2(18.0, 2.0),
-                rect.max - vec2(4.0, 2.0),
+                rect.min + vec2(20.0, 2.0),
+                rect.max - vec2(8.0, 2.0),
             ))
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
@@ -137,34 +143,182 @@ fn sized_switch(ui: &mut egui::Ui, value: &mut bool, size: egui::Vec2) -> egui::
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), *value, "")
     });
-    paint_switch(ui, rect, *value);
-    response
+    let how_on = ui.ctx().animate_bool_responsive(response.id, *value);
+    paint_switch_animated(ui, rect, how_on, response.hovered() && ui.is_enabled());
+    if ui.is_enabled() {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
 }
 
-/// Shared appearance for standalone switches and whole-row menu switches.
+/// Shared appearance for standalone switches and whole-row menu switches (MD3 switch).
 pub(crate) fn paint_switch(ui: &egui::Ui, rect: egui::Rect, value: bool) {
+    paint_switch_animated(ui, rect, if value { 1.0 } else { 0.0 }, false);
+}
+
+fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let mix = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * t).round() as u8;
+    Color32::from_rgba_unmultiplied(
+        mix(a.r(), b.r()),
+        mix(a.g(), b.g()),
+        mix(a.b(), b.b()),
+        mix(a.a(), b.a()),
+    )
+}
+
+fn paint_switch_animated(ui: &egui::Ui, rect: egui::Rect, t: f32, hovered: bool) {
+    let enabled = ui.is_enabled();
     let radius = rect.height() / 2.0;
-    ui.painter().rect_filled(
-        rect,
-        radius,
-        if value && ui.is_enabled() {
-            theme::ACCENT
+    let track_off = if enabled {
+        theme::SURFACE_HIGHEST
+    } else {
+        theme::SURFACE
+    };
+    let track_on = if enabled {
+        theme::ACCENT
+    } else {
+        theme::LINE
+    };
+    let track_fill = lerp_color(track_off, track_on, t);
+    let track_stroke = if t < 0.5 {
+        let alpha = (1.0 - t * 2.0).clamp(0.0, 1.0);
+        let stroke_color = if enabled {
+            theme::OUTLINE
         } else {
             theme::LINE
-        },
+        };
+        Stroke::new(1.5, stroke_color.gamma_multiply(alpha))
+    } else {
+        Stroke::NONE
+    };
+    ui.painter().rect(
+        rect,
+        radius,
+        track_fill,
+        track_stroke,
+        egui::StrokeKind::Inside,
     );
-    ui.painter().circle_filled(
-        egui::pos2(
-            if value {
-                rect.right() - radius
+    let thumb_x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), t);
+    let center = egui::pos2(thumb_x, rect.center().y);
+    let thumb_r = egui::lerp((radius * 0.50)..=(radius * 0.78), t);
+    if hovered {
+        let halo = if t >= 0.5 {
+            theme::ACCENT.gamma_multiply(0.18)
+        } else {
+            theme::TEXT.gamma_multiply(0.10)
+        };
+        ui.painter().circle_filled(center, radius * 1.08, halo);
+    }
+    let thumb_off = if enabled {
+        if hovered {
+            theme::TEXT
+        } else {
+            theme::OUTLINE
+        }
+    } else {
+        theme::DISABLED
+    };
+    let thumb_on = if enabled {
+        theme::ON_PRIMARY
+    } else {
+        theme::MUTED
+    };
+    ui.painter()
+        .circle_filled(center, thumb_r, lerp_color(thumb_off, thumb_on, t));
+    // MD3 checkmark inside active thumb when the switch is large enough.
+    if t > 0.65 && rect.height() >= 24.0 && enabled {
+        let alpha = ((t - 0.65) / 0.35).clamp(0.0, 1.0);
+        let check_color = theme::ACCENT.gamma_multiply(alpha);
+        let s = thumb_r * 0.48;
+        ui.painter().add(egui::Shape::line(
+            vec![
+                center + vec2(-s, 0.0),
+                center + vec2(-s * 0.25, s * 0.72),
+                center + vec2(s * 1.05, -s * 0.72),
+            ],
+            Stroke::new(1.8, check_color),
+        ));
+    }
+}
+
+/// Material Design 3 filter chip with optional leading checkmark when selected.
+#[allow(dead_code)]
+pub(crate) fn filter_chip(ui: &mut egui::Ui, selected: bool, label: &str) -> egui::Response {
+    let font = egui::FontId::proportional(theme::COMPACT_TEXT);
+    let text_color = if selected {
+        theme::ON_SELECTED
+    } else {
+        MUTED
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, text_color);
+    let check_space = if selected { 18.0 } else { 0.0 };
+    let width = galley.size().x + 28.0 + check_space;
+    let height = 32.0;
+    let (rect, response) = ui.allocate_exact_size(vec2(width, height), egui::Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let fill = if selected {
+        if response.hovered() {
+            theme::ACTIVE
+        } else {
+            theme::SELECTED
+        }
+    } else if response.hovered() {
+        HOVER
+    } else {
+        Color32::TRANSPARENT
+    };
+    let stroke = if selected {
+        Stroke::NONE
+    } else {
+        Stroke::new(
+            1.0,
+            if response.hovered() {
+                theme::OUTLINE
             } else {
-                rect.left() + radius
+                LINE
             },
-            rect.center().y,
-        ),
-        radius - 3.0,
-        theme::TEXT,
+        )
+    };
+    ui.painter().rect(
+        rect,
+        theme::CHIP_RADIUS,
+        fill,
+        stroke,
+        egui::StrokeKind::Inside,
     );
+    let mut text_x = rect.left() + 14.0;
+    if selected {
+        let c = egui::pos2(rect.left() + 18.0, rect.center().y);
+        ui.painter().add(egui::Shape::line(
+            vec![
+                c + vec2(-4.0, 0.0),
+                c + vec2(-1.0, 3.0),
+                c + vec2(4.5, -3.2),
+            ],
+            Stroke::new(1.6, theme::ON_SELECTED),
+        ));
+        text_x += check_space;
+    }
+    let final_text_color = if selected {
+        theme::ON_SELECTED
+    } else if response.hovered() {
+        TEXT
+    } else {
+        MUTED
+    };
+    ui.painter().galley(
+        egui::pos2(text_x, rect.center().y - galley.size().y / 2.0),
+        galley,
+        final_text_color,
+    );
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, ui.is_enabled(), selected, label)
+    });
+    response
 }
 
 pub(crate) fn connection_wallpaper(ui: &egui::Ui, texture: &egui::TextureHandle, details: bool) {
@@ -703,21 +857,21 @@ pub fn configure(style: &mut egui::Style, height: f32) {
     style.drag_value_text_style = egui::TextStyle::Body;
     style.spacing.interact_size.y = height;
     style.spacing.button_padding = if height >= HEIGHT {
-        vec2(12.0, 6.0)
+        vec2(16.0, 7.0)
     } else {
-        vec2(8.0, 4.0)
+        vec2(10.0, 4.0)
     };
-    style.visuals.extreme_bg_color = theme::SIDEBAR;
+    style.visuals.extreme_bg_color = theme::SURFACE_HIGH;
     style.visuals.override_text_color = Some(TEXT);
     style.visuals.weak_text_color = Some(MUTED);
-    style.visuals.selection.bg_fill = theme::SELECTION;
-    style.visuals.selection.stroke = Stroke::new(1.0, ACCENT);
+    style.visuals.selection.bg_fill = theme::SELECTED;
+    style.visuals.selection.stroke = Stroke::new(1.2, ACCENT);
     for widgets in [
         &mut style.visuals.widgets.inactive,
         &mut style.visuals.widgets.open,
     ] {
-        widgets.bg_fill = SURFACE;
-        widgets.weak_bg_fill = SURFACE;
+        widgets.bg_fill = theme::SURFACE_HIGH;
+        widgets.weak_bg_fill = theme::SURFACE_HIGH;
         widgets.bg_stroke = Stroke::new(1.0, LINE);
         widgets.fg_stroke.color = TEXT;
         widgets.corner_radius = theme::CONTROL_RADIUS.into();
@@ -725,22 +879,22 @@ pub fn configure(style: &mut egui::Style, height: f32) {
     let hovered = &mut style.visuals.widgets.hovered;
     hovered.bg_fill = theme::HOVER;
     hovered.weak_bg_fill = hovered.bg_fill;
-    hovered.bg_stroke = Stroke::new(1.0, theme::BORDER_FOCUS);
+    hovered.bg_stroke = Stroke::new(1.0, theme::OUTLINE);
     hovered.fg_stroke.color = TEXT;
     hovered.corner_radius = theme::CONTROL_RADIUS.into();
     let active = &mut style.visuals.widgets.active;
-    active.bg_fill = ACCENT;
+    active.bg_fill = theme::SELECTED;
     active.weak_bg_fill = theme::ACTIVE;
-    active.bg_stroke = Stroke::new(1.0, ACCENT);
-    active.fg_stroke.color = TEXT;
+    active.bg_stroke = Stroke::new(1.2, ACCENT);
+    active.fg_stroke.color = theme::ON_SELECTED;
     active.corner_radius = theme::CONTROL_RADIUS.into();
 }
 
 pub fn dialog_frame() -> egui::Frame {
     egui::Frame::new()
-        .fill(theme::BG)
+        .fill(theme::SURFACE_HIGH)
         .stroke(Stroke::new(1.0, LINE))
-        .corner_radius(theme::PANEL_RADIUS)
+        .corner_radius(theme::DIALOG_RADIUS)
         .inner_margin(egui::Margin::same(theme::DIALOG_MARGIN))
 }
 
@@ -775,35 +929,37 @@ pub(crate) fn release_notes(ui: &mut egui::Ui, notes: &str) {
 }
 
 pub fn primary(label: &str) -> egui::Button<'_> {
-    egui::Button::new(RichText::new(label).color(Color32::WHITE))
+    egui::Button::new(RichText::new(label).color(theme::ON_PRIMARY).strong())
         .fill(ACCENT)
         .stroke(Stroke::NONE)
-        .min_size(vec2(64.0, HEIGHT))
+        .corner_radius(theme::PILL_RADIUS)
+        .min_size(vec2(72.0, HEIGHT))
 }
 
 pub(crate) fn centered_button(label: &str) -> egui::Button<'_> {
     egui::Button::new((egui::Atom::grow(), label, egui::Atom::grow()))
         .gap(0.0)
-        .min_size(vec2(64.0, theme::CONTROL_HEIGHT))
+        .corner_radius(theme::PILL_RADIUS)
+        .min_size(vec2(72.0, theme::CONTROL_HEIGHT))
 }
 
-#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn centered_primary(label: &str) -> egui::Button<'_> {
     egui::Button::new((
         egui::Atom::grow(),
-        RichText::new(label).color(Color32::WHITE),
+        RichText::new(label).color(theme::ON_PRIMARY).strong(),
         egui::Atom::grow(),
     ))
     .gap(0.0)
     .fill(ACCENT)
     .stroke(Stroke::NONE)
-    .min_size(vec2(64.0, HEIGHT))
+    .corner_radius(theme::PILL_RADIUS)
+    .min_size(vec2(72.0, HEIGHT))
 }
 
 pub(crate) fn section_frame() -> egui::Frame {
     egui::Frame::new()
         .fill(SURFACE)
-        .stroke(Stroke::new(1.0, LINE))
+        .stroke(Stroke::new(1.0, LINE.gamma_multiply(0.75)))
         .corner_radius(theme::PANEL_RADIUS)
 }
 
@@ -927,7 +1083,7 @@ pub(crate) fn icon_button_area(ui: &mut egui::Ui, size: f32) -> (egui::Rect, egu
     {
         ui.painter().rect(
             rect,
-            theme::CONTROL_RADIUS,
+            size / 2.0,
             visuals.weak_bg_fill,
             if response.has_focus() {
                 visuals.bg_stroke
@@ -1257,7 +1413,9 @@ pub fn menu_row(
 }
 
 pub fn secondary(label: &str) -> egui::Button<'_> {
-    egui::Button::new(label).min_size(vec2(64.0, HEIGHT))
+    egui::Button::new(label)
+        .corner_radius(theme::PILL_RADIUS)
+        .min_size(vec2(72.0, HEIGHT))
 }
 
 /// Transient status and optional action share a fixed row without moving the form.
