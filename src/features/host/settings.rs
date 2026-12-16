@@ -58,12 +58,36 @@ struct Record {
     wol: bool,
     #[serde(default = "window_device_default")]
     window_device: bool,
+    /// Whether application windows are reported as extra screen sources at
+    /// all. Off means the controller sees displays only.
+    #[serde(default = "window_sources_default")]
+    window_sources: bool,
+    /// Whether floating windows (dialogs, utilities, notifications, menus and
+    /// always-on-top helpers) stay out of the window source catalog.
+    #[serde(default = "window_exclude_floating_default")]
+    window_exclude_floating: bool,
+    /// Minimum client width/height for an application window to be mapped as a
+    /// screen source. Smaller floating windows (tooltips, notifications) stay
+    /// out of the controller's screen catalog; 0 disables that edge's limit.
+    #[serde(default = "window_min_edge_default")]
+    window_min_width: u32,
+    #[serde(default = "window_min_edge_default")]
+    window_min_height: u32,
 }
 fn file_transfer_default() -> bool {
     true
 }
 fn window_device_default() -> bool {
     true
+}
+fn window_sources_default() -> bool {
+    true
+}
+fn window_exclude_floating_default() -> bool {
+    true
+}
+fn window_min_edge_default() -> u32 {
+    super::window_device::DEFAULT_MIN_EDGE
 }
 
 /// The credential-store `(service, account)` of one account's settings for one device.
@@ -139,6 +163,10 @@ impl Store {
         bool,
         bool,
         bool,
+        bool,
+        bool,
+        u32,
+        u32,
     )> {
         let bytes = match self.0.get_secret() {
             Ok(bytes) => bytes,
@@ -158,6 +186,10 @@ impl Store {
                     false,
                     false,
                     true,
+                    true,
+                    true,
+                    super::window_device::DEFAULT_MIN_EDGE,
+                    super::window_device::DEFAULT_MIN_EDGE,
                 ));
             }
             Err(_) => bail!("无法读取被控设置"),
@@ -167,6 +199,10 @@ impl Store {
         ensure!(record.schema == 1, "不支持的被控设置格式");
         let audio_quality = record.audio_quality.restore()?;
         record.assistance.validate()?;
+        super::window_device::validate_minimum_size(
+            record.window_min_width,
+            record.window_min_height,
+        )?;
         if let Some(device) = &record.audio_device {
             device.validate()?;
         }
@@ -185,6 +221,10 @@ impl Store {
             record.wol,
             record.terminal_local,
             record.window_device,
+            record.window_sources,
+            record.window_exclude_floating,
+            record.window_min_width,
+            record.window_min_height,
         ))
     }
     pub fn save(
@@ -203,6 +243,10 @@ impl Store {
         wol: bool,
         terminal_local: bool,
         window_device: bool,
+        window_sources: bool,
+        window_exclude_floating: bool,
+        window_min_width: u32,
+        window_min_height: u32,
     ) -> Result<()> {
         let record = Record {
             schema: 1,
@@ -220,6 +264,10 @@ impl Store {
             remote_power,
             wol,
             window_device,
+            window_sources,
+            window_exclude_floating,
+            window_min_width,
+            window_min_height,
         };
         // Validate the exact record about to be written. Only the boolean
         // switches are normalised: they are coupled, and writing the pair the
@@ -227,6 +275,7 @@ impl Store {
         record.encoding.validate()?;
         record.audio_quality.validate()?;
         record.assistance.validate()?;
+        super::window_device::validate_minimum_size(window_min_width, window_min_height)?;
         if let Some(device) = &record.audio_device {
             device.validate()?;
         }
@@ -285,5 +334,41 @@ mod login_screen_tests {
         assert_eq!(narrowed["clipboard"]["files"], false);
         assert_eq!(narrowed["assistance"]["enabled"], false);
         assert!(super::login_screen(b"{\"schema\":2,\"allow_control\":true}").is_err());
+    }
+
+    #[test]
+    fn older_settings_get_the_default_window_minimum() {
+        let record: super::Record =
+            serde_json::from_slice(br#"{"schema":1,"allow_control":true}"#).unwrap();
+        assert_eq!(
+            record.window_min_width,
+            super::super::window_device::DEFAULT_MIN_EDGE
+        );
+        assert_eq!(
+            record.window_min_height,
+            super::super::window_device::DEFAULT_MIN_EDGE
+        );
+        assert!(record.window_sources);
+        assert!(record.window_exclude_floating);
+    }
+
+    #[test]
+    fn the_login_screen_keeps_the_window_minimum_setting() {
+        let record = serde_json::json!({
+            "schema": 1,
+            "allow_control": true,
+            "window_sources": false,
+            "window_exclude_floating": false,
+            "window_min_width": 200,
+            "window_min_height": 120
+        });
+        let narrowed: serde_json::Value = serde_json::from_slice(
+            &super::login_screen(&serde_json::to_vec(&record).unwrap()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(narrowed["window_min_width"], 200);
+        assert_eq!(narrowed["window_min_height"], 120);
+        assert_eq!(narrowed["window_sources"], false);
+        assert_eq!(narrowed["window_exclude_floating"], false);
     }
 }

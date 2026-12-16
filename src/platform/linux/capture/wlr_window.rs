@@ -87,6 +87,8 @@ struct Placements {
     reported: HashSet<u64>,
     /// 在可见工作区上、并且 niri 给了位置的那部分。
     visible: HashMap<u64, Placement>,
+    /// niri 标为浮动的窗口（对话框、置顶面板、手动浮动的窗口等）。
+    floating: HashSet<u64>,
 }
 
 /// 窗口位置隔多久向 niri 重问一次。摆着不动的窗口不必每帧都问，滚动的视图
@@ -889,13 +891,35 @@ pub(crate) fn screens() -> Result<Vec<Screen>> {
         })
         .unwrap_or_default();
     let mut found = Vec::new();
+    let floating = crate::features::host::window_device::exclude_floating_windows()
+        .then(|| {
+            lock(placements())
+                .as_ref()
+                .map(|(_, found)| found.floating.clone())
+                .unwrap_or_default()
+        })
+        .unwrap_or_default();
     for toplevel in toplevels {
         if found.len() >= WINDOW_LIMIT {
             break;
         }
+        // niri 的 is_floating 是确认的浮动状态；别的 Wayland 合成器没有这份
+        // 信息，只按尺寸下限过滤，不猜测窗口是否浮动。
+        if toplevel
+            .identifier
+            .parse::<u64>()
+            .is_ok_and(|id| floating.contains(&id))
+        {
+            continue;
+        }
         let Some((width, height)) = cached_size(&toplevel) else {
             continue;
         };
+        // 与 X11 一致：小于设置下限的悬浮窗（通知、提示框等）不作为屏幕源上报。
+        // 裁剪在占用 WINDOW_LIMIT 名额之前，避免小窗口挤掉真正要看的窗口。
+        if !crate::features::host::window_device::admits(width, height) {
+            continue;
+        }
         let id = crate::media::capture::source_id(&identity(&toplevel.identifier))?;
         register(id, &toplevel);
         let fps = placement(id)
@@ -1151,6 +1175,9 @@ fn placements_of(
             continue;
         };
         placements.reported.insert(id);
+        if window.get("is_floating").and_then(Value::as_bool) == Some(true) {
+            placements.floating.insert(id);
+        }
         let Some(output) = window
             .get("workspace_id")
             .and_then(Value::as_i64)
@@ -1351,6 +1378,23 @@ mod tests {
         assert_eq!(found.visible[&45].output, (1200, 1067, 1706, 1066));
         // 别的工作区上的、整个滚出视口的，屏幕上都没有它。
         assert_eq!(found.visible.len(), 3);
+    }
+
+    #[test]
+    fn niri_floating_flag_is_kept_for_catalog_filtering() {
+        let (layout, _, workspaces) = sample();
+        let windows = serde_json::json!([
+            {"id": 61, "title": "Settings", "workspace_id": 6, "is_floating": true,
+             "layout": {"window_size": [640, 480], "tile_pos_in_workspace_view": [0.0, 0.0],
+                        "window_offset_in_tile": [0.0, 0.0]}},
+            {"id": 62, "title": "Editor", "workspace_id": 6, "is_floating": false,
+             "layout": {"window_size": [1024, 768], "tile_pos_in_workspace_view": [0.0, 0.0],
+                        "window_offset_in_tile": [0.0, 0.0]}},
+            {"id": 63, "title": "Legacy"}
+        ]);
+        let found = placements_of(&layout, &windows, &workspaces);
+        assert_eq!(found.floating, HashSet::from([61]));
+        assert_eq!(found.reported.len(), 3);
     }
 
     #[test]

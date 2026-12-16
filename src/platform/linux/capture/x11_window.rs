@@ -23,8 +23,6 @@ use x11rb::rust_connection::RustConnection;
 
 /// 目录里最多同时列出的窗口数；输入几何整体上限是 32 块屏。
 const WINDOW_LIMIT: usize = 16;
-/// 过滤掉通知气泡之类的极小窗口。
-const MIN_SIZE: u32 = 32;
 
 /// 一个可采集的顶层窗口。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -157,6 +155,116 @@ fn own_pid(connection: &RustConnection, window: Window) -> Option<u32> {
     Some(u32::from_le_bytes(value.try_into().ok()?))
 }
 
+/// EWMH marks for windows a window manager keeps floating above the tiling
+/// layout. X11 has no single "floating" property, so the standard floating
+/// window types plus always-on-top / modal / skip-taskbar states and transient
+/// dialogs stand in for it.
+struct FloatingMarkers {
+    window_types: Option<u32>,
+    states: Option<u32>,
+    transient_for: Option<u32>,
+    floating_types: Vec<u32>,
+    floating_states: Vec<u32>,
+}
+
+fn floating_markers(connection: &RustConnection) -> FloatingMarkers {
+    let window_types = intern_atom(connection, "_NET_WM_WINDOW_TYPE");
+    let states = intern_atom(connection, "_NET_WM_STATE");
+    let transient_for = intern_atom(connection, "WM_TRANSIENT_FOR");
+    let mut intern = |name: &str| intern_atom(connection, name);
+    let floating_types = [
+        "_NET_WM_WINDOW_TYPE_DESKTOP",
+        "_NET_WM_WINDOW_TYPE_DOCK",
+        "_NET_WM_WINDOW_TYPE_TOOLBAR",
+        "_NET_WM_WINDOW_TYPE_MENU",
+        "_NET_WM_WINDOW_TYPE_UTILITY",
+        "_NET_WM_WINDOW_TYPE_SPLASH",
+        "_NET_WM_WINDOW_TYPE_DIALOG",
+        "_NET_WM_WINDOW_TYPE_DROPDOWN_MENU",
+        "_NET_WM_WINDOW_TYPE_POPUP_MENU",
+        "_NET_WM_WINDOW_TYPE_TOOLTIP",
+        "_NET_WM_WINDOW_TYPE_NOTIFICATION",
+        "_NET_WM_WINDOW_TYPE_COMBO",
+        "_NET_WM_WINDOW_TYPE_DND",
+    ]
+    .into_iter()
+    .filter_map(&mut intern)
+    .collect();
+    let floating_states = [
+        "_NET_WM_STATE_MODAL",
+        "_NET_WM_STATE_ABOVE",
+        "_NET_WM_STATE_STAYS_ON_TOP",
+        "_NET_WM_STATE_SKIP_TASKBAR",
+        "_NET_WM_STATE_SKIP_PAGER",
+    ]
+    .into_iter()
+    .filter_map(&mut intern)
+    .collect();
+    FloatingMarkers {
+        window_types,
+        states,
+        transient_for,
+        floating_types,
+        floating_states,
+    }
+}
+
+fn property_u32s(connection: &RustConnection, window: Window, atom: u32, limit: u32) -> Vec<u32> {
+    let Some(reply) = connection
+        .get_property(false, window, atom, xproto::AtomEnum::ANY, 0, limit)
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+    else {
+        return Vec::new();
+    };
+    if reply.format != 32 {
+        return Vec::new();
+    }
+    reply
+        .value
+        .chunks_exact(4)
+        .filter_map(|chunk| {
+            let bytes: [u8; 4] = chunk.try_into().ok()?;
+            Some(u32::from_le_bytes(bytes))
+        })
+        .collect()
+}
+
+fn floating_from_properties(
+    window_types: &[u32],
+    states: &[u32],
+    transient: bool,
+    markers: &FloatingMarkers,
+) -> bool {
+    transient
+        || window_types
+            .iter()
+            .any(|atom| markers.floating_types.contains(atom))
+        || states
+            .iter()
+            .any(|atom| markers.floating_states.contains(atom))
+}
+
+fn is_floating(connection: &RustConnection, window: Window, markers: &FloatingMarkers) -> bool {
+    let transient = markers.transient_for.is_some_and(|atom| {
+        property_u32s(connection, window, atom, 1)
+            .first()
+            .is_some_and(|&owner| owner != 0)
+    });
+    if transient {
+        return true;
+    }
+    let types = markers
+        .window_types
+        .map(|atom| property_u32s(connection, window, atom, 64))
+        .unwrap_or_default();
+    let states = markers
+        .states
+        .map(|atom| property_u32s(connection, window, atom, 64))
+        .unwrap_or_default();
+    floating_from_properties(&types, &states, false, markers)
+}
+
 /// 枚举当前可见的顶层窗口，栈顶优先。
 pub(crate) fn list() -> Result<Vec<WindowInfo>> {
     let (connection, index) = connect()?;
@@ -167,6 +275,8 @@ pub(crate) fn list() -> Result<Vec<WindowInfo>> {
         .reply()
         .context("读取 X 窗口树失败")?;
     let self_pid = std::process::id();
+    let floating_rules = crate::features::host::window_device::exclude_floating_windows()
+        .then(|| floating_markers(&connection));
     let mut found = Vec::new();
     // query_tree 自底向上；反过来就是栈顶优先。
     for window in tree.children.iter().rev() {
@@ -187,7 +297,13 @@ pub(crate) fn list() -> Result<Vec<WindowInfo>> {
             Ok(rect) => rect,
             Err(_) => continue,
         };
-        if width < MIN_SIZE || height < MIN_SIZE {
+        // 过滤掉通知气泡之类的极小窗口；下限由被控设置「最小窗口尺寸」决定。
+        if !crate::features::host::window_device::admits(width, height) {
+            continue;
+        }
+        if let Some(markers) = &floating_rules
+            && is_floating(&connection, *window, markers)
+        {
             continue;
         }
         let (title, class) = describe(&connection, *window);
@@ -735,6 +851,21 @@ mod tests {
     fn window_limit_keeps_input_geometry_valid() {
         // 输入几何把目录整体限制在 32 块屏之内；窗口清单必须留出余量。
         assert!(WINDOW_LIMIT < 32);
+    }
+
+    #[test]
+    fn floating_marks_come_from_types_states_or_transient_owner() {
+        let markers = FloatingMarkers {
+            window_types: Some(1),
+            states: Some(2),
+            transient_for: Some(3),
+            floating_types: vec![10, 11],
+            floating_states: vec![20, 21],
+        };
+        assert!(!floating_from_properties(&[9], &[19], false, &markers));
+        assert!(floating_from_properties(&[10], &[], false, &markers));
+        assert!(floating_from_properties(&[], &[21], false, &markers));
+        assert!(floating_from_properties(&[9], &[19], true, &markers));
     }
 
     #[tokio::test]

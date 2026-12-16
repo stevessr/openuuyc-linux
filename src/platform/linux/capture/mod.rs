@@ -43,6 +43,9 @@ pub(crate) const WL_WINDOW_PREFIX: &str = "wl-window/";
 /// 会话（X11 的 XComposite、Wayland 的 ext_image_copy_capture）返回条目；
 /// 其他会话返回空或错误，由调用方决定是否展示。
 pub(crate) fn window_screens() -> Result<Vec<Screen>> {
+    if !crate::features::host::window_device::sources_enabled() {
+        return Ok(Vec::new());
+    }
     if wayland_session() {
         wlr_window::screens()
     } else {

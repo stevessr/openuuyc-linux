@@ -126,6 +126,30 @@ GetImage），窗口作为普通 `Screen` 条目（identity `x11-window/<XID>`�
 边界：只做展示/分组，不是第二台真实设备，也不建立独立账号设备或独立会话；
 官方 UU 主控不会显示这个分组。
 
+### 最小窗口尺寸
+
+被控设置新增 `window_min_width` / `window_min_height`（「最小窗口尺寸」，默认
+32 × 32，0 表示该边不限制，上限 8192，校验后持久化在 `features/host/settings.rs`
+的 Record，并经 `Request::Settings` / `Snapshot` 与 Windows 常驻服务同步）。
+运行时全局状态在 `features/host/window_device.rs`；X11 的
+`capture::x11_window::list` 与 niri/Wayland 的 `capture::wlr_window::screens` 在
+占用 `WINDOW_LIMIT` 名额之前调用 `admits(width, height)`，宽或高不足的窗口不进入
+屏幕目录。修改后随 1 秒一次的目录刷新生效；已被观看的窗口缩到下限以下时，目录中
+不再有条目，走既有「源已消失」的恢复路径。
+
+同一 Record 还有一个 `window_sources` 布尔开关（「窗口级上报」，默认开启）。关闭时
+`platform/linux/capture/mod.rs::window_screens()` 直接返回空列表，不进入 X11 / Wayland
+窗口枚举，主控目录只剩显示器；仍在采集的窗口源因目录条目消失，走同一「源已消失」
+路径停止，重新开启后由定期目录刷新恢复。
+
+Record 另有 `window_exclude_floating`（「排除悬浮窗」，默认开启）。X11 的
+`capture::x11_window::list` 读取 `_NET_WM_WINDOW_TYPE` 的悬浮窗类型、
+`_NET_WM_STATE` 的 ABOVE/STAYS_ON_TOP/MODAL/SKIP_TASKBAR/SKIP_PAGER 以及
+`WM_TRANSIENT_FOR`；Wayland 的 `capture::wlr_window` 在 niri 会话把 IPC
+`Windows` 的 `is_floating == true` 记进位置快照，目录枚举在探测尺寸和占用
+`WINDOW_LIMIT` 之前跳过这些窗口。没有浮动状态接口的非 niri Wayland 合成器无法
+识别，仍只应用最小尺寸过滤。开关关闭时行为回到只按尺寸过滤。
+
 ### 私有窗口拓展：聚焦与调整大小
 
 `features/window_control.rs` 的私有协议在 `list`/`focus` 之外新增 `resize`。

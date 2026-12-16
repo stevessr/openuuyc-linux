@@ -296,6 +296,34 @@ impl DeviceCenterApp {
         if let Some(host) = host.as_ref() {
             #[cfg(target_os = "linux")]
             {
+                let mut window_sources = host.window_sources_enabled();
+                form_row(
+                    ui,
+                    "窗口级上报",
+                    "将应用窗口作为额外的屏幕源上报给主控；关闭后主控只看到显示器，正在观看的窗口源会停止",
+                    |ui| {
+                        if crate::ui::controls::switch(ui, &mut window_sources).changed() {
+                            match host.set_window_sources_enabled(window_sources) {
+                                Ok(()) => self.save_host_settings(),
+                                Err(error) => self.status = StatusMessage::error(error.to_string()),
+                            }
+                        }
+                    },
+                );
+                let mut exclude_floating = host.window_exclude_floating();
+                form_row(
+                    ui,
+                    "排除悬浮窗",
+                    "不把对话框、工具面板、通知、菜单、置顶助手等悬浮窗作为窗口源上报；关闭后按普通窗口处理",
+                    |ui| {
+                        if crate::ui::controls::switch(ui, &mut exclude_floating).changed() {
+                            match host.set_window_exclude_floating(exclude_floating) {
+                                Ok(()) => self.save_host_settings(),
+                                Err(error) => self.status = StatusMessage::error(error.to_string()),
+                            }
+                        }
+                    },
+                );
                 let mut window_device = host.window_device_enabled();
                 form_row(
                     ui,
@@ -310,6 +338,39 @@ impl DeviceCenterApp {
                         }
                     },
                 );
+                let (min_width, min_height) = host.window_min_size();
+                let (mut width, mut height) = (min_width, min_height);
+                form_row(
+                    ui,
+                    "最小窗口尺寸",
+                    "宽和高都达到该值的应用窗口才会出现在主控的屏幕/窗口列表；0 表示该边不限制",
+                    |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("宽");
+                            crate::ui::controls::number_input(
+                                ui,
+                                vec2(78.0, crate::ui::controls::HEIGHT),
+                                egui::DragValue::new(&mut width)
+                                    .range(0..=crate::features::host::window_device::MAX_MIN_EDGE)
+                                    .suffix(" px"),
+                            );
+                            ui.label("高");
+                            crate::ui::controls::number_input(
+                                ui,
+                                vec2(78.0, crate::ui::controls::HEIGHT),
+                                egui::DragValue::new(&mut height)
+                                    .range(0..=crate::features::host::window_device::MAX_MIN_EDGE)
+                                    .suffix(" px"),
+                            );
+                        });
+                    },
+                );
+                if (width, height) != (min_width, min_height) {
+                    match host.set_window_min_size(width, height) {
+                        Ok(()) => self.save_host_settings(),
+                        Err(error) => self.status = StatusMessage::error(error.to_string()),
+                    }
+                }
             }
             if host.request_audio_devices()
                 && self

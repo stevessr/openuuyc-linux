@@ -34,6 +34,15 @@ fn capture_backend_name(state: &capture::Desktop) -> String {
 }
 
 #[cfg(target_os = "linux")]
+fn capture_hdr_available(state: &CaptureState) -> bool {
+    state.hdr_available
+}
+#[cfg(not(target_os = "linux"))]
+fn capture_hdr_available(state: &capture::Desktop) -> bool {
+    state.hdr_available()
+}
+
+#[cfg(target_os = "linux")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct CaptureConfig {
     enabled: bool,
@@ -1567,7 +1576,7 @@ pub(super) fn capture_loop(
         });
         handle.source(&screen, &capture_backend_name(&capture_state));
         if wanted.color.is_hdr()
-            != (requested_hdr && capture_state.hdr_available && wanted.format.depth == 10)
+            != (requested_hdr && capture_hdr_available(&capture_state) && wanted.format.depth == 10)
         {
             // Capture recovery or source refresh changed the effective format.
             // Rebuild preprocessing/encoder before admitting this frame.
