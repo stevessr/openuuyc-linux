@@ -234,6 +234,7 @@ internal class UuDirectSession(
         private set
     private val heldKeys = mutableSetOf<Int>()
     private var touchActive = false
+    private var penActive = false
     private var requestedScreen: Int? = null
     private var diagnosticTicks = 0
     private val closed = AtomicBoolean(false)
@@ -1264,9 +1265,26 @@ internal class UuDirectSession(
         else if (touchActive && kind >= 3) terminateUnexpectedly()
         return sent
     }
+    private fun stylusSupported() = capabilitySnapshot?.optBoolean("openuuyc_stylus") == true
+    @Synchronized fun pen(p: UuInputWire.Pen): Boolean {
+        if(androidScreenShare) return false
+        if(!stylusSupported()) return false
+        if(!inputReady() && p.kind < 3) return false
+        if(p.kind==1 && !penActive) {
+            val screen=selectedScreen() ?: return false
+            // Pen frames carry no screen ID; select the validated target with
+            // the same absolute-position contract touch uses.
+            if(!sendControl(UuPointerWire.move(screen,p.x,p.y))) return false
+        }
+        val sent = sendControl(UuInputWire.pen(p))
+        if (sent) penActive = p.kind < 3
+        else if (penActive && p.kind >= 3) terminateUnexpectedly()
+        return sent
+    }
     @Synchronized fun releaseInputs() {
         heldKeys.toList().forEach { key(it, false) }
         if (touchActive) touch(4, emptyList())
+        if (penActive) pen(UuInputWire.Pen(4, 0, false, .5f, .5f))
         pointerFlow.release(::sendControl)
     }
     @Synchronized fun screenSnapshot() = remoteSettings.screens.toList()
@@ -1405,6 +1423,8 @@ internal class UuDirectSession(
             heldKeys.forEach { releasePackets.add(UuInputWire.key(it, false)) }; heldKeys.clear()
             if (touchActive) releasePackets.add(UuInputWire.touch(4, emptyList()))
             touchActive = false
+            if (penActive) releasePackets.add(UuInputWire.pen(UuInputWire.Pen(3, 0, false, .5f, .5f)))
+            penActive = false
             textCursorListener = null
             pointerFlow.release { releasePackets.add(it); true }
             pointerFlow.reset()

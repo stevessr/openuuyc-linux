@@ -16,6 +16,7 @@ pub(super) fn forward(
     owner: u64,
     touch: &winit::event::Touch,
     spot: Option<Spot>,
+    pen: Option<crate::features::remote_input::pen::Report>,
 ) -> bool {
     let phase = match touch.phase {
         winit::event::TouchPhase::Started => Phase::Start,
@@ -25,6 +26,11 @@ pub(super) fn forward(
     };
     // winit ids are the platform's pointer, touch or slot ids, all 32-bit.
     let id = u32::try_from(touch.id).unwrap_or(u32::MAX);
+    if let Some(pen) = pen
+        && control.pen(owner, phase, pen, spot)
+    {
+        return true;
+    }
     let pressure = touch.force.map_or(0.0, |force| force.normalized());
     control.touch(owner, phase, id, pressure, spot)
 }

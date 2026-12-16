@@ -5,7 +5,7 @@
 mod niri_touch_lease;
 
 use super::geometry::{Geometry, Rect, Screen};
-use super::wire::{Event, KeyOrButton};
+use super::wire::{Event, KeyOrButton, PEN_BUTTON_BARREL, PEN_BUTTON_SECONDARY, PEN_TOOL_ERASER};
 use crate::platform::linux::input::{self as native, Injector, Lock};
 use crate::platform::{CompositorLayout, Rotation};
 use anyhow::{Result, bail, ensure};
@@ -59,6 +59,11 @@ pub(crate) struct Engine {
     touch_lease: Option<niri_touch_lease::Lease>,
     /// 选路的结果，只为让日志在变化时记一条（和 `aim_space` 一样）。
     touch_space: Option<Result<(), String>>,
+    /// 手写笔这一串走数位板还是退回指针模拟；规则与触摸相同。
+    pen_route: Option<Route>,
+    pen_space: Option<Result<(), String>>,
+    /// 指针模拟按下中的左键（手写笔落笔）。
+    pen_down: bool,
 }
 
 /// 一串触摸走哪条路。
@@ -238,14 +243,26 @@ fn touch_target(
     })
 }
 
-/// 原配置里与触摸有关的设置。niri 没有按设备配置（`input { touch "NAME" ... }`
-/// 会被 `niri validate` 拒绝），`map-to-output` 对全部触摸设备同时生效，所以只
-/// 有一个全局值。
+/// 原配置里 touch 与 tablet 两段的映射设置。niri 没有按设备配置，`map-to-output`
+/// 对同类设备同时生效，所以每类只有一个全局值。
 #[derive(Clone, Debug, Default, PartialEq)]
-struct NiriTouch {
-    off: bool,
-    calibration: Option<Vec<String>>,
-    map_to_output: Option<String>,
+struct NiriInput {
+    touch: niri_touch_lease::DeviceSettings,
+    tablet: niri_touch_lease::DeviceSettings,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MappingDevice {
+    Touch,
+    Tablet,
+}
+impl MappingDevice {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Touch => "触摸",
+            Self::Tablet => "手写笔",
+        }
+    }
 }
 
 /// Niri does not expose `input.touch.map-to-output` over IPC. Read the user's
@@ -295,17 +312,17 @@ fn niri_config_root() -> Option<std::path::PathBuf> {
     Some(std::fs::canonicalize(&root).unwrap_or(root))
 }
 
-fn read_niri_touch() -> Option<NiriTouch> {
+fn read_niri_input() -> Option<NiriInput> {
     let root = niri_config_root()?;
     let mut tokens = Vec::new();
     expand_niri_config(&root, &mut std::collections::HashSet::new(), &mut tokens, 0);
-    Some(niri_touch_from_tokens(&tokens))
+    Some(niri_input_from_tokens(&tokens))
 }
 
-/// 配置里最后一段 `input { touch { ... } }` 生效：niri 合并多个 `input` 段时
-/// 整段替换 `touch`，不会把前面的字段并进来。
-fn niri_touch_from_tokens(tokens: &[String]) -> NiriTouch {
-    let mut touch = NiriTouch::default();
+/// 配置里最后一段 `input { touch { ... } tablet { ... } }` 生效：niri 合并多个
+/// `input` 段时整段替换对应小节，不会把前面的字段并进来。
+fn niri_input_from_tokens(tokens: &[String]) -> NiriInput {
+    let mut input = NiriInput::default();
     let mut i = 0;
     while i + 1 < tokens.len() {
         if tokens[i] != "input" || tokens[i + 1] != "{" {
@@ -315,18 +332,26 @@ fn niri_touch_from_tokens(tokens: &[String]) -> NiriTouch {
         let Some(end) = kdl_block_end(tokens, i + 1) else {
             break;
         };
+        let mut found = NiriInput::default();
         let mut child = i + 2;
         while child + 1 < end {
-            if tokens[child] == "touch" && tokens[child + 1] == "{" {
+            if (tokens[child] == "touch" || tokens[child] == "tablet")
+                && tokens[child + 1] == "{"
+            {
                 let Some(close) = kdl_block_end(tokens, child + 1) else {
                     break;
                 };
-                let mut found = NiriTouch::default();
+                let tablet = tokens[child] == "tablet";
+                let mut settings = niri_touch_lease::DeviceSettings::default();
                 let mut p = child + 2;
                 while p < close {
                     match tokens[p].as_str() {
                         "off" => {
-                            found.off = true;
+                            settings.off = true;
+                            p += 1;
+                        }
+                        "left-handed" => {
+                            settings.left_handed = true;
                             p += 1;
                         }
                         "calibration-matrix" => {
@@ -339,16 +364,20 @@ fn niri_touch_from_tokens(tokens: &[String]) -> NiriTouch {
                                 values.push(tokens[p].clone());
                                 p += 1;
                             }
-                            found.calibration = Some(values);
+                            settings.calibration = Some(values);
                         }
                         "map-to-output" => {
-                            found.map_to_output = tokens.get(p + 1).cloned();
+                            settings.map_to_output = tokens.get(p + 1).cloned();
                             p += 2;
                         }
                         _ => p += 1,
                     }
                 }
-                touch = found;
+                if tablet {
+                    found.tablet = settings;
+                } else {
+                    found.touch = settings;
+                }
                 child = close + 1;
             } else if tokens[child] == "{" {
                 match kdl_block_end(tokens, child) {
@@ -359,9 +388,10 @@ fn niri_touch_from_tokens(tokens: &[String]) -> NiriTouch {
                 child += 1;
             }
         }
+        input = found;
         i = end + 1;
     }
-    touch
+    input
 }
 
 /// 临时改 Niri 的触摸映射默认开启；`OPENUUYC_NIRI_TOUCH_REMAP=0`（旧的
@@ -532,6 +562,9 @@ impl Engine {
             touch_screen_hint: None,
             touch_lease: None,
             touch_space: None,
+            pen_route: None,
+            pen_space: None,
+            pen_down: false,
             aimed: false,
         })
     }
@@ -854,20 +887,81 @@ impl Engine {
         }
         Ok(())
     }
+
+    /// 手写笔。和触摸一样，一串笔迹开始时选定走虚拟数位板还是退回指针模拟；
+    /// 数位板不可用、合成器无法确定输出时整串落到指针，至少能画、能点。
+    fn pen(&mut self, pen: &super::wire::PenState) -> Result<()> {
+        let kind = pen.kind;
+        let route = match self.pen_route {
+            Some(route) => route,
+            None => {
+                let route = self.choose_pen_route();
+                self.pen_route = Some(route);
+                route
+            }
+        };
+        if kind >= 3 {
+            self.pen_route = None;
+        }
+        if let Route::Touchscreen { rotation, map, .. } = route {
+            let (x, y) = map.apply(pen.x, pen.y);
+            let native = native::Pen {
+                eraser: pen.tool == PEN_TOOL_ERASER,
+                contact: pen.contact,
+                x: x as f32,
+                y: y as f32,
+                pressure: pen.pressure as f32,
+                tilt_x: pen.tilt_x as f32,
+                tilt_y: pen.tilt_y as f32,
+                rotation: pen.rotation as f32,
+                barrel: pen.buttons & PEN_BUTTON_BARREL != 0,
+                secondary: pen.buttons & PEN_BUTTON_SECONDARY != 0,
+            };
+            if self.injector.pen(kind, &native, rotation)? {
+                self.aimed = false;
+                return Ok(());
+            }
+        }
+        if kind >= 3 || !pen.contact {
+            if self.pen_down {
+                self.pen_down = false;
+                self.button(1, false)?;
+            }
+            return Ok(());
+        }
+        self.absolute(self.touch_screen_hint, pen.x, pen.y)?;
+        if !self.pen_down {
+            self.pen_down = true;
+            self.button(1, true)?;
+        }
+        Ok(())
+    }
     /// 选这一串触摸走哪条路，判定变化时记一条日志（和 `aim_space` 一样只记一次）。
     fn choose_route(&mut self) -> Route {
+        self.choose_route_for(MappingDevice::Touch)
+    }
+
+    fn choose_pen_route(&mut self) -> Route {
+        self.choose_route_for(MappingDevice::Tablet)
+    }
+
+    fn choose_route_for(&mut self, device: MappingDevice) -> Route {
         let current = self.touch_screen_hint.unwrap_or(self.geometry.current);
         let is_niri = std::env::var_os("NIRI_SOCKET").is_some();
         let layout = crate::platform::display::compositor_layout();
-        let decision = if !self.injector.has_touchscreen() {
-            Err("没有虚拟触摸屏".into())
+        let available = match device {
+            MappingDevice::Touch => self.injector.has_touchscreen(),
+            MappingDevice::Tablet => self.injector.has_tablet(),
+        };
+        let decision = if !available {
+            Err(format!("没有可用的虚拟{}设备", device.label()))
         } else {
             match touch_target(layout.as_deref(), &self.geometry.screens, current, is_niri) {
                 Ok(target) => {
                     let aim = if is_niri {
                         // Niri 只有一个全局触摸映射；先把它对准这一串触摸要去
                         // 的输出，合成器才会把触点派发到那块屏上。
-                        self.ensure_touch_mapping(&target.output)
+                        self.ensure_mapping(&target.output, device)
                     } else {
                         Ok(())
                     };
@@ -881,24 +975,36 @@ impl Engine {
             }
         };
         let state = decision.as_ref().map(|_| ()).map_err(Clone::clone);
-        if self.touch_space.as_ref() != Some(&state) {
+        let space = match device {
+            MappingDevice::Touch => &mut self.touch_space,
+            MappingDevice::Tablet => &mut self.pen_space,
+        };
+        if space.as_ref() != Some(&state) {
+            let label = device.label();
             match &state {
-                Ok(()) => tracing::info!("触摸交给虚拟多点触摸屏"),
-                Err(reason) => tracing::info!(%reason, "触摸退回单指指针模拟"),
+                Ok(()) => tracing::info!(%label, "输入交给虚拟设备"),
+                Err(reason) => tracing::info!(%reason, %label, "输入退回指针模拟"),
             }
-            self.touch_space = Some(state);
+            *space = Some(state);
         }
         decision.unwrap_or(Route::Simulated)
     }
 
-    /// 让 Niri 把触摸设备映射到这块输出。已经对上就不动；没对上时写一份临时
-    /// 配置（包含用户原配置，保留触摸的其他设置）并加载，断开或换屏时恢复。
-    fn ensure_touch_mapping(&mut self, output: &str) -> Result<(), String> {
-        let Some(touch) = read_niri_touch() else {
-            return Err("读不到 Niri 的触摸配置".into());
+    /// 让 Niri 把触摸/数位板映射到这块输出。已经对上就不动；没对上时写一份临时
+    /// 配置（包含用户原配置，保留两类设备的其他设置）并加载，断开或换屏时恢复。
+    fn ensure_mapping(&mut self, output: &str, device: MappingDevice) -> Result<(), String> {
+        let Some(input) = read_niri_input() else {
+            return Err("读不到 Niri 的输入配置".into());
         };
-        if touch.off {
-            return Err("Niri 配置关闭了触摸".into());
+        let current = match device {
+            MappingDevice::Touch => &input.touch,
+            MappingDevice::Tablet => &input.tablet,
+        };
+        if current.off {
+            return Err(match device {
+                MappingDevice::Touch => "Niri 配置关闭了触摸".into(),
+                MappingDevice::Tablet => "Niri 配置关闭了数位板".into(),
+            });
         }
         // 已经有一份临时配置在生效时，以它为准：原配置里写的是哪块屏都不
         // 代表 niri 现在的映射，临时配置会一直盖着它直到会话结束。
@@ -906,29 +1012,27 @@ impl Engine {
             if lease.maps_to(output) {
                 return Ok(());
             }
-        } else if touch.map_to_output.as_deref() == Some(output) {
+        } else if current.map_to_output.as_deref() == Some(output) {
             return Ok(());
         }
         if !touch_remap_enabled() {
-            return Err(match &touch.map_to_output {
-                Some(mapped) => format!("Niri 触摸映射到 {mapped}，临时映射已关闭"),
-                None => "Niri 没有配置触摸输出，临时映射已关闭".into(),
+            return Err(match &current.map_to_output {
+                Some(mapped) => format!("Niri {}映射到 {mapped}，临时映射已关闭", device.label()),
+                None => format!("Niri 没有配置{}输出，临时映射已关闭", device.label()),
             });
         }
         let root = niri_config_root().ok_or_else(|| "找不到 Niri 配置".to_owned())?;
         if !root.is_file() {
-            // 没有配置文件时 niri 用内置默认值；拿一份只含触摸覆盖的临时配置
+            // 没有配置文件时 niri 用内置默认值；拿一份只含输入覆盖的临时配置
             // 去替换它会把别的设置一起冲掉，不如退回单指模拟。
-            return Err("Niri 没有配置文件，无法临时映射触摸".into());
+            return Err("Niri 没有配置文件，无法临时映射".into());
         }
         if self.touch_lease.is_none() {
             self.touch_lease = Some(
                 niri_touch_lease::Lease::new(
                     root,
-                    niri_touch_lease::TouchSettings {
-                        off: touch.off,
-                        calibration: touch.calibration.clone(),
-                    },
+                    input.touch.clone(),
+                    input.tablet.clone(),
                 )
                 .map_err(|error| format!("临时触摸映射不可用：{error}"))?,
             );
@@ -965,6 +1069,7 @@ impl Engine {
                     // 没有接触面积，所以报了也没有人看得见；留着只是照实体设备的样子
                     // 报一个值。旋转过的屏上两条轴的半径混在一起，取平均。
                     radius: (((point.radius_x + point.radius_y) / 2.0) / width) as f32,
+                    pressure: point.pressure as f32,
                 }
             })
             .collect::<Vec<_>>();
@@ -1135,6 +1240,7 @@ impl Engine {
                 }
             }
             Event::Touch { kind, points } => self.touch(kind, &points)?,
+            Event::Pen(state) => self.pen(&state)?,
         }
         Ok(())
     }
@@ -1167,9 +1273,14 @@ impl Engine {
         if let Err(e) = self.injector.release_touch() {
             failure = Some(e);
         }
+        if let Err(e) = self.injector.release_pen() {
+            failure = Some(e);
+        }
         self.touch = None;
         self.touch_route = None;
         self.touch_screen_hint = None;
+        self.pen_route = None;
+        self.pen_down = false;
         self.touch_lease.take();
         self.wheel = [0; 2];
         self.interruptible = false;
@@ -1556,11 +1667,11 @@ mod tests {
                 touch { off map-to-output "eDP-1" }
             }"#,
         );
-        let touch = niri_touch_from_tokens(&tokens);
-        assert!(touch.off);
-        assert_eq!(touch.map_to_output.as_deref(), Some("eDP-1"));
+        let input = niri_input_from_tokens(&tokens);
+        assert!(input.touch.off);
+        assert_eq!(input.touch.map_to_output.as_deref(), Some("eDP-1"));
         // 后一段整个替换了 touch，前一段的校准不会混进来。
-        assert_eq!(touch.calibration, None);
+        assert_eq!(input.touch.calibration, None);
     }
 
     #[test]
@@ -1573,7 +1684,8 @@ mod tests {
                 }
             }"#,
         );
-        let touch = niri_touch_from_tokens(&tokens);
+        let input = niri_input_from_tokens(&tokens);
+        let touch = input.touch;
         assert!(!touch.off);
         assert_eq!(touch.map_to_output.as_deref(), Some("DP-1"));
         assert_eq!(
@@ -1712,7 +1824,7 @@ mod tests {
         let mut engine =
             Engine::new(false, super::super::wire::Policy::Mobile, 0, false).expect("engine");
         engine
-            .ensure_touch_mapping("eDP-1")
+            .ensure_mapping("eDP-1", MappingDevice::Touch)
             .expect("map touch to eDP-1");
         assert!(
             engine
@@ -1721,7 +1833,7 @@ mod tests {
                 .is_some_and(|lease| lease.maps_to("eDP-1"))
         );
         engine
-            .ensure_touch_mapping("DP-1")
+            .ensure_mapping("DP-1", MappingDevice::Touch)
             .expect("map touch to DP-1");
         assert!(
             engine

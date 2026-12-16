@@ -3998,7 +3998,7 @@ impl Player {
             .then(|| self.point_mapper(context)(touch.location, false))
             .flatten()
             .map(|point| (point.screen, point.x, point.y));
-        super::touch::forward(self.control(), self.owner, touch, spot)
+        super::touch::forward(self.control(), self.owner, touch, spot, None)
     }
 
     /// Returns true when the event was consumed by remote input.

@@ -16,7 +16,8 @@ internal class PicoPanelVideoView(
     private val pointer: (Float, Float, Boolean) -> Unit,
     private val scroll: (Int) -> Unit,
     private val onTap: () -> Unit = {},
-    private val touch: (Int, List<org.openuuyc.pico.uu.UuInputWire.Contact>) -> Boolean = { _, _ -> false }
+    private val touch: (Int, List<org.openuuyc.pico.uu.UuInputWire.Contact>) -> Boolean = { _, _ -> false },
+    private val pen: (org.openuuyc.pico.uu.UuInputWire.Pen) -> Boolean = { false }
 ) : FrameLayout(context) {
     private val video = SurfaceView(context)
     private val hint = android.widget.TextView(context).apply {
@@ -57,6 +58,7 @@ internal class PicoPanelVideoView(
     private var downV = 0f
     private var moved = false
     private var pressed = false
+    private var penDown = false
     private var u = .5f
     private var v = .5f
     init {
@@ -73,6 +75,42 @@ internal class PicoPanelVideoView(
             if(viewOnly) return@setOnTouchListener true
             u = PanelViewport.coordinate(event.x, video.width)
             v = PanelViewport.coordinate(event.y, video.height)
+            val tool = event.getToolType(0)
+            if (tool == MotionEvent.TOOL_TYPE_STYLUS || tool == MotionEvent.TOOL_TYPE_ERASER) {
+                val kind = when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> if (penDown) 2 else 1
+                    MotionEvent.ACTION_MOVE -> 2
+                    MotionEvent.ACTION_POINTER_UP -> 2
+                    MotionEvent.ACTION_UP -> 3
+                    MotionEvent.ACTION_CANCEL -> 4
+                    else -> 0
+                }
+                if (kind != 0) {
+                    val tilt = Math.toDegrees(event.getAxisValue(MotionEvent.AXIS_TILT).toDouble()).toFloat()
+                    val orientation = event.getAxisValue(MotionEvent.AXIS_ORIENTATION)
+                    val tiltX = (tilt * kotlin.math.cos(orientation.toDouble())).toFloat()
+                    val tiltY = (tilt * kotlin.math.sin(orientation.toDouble())).toFloat()
+                    val rotation = ((Math.toDegrees(orientation.toDouble()) % 360.0 + 360.0) % 360.0).toFloat()
+                    val buttons = (if (event.buttonState and MotionEvent.BUTTON_STYLUS_PRIMARY != 0) 1 else 0) or
+                        (if (event.buttonState and MotionEvent.BUTTON_STYLUS_SECONDARY != 0) 2 else 0)
+                    val report = org.openuuyc.pico.uu.UuInputWire.Pen(
+                        kind, if (tool == MotionEvent.TOOL_TYPE_ERASER) 1 else 0, kind < 3,
+                        u, v, event.getPressure(0).coerceIn(0f, 1f), tiltX, tiltY, rotation, buttons)
+                    if (pen(report)) {
+                        if (event.actionMasked == MotionEvent.ACTION_DOWN) { moved = false; downU = u; downV = v }
+                        if (event.actionMasked == MotionEvent.ACTION_MOVE &&
+                            kotlin.math.abs(u - downU) + kotlin.math.abs(v - downV) > .03f) moved = true
+                        pressed = kind < 3
+                        penDown = kind < 3
+                        if (event.actionMasked == MotionEvent.ACTION_UP) {
+                            if (!moved) onTap()
+                            video.performClick()
+                        }
+                        pointerVisible = true; invalidate()
+                        return@setOnTouchListener true
+                    }
+                }
+            }
             if (touchMode) {
                 val contacts = (0 until event.pointerCount.coerceAtMost(10)).filter {
                     event.actionMasked != MotionEvent.ACTION_POINTER_UP || it != event.actionIndex
@@ -119,7 +157,14 @@ internal class PicoPanelVideoView(
         if (width <= 0 || height <= 0 || (width == videoWidth && height == videoHeight)) return
         videoWidth = width; videoHeight = height; requestLayout()
     }
-    fun releasePointer() { if (pressed) { if (touchMode) touch(4, emptyList()) else pointer(u, v, false) }; pressed = false;invalidate() }
+    fun releasePointer() {
+        if (pressed) {
+            if (penDown) pen(org.openuuyc.pico.uu.UuInputWire.Pen(4, 0, false, u, v))
+            else if (touchMode) touch(4, emptyList())
+            else pointer(u, v, false)
+        }
+        pressed = false; penDown = false; invalidate()
+    }
     override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
         val box = PanelViewport.fit(right - left, bottom - top, videoWidth, videoHeight)
         video.layout(box.left, box.top, box.left + box.width, box.top + box.height)

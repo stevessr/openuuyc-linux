@@ -46,6 +46,9 @@ pub(crate) struct DeviceCapability {
     /// cropping syntax, and encoders limited to aligned pictures (AMD VCN4)
     /// pad instead; older receivers would show that padding.
     pub openuuyc_av1_visible_size: bool,
+    /// The host injects pen/stylus input natively. Older hosts only know the
+    /// touch frame, so controllers keep their old touch fallback for them.
+    pub openuuyc_stylus: bool,
     pub ice_id: String,
     pub display_info: Vec<DisplayCapability>,
     pub video_codec_capability: Vec<CodecCapability>,
@@ -93,6 +96,9 @@ pub(crate) struct DualCapability {
     /// native touch from a desktop controller.
     #[serde(skip)]
     pub openuuyc_host: bool,
+    /// The host accepts the OpenUUYC pen message and injects it as a stylus.
+    #[serde(skip)]
+    pub openuuyc_stylus: bool,
 }
 
 impl DualCapability {
@@ -191,6 +197,7 @@ impl DualCapability {
         }
         Self {
             openuuyc_host: remote.openuuyc_sdr_10bit,
+            openuuyc_stylus: remote.openuuyc_sdr_10bit && remote.openuuyc_stylus,
             preferred_codec: local
                 .preferred_codec
                 .filter(|c| matches!(c, 1 | 2 | 5))

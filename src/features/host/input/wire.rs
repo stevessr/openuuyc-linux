@@ -69,6 +69,10 @@ pub(crate) enum Event {
         kind: u8,
         points: Vec<Point>,
     },
+    /// Stylus / pen snapshot. The host injects it into a tablet device when it
+    /// can, and falls back to the pointer otherwise. Only OpenUUYC hosts are
+    /// sent this message; older hosts ignore the unknown protobuf field.
+    Pen(PenState),
 }
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub(crate) enum Command {
@@ -93,6 +97,67 @@ pub(crate) struct Point {
     pub radius_y: f64,
     pub angle: f64,
     pub pressure: f64,
+}
+
+pub(crate) const PEN_TOOL_PEN: u8 = 0;
+pub(crate) const PEN_TOOL_ERASER: u8 = 1;
+pub(crate) const PEN_BUTTON_BARREL: u8 = 1;
+pub(crate) const PEN_BUTTON_SECONDARY: u8 = 2;
+
+/// One pen report. `kind` follows the touch frame convention: 1 enters range,
+/// 2 updates it (including hover and tip transitions), 3 leaves range and 4
+/// cancels. `contact` says whether the tip touches the surface; pressure is
+/// normalized to 0..=1, tilt is in degrees (-90..=90), rotation in degrees
+/// (0..=360). The eraser travels as `tool == PEN_TOOL_ERASER`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct PenState {
+    pub kind: u8,
+    pub tool: u8,
+    pub contact: bool,
+    pub x: f64,
+    pub y: f64,
+    pub pressure: f64,
+    pub tilt_x: f64,
+    pub tilt_y: f64,
+    pub rotation: f64,
+    pub buttons: u8,
+}
+
+impl PenState {
+    pub(crate) fn validate(&self) -> Result<()> {
+        ensure!((1..=4).contains(&self.kind), "手写笔消息类型无效");
+        ensure!(
+            self.tool == PEN_TOOL_PEN || self.tool == PEN_TOOL_ERASER,
+            "手写笔工具无效"
+        );
+        ensure!(
+            self.buttons & !(PEN_BUTTON_BARREL | PEN_BUTTON_SECONDARY) == 0,
+            "手写笔按键无效"
+        );
+        ensure!(
+            [
+                self.x,
+                self.y,
+                self.pressure,
+                self.tilt_x,
+                self.tilt_y,
+                self.rotation
+            ]
+            .iter()
+            .all(|value| value.is_finite()),
+            "手写笔属性无效"
+        );
+        ensure!(
+            (0.0..=1.0).contains(&self.x)
+                && (0.0..=1.0).contains(&self.y)
+                && (0.0..=1.0).contains(&self.pressure)
+                && (-90.0..=90.0).contains(&self.tilt_x)
+                && (-90.0..=90.0).contains(&self.tilt_y)
+                && (0.0..=360.0).contains(&self.rotation),
+            "手写笔属性越界"
+        );
+        Ok(())
+    }
 }
 
 impl Event {
@@ -158,6 +223,7 @@ impl Event {
                     );
                 }
             }
+            Self::Pen(pen) => pen.validate()?,
             Self::Heartbeat | Self::Wheel { .. } | Self::Command(_) => {}
         }
         Ok(())
@@ -308,6 +374,8 @@ pub(crate) fn json(bytes: &[u8]) -> Result<Option<Event>> {
 struct Input {
     #[prost(message, optional, tag = "1")]
     touch: Option<Touch>,
+    #[prost(message, optional, tag = "2")]
+    pen: Option<PenMessage>,
 }
 #[derive(Clone, PartialEq, Message)]
 struct Touch {
@@ -333,9 +401,52 @@ struct TouchPoint {
     #[prost(float, tag = "7")]
     pressure: f32,
 }
+#[derive(Clone, PartialEq, Message)]
+struct PenMessage {
+    #[prost(int32, tag = "1")]
+    kind: i32,
+    #[prost(uint32, tag = "2")]
+    tool: u32,
+    #[prost(bool, tag = "3")]
+    contact: bool,
+    #[prost(float, tag = "4")]
+    x: f32,
+    #[prost(float, tag = "5")]
+    y: f32,
+    #[prost(float, tag = "6")]
+    pressure: f32,
+    #[prost(float, tag = "7")]
+    tilt_x: f32,
+    #[prost(float, tag = "8")]
+    tilt_y: f32,
+    #[prost(float, tag = "9")]
+    rotation: f32,
+    #[prost(uint32, tag = "10")]
+    buttons: u32,
+}
 pub(crate) fn touch(bytes: &[u8]) -> Result<Option<Event>> {
     ensure!(bytes.len() <= MAX_MESSAGE, "触摸消息过大");
     let input = Input::decode(bytes).map_err(|_| anyhow::anyhow!("触摸消息无效"))?;
+    ensure!(
+        input.touch.is_none() || input.pen.is_none(),
+        "输入消息类型冲突"
+    );
+    if let Some(pen) = input.pen {
+        let state = PenState {
+            kind: u8::try_from(pen.kind).map_err(|_| anyhow::anyhow!("手写笔消息类型无效"))?,
+            tool: u8::try_from(pen.tool).map_err(|_| anyhow::anyhow!("手写笔工具无效"))?,
+            contact: pen.contact,
+            x: pen.x.into(),
+            y: pen.y.into(),
+            pressure: pen.pressure.into(),
+            tilt_x: pen.tilt_x.into(),
+            tilt_y: pen.tilt_y.into(),
+            rotation: pen.rotation.into(),
+            buttons: u8::try_from(pen.buttons).map_err(|_| anyhow::anyhow!("手写笔按键无效"))?,
+        };
+        state.validate()?;
+        return Ok(Some(Event::Pen(state)));
+    }
     let Some(touch) = input.touch else {
         return Ok(None);
     };
@@ -399,6 +510,28 @@ pub(crate) fn encode_touch(kind: u8, points: &[Point]) -> Vec<u8> {
                 })
                 .collect(),
         }),
+        pen: None,
+    }
+    .encode_to_vec()
+}
+
+/// Encodes one pen snapshot for the binary input channel used by OpenUUYC
+/// controllers. Callers pre-validated with [`PenState::validate`].
+pub(crate) fn encode_pen(state: &PenState) -> Vec<u8> {
+    Input {
+        touch: None,
+        pen: Some(PenMessage {
+            kind: i32::from(state.kind),
+            tool: u32::from(state.tool),
+            contact: state.contact,
+            x: state.x as f32,
+            y: state.y as f32,
+            pressure: state.pressure as f32,
+            tilt_x: state.tilt_x as f32,
+            tilt_y: state.tilt_y as f32,
+            rotation: state.rotation as f32,
+            buttons: u32::from(state.buttons),
+        }),
     }
     .encode_to_vec()
 }
@@ -449,5 +582,47 @@ mod tests {
             panic!("expected a touch event");
         };
         assert_eq!((kind, points), (3, vec![]));
+    }
+
+    #[test]
+    fn pen_round_trip_and_validation() {
+        let pen = PenState {
+            kind: 2,
+            tool: PEN_TOOL_ERASER,
+            contact: true,
+            x: 0.25,
+            y: 0.75,
+            pressure: 0.5,
+            tilt_x: -30.0,
+            tilt_y: 45.0,
+            rotation: 270.0,
+            buttons: PEN_BUTTON_BARREL | PEN_BUTTON_SECONDARY,
+        };
+        let Some(Event::Pen(decoded)) = touch(&encode_pen(&pen)).expect("decodes") else {
+            panic!("expected a pen event");
+        };
+        assert_eq!(decoded.kind, 2);
+        assert_eq!(decoded.tool, PEN_TOOL_ERASER);
+        assert!(decoded.contact);
+        assert_eq!(decoded.buttons, 3);
+        for (left, right) in [
+            (pen.x, decoded.x),
+            (pen.y, decoded.y),
+            (pen.pressure, decoded.pressure),
+            (pen.tilt_x, decoded.tilt_x),
+            (pen.tilt_y, decoded.tilt_y),
+            (pen.rotation, decoded.rotation),
+        ] {
+            assert!((left - right).abs() < 1e-6);
+        }
+        let mut bad = pen.clone();
+        bad.kind = 5;
+        assert!(bad.validate().is_err());
+        bad.kind = 1;
+        bad.tool = 2;
+        assert!(bad.validate().is_err());
+        bad.tool = PEN_TOOL_PEN;
+        bad.tilt_x = 91.0;
+        assert!(bad.validate().is_err());
     }
 }

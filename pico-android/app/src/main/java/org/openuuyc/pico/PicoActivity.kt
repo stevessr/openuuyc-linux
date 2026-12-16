@@ -701,7 +701,7 @@ open class PicoActivity : Activity() {
                 onTap = {
                     lastRemoteTap = android.os.SystemClock.elapsedRealtime()
                     if (!androidScreenShare && smartIme && direct.textCursorVisible) keyboard.show()
-                }, touch = direct::touch)
+                }, touch = direct::touch, pen = direct::pen)
             display.viewOnly=androidScreenShare
             panelVideo = display
             direct.videoSizeListener = { width, height -> ui.post { if (!isDestroyed) display.setVideoSize(width, height) } }

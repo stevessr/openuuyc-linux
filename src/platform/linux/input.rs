@@ -50,14 +50,30 @@ impl Lock {
 
 /// 控制器报来的一个触点：它的 id、屏幕上的比例位置和比例半径。
 ///
-/// 平台层不认识 UU 的消息，所以输入引擎先把触点换算成比例；角度和压力在 evdev
-/// 这边没有对应的轴，虚拟触摸屏只报位置和触点直径（见 `ABS_MT_TOUCH_MAJOR`）。
+/// 平台层不认识 UU 的消息，所以输入引擎先把触点换算成比例；压力报在
+/// `ABS_MT_PRESSURE`，触点直径报在 `ABS_MT_TOUCH_MAJOR`，角度没有对应轴。
 #[derive(Clone, Copy)]
 pub(crate) struct Touch {
     pub id: u32,
     pub x: f32,
     pub y: f32,
     pub radius: f32,
+    pub pressure: f32,
+}
+
+/// 控制器报来的一个手写笔状态。坐标是屏幕比例，压力是 0..=1，倾角与旋转是角度。
+#[derive(Clone, Copy)]
+pub(crate) struct Pen {
+    pub eraser: bool,
+    pub contact: bool,
+    pub x: f32,
+    pub y: f32,
+    pub pressure: f32,
+    pub tilt_x: f32,
+    pub tilt_y: f32,
+    pub rotation: f32,
+    pub barrel: bool,
+    pub secondary: bool,
 }
 
 /// uinput 注入后端。
@@ -74,7 +90,7 @@ pub(crate) struct Touch {
 /// 合成器自己派发给应用——双指滚动、捏合和手势都是真的，而不是把一个触点翻成
 /// 鼠标左键。
 mod uinput {
-    use super::Touch;
+    use super::{Pen, Touch};
     use crate::platform::Rotation;
     use anyhow::{Context, Result, ensure};
     use std::collections::BTreeMap;
@@ -93,8 +109,14 @@ mod uinput {
     const REL_WHEEL: u16 = 0x08;
     const ABS_X: u16 = 0x00;
     const ABS_Y: u16 = 0x01;
+    const ABS_PRESSURE: u16 = 0x18;
+    const ABS_DISTANCE: u16 = 0x19;
+    const ABS_TILT_X: u16 = 0x1a;
+    const ABS_TILT_Y: u16 = 0x1b;
+    const ABS_TWIST: u16 = 0x2c;
     const ABS_MT_SLOT: u16 = 0x2f;
     const ABS_MT_TOUCH_MAJOR: u16 = 0x30;
+    const ABS_MT_PRESSURE: u16 = 0x3a;
     const ABS_MT_POSITION_X: u16 = 0x35;
     const ABS_MT_POSITION_Y: u16 = 0x36;
     const ABS_MT_TRACKING_ID: u16 = 0x39;
@@ -113,6 +135,12 @@ mod uinput {
     const BTN_SIDE: u16 = 0x113;
     const BTN_EXTRA: u16 = 0x114;
     const BTN_TOUCH: u16 = 0x14a;
+    const BTN_STYLUS: u16 = 0x14b;
+    const BTN_STYLUS2: u16 = 0x14c;
+    const BTN_TOOL_PEN: u16 = 0x140;
+    const BTN_TOOL_RUBBER: u16 = 0x141;
+    const PEN_PRESSURE_MAX: f32 = 2047.0;
+    const TOUCH_PRESSURE_MAX: f32 = 2047.0;
 
     /// 触摸屏两条轴能取的最大值。触摸报的是屏幕上的比例，所以量程只决定精度：
     /// 这个量程在 5120 宽的屏上一个单位是 0.16 个像素。
@@ -195,10 +223,21 @@ mod uinput {
     /// 声明一条绝对轴以及它的范围：合成器就是按这个范围把轴上的值解算成
     /// 全局位置的，范围不对落点就整体偏。
     fn set_abs(fd: i32, axis: u16, maximum: i32, resolution: i32) -> Result<()> {
+        set_abs_range(fd, axis, 0, maximum, resolution)
+    }
+
+    fn set_abs_range(
+        fd: i32,
+        axis: u16,
+        minimum: i32,
+        maximum: i32,
+        resolution: i32,
+    ) -> Result<()> {
         set(fd, UI_SET_ABSBIT, axis.into())?;
         let setup = UinputAbsSetup {
             code: axis,
             absinfo: InputAbsInfo {
+                minimum,
                 maximum,
                 resolution,
                 ..Default::default()
@@ -415,6 +454,7 @@ mod uinput {
                 set_abs(fd, ABS_MT_TRACKING_ID, TRACKING_MAX, 0)?;
                 // 接触椭圆的长轴，按 evdev 的定义是直径，量程和位置轴一样。
                 set_abs(fd, ABS_MT_TOUCH_MAJOR, TOUCH_RANGE as i32, 0)?;
+                set_abs(fd, ABS_MT_PRESSURE, TOUCH_PRESSURE_MAX as i32, 0)?;
                 set(fd, UI_SET_PROPBIT, INPUT_PROP_DIRECT.into())
             })
             .context("创建虚拟触摸屏失败")?;
@@ -449,6 +489,159 @@ mod uinput {
             let frames = self.contacts.lift_all();
             self.write(&frames)
         }
+    }
+
+    /// 一块虚拟手写笔数位板。压感屏/数位板程序认的是 `BTN_TOOL_PEN` 加
+    /// `ABS_PRESSURE`/`ABS_TILT_*` 这套轴，而不是触摸屏的 `ABS_MT_*`；所以手写笔
+    /// 单独一台设备，触摸屏保持原样。
+    pub(crate) struct Tablet {
+        device: Device,
+        state: TabletState,
+    }
+
+    impl Tablet {
+        pub(crate) fn create() -> Result<Self> {
+            let device = Device::create("OpenUUYC virtual pen tablet", |fd| {
+                set(fd, UI_SET_EVBIT, EV_KEY.into())?;
+                for code in [
+                    BTN_TOOL_PEN,
+                    BTN_TOOL_RUBBER,
+                    BTN_TOUCH,
+                    BTN_STYLUS,
+                    BTN_STYLUS2,
+                ] {
+                    set(fd, UI_SET_KEYBIT, code.into())?;
+                }
+                set(fd, UI_SET_EVBIT, EV_ABS.into())?;
+                for axis in [ABS_X, ABS_Y] {
+                    set_abs(fd, axis, TOUCH_RANGE as i32, TOUCH_RESOLUTION)?;
+                }
+                set_abs_range(fd, ABS_PRESSURE, 0, PEN_PRESSURE_MAX as i32, 0)?;
+                set_abs_range(fd, ABS_TILT_X, -90, 90, 0)?;
+                set_abs_range(fd, ABS_TILT_Y, -90, 90, 0)?;
+                set_abs_range(fd, ABS_TWIST, 0, 359, 0)?;
+                // 悬停时离表面 1，接触时为 0；libinput 靠邻近与接触标志区分悬停和落笔。
+                set_abs_range(fd, ABS_DISTANCE, 0, 1, 0)
+            })
+            .context("创建虚拟手写笔数位板失败")?;
+            Ok(Self {
+                device,
+                state: TabletState::default(),
+            })
+        }
+
+        pub(crate) fn update(&mut self, kind: u8, pen: &Pen, rotation: Rotation) -> Result<()> {
+            let mut next = self.state.clone();
+            let frames = next.advance(kind, pen, rotation);
+            self.write(&frames)?;
+            self.state = next;
+            Ok(())
+        }
+
+        pub(crate) fn write(&self, frames: &[Frame]) -> Result<()> {
+            for frame in frames {
+                self.device.send(frame)?;
+            }
+            Ok(())
+        }
+
+        pub(crate) fn release(&mut self) -> Result<()> {
+            let frames = self.state.lift_all();
+            self.write(&frames)
+        }
+    }
+
+    /// 数位板已经发出的状态；和 [`Contacts`] 一样可以脱离 `/dev/uinput` 单测。
+    #[derive(Clone, Default)]
+    struct TabletState {
+        /// `None` 表示不在邻近范围；`Some(true)` 是橡皮擦。
+        tool: Option<bool>,
+        contact: bool,
+        barrel: bool,
+        secondary: bool,
+    }
+
+    impl TabletState {
+        fn advance(&mut self, kind: u8, pen: &Pen, rotation: Rotation) -> Vec<Frame> {
+            let mut frames = Vec::new();
+            if kind >= 3 {
+                frames.extend(self.lift_all());
+                return frames;
+            }
+            if kind == 1 {
+                frames.extend(self.lift_all());
+            } else if self.tool.is_some_and(|tool| tool != pen.eraser) {
+                frames.extend(self.lift_all());
+            }
+            let mut frame = Frame::new();
+            if self.tool.is_none() {
+                self.tool = Some(pen.eraser);
+                frame.push((
+                    EV_KEY,
+                    if pen.eraser {
+                        BTN_TOOL_RUBBER
+                    } else {
+                        BTN_TOOL_PEN
+                    },
+                    1,
+                ));
+            }
+            let (x, y) = position_pen(pen, rotation);
+            frame.push((EV_ABS, ABS_X, x));
+            frame.push((EV_ABS, ABS_Y, y));
+            frame.push((
+                EV_ABS,
+                ABS_PRESSURE,
+                if pen.contact {
+                    (pen.pressure.clamp(0.0, 1.0) * PEN_PRESSURE_MAX).round() as i32
+                } else {
+                    0
+                },
+            ));
+            frame.push((EV_ABS, ABS_TILT_X, pen.tilt_x.round().clamp(-90.0, 90.0) as i32));
+            frame.push((EV_ABS, ABS_TILT_Y, pen.tilt_y.round().clamp(-90.0, 90.0) as i32));
+            frame.push((EV_ABS, ABS_TWIST, pen.rotation.round().clamp(0.0, 359.0) as i32));
+            frame.push((EV_ABS, ABS_DISTANCE, i32::from(!pen.contact)));
+            if self.contact != pen.contact {
+                self.contact = pen.contact;
+                frame.push((EV_KEY, BTN_TOUCH, i32::from(pen.contact)));
+            }
+            if self.barrel != pen.barrel {
+                self.barrel = pen.barrel;
+                frame.push((EV_KEY, BTN_STYLUS, i32::from(pen.barrel)));
+            }
+            if self.secondary != pen.secondary {
+                self.secondary = pen.secondary;
+                frame.push((EV_KEY, BTN_STYLUS2, i32::from(pen.secondary)));
+            }
+            frames.push(frame);
+            frames
+        }
+
+        fn lift_all(&mut self) -> Vec<Frame> {
+            let Some(tool) = self.tool.take() else {
+                return Vec::new();
+            };
+            let mut frame = Frame::new();
+            frame.push((EV_KEY, BTN_TOUCH, 0));
+            frame.push((EV_KEY, BTN_STYLUS, 0));
+            frame.push((EV_KEY, BTN_STYLUS2, 0));
+            frame.push((EV_ABS, ABS_PRESSURE, 0));
+            frame.push((
+                EV_KEY,
+                if tool { BTN_TOOL_RUBBER } else { BTN_TOOL_PEN },
+                0,
+            ));
+            self.contact = false;
+            self.barrel = false;
+            self.secondary = false;
+            vec![frame]
+        }
+    }
+
+    fn position_pen(pen: &Pen, rotation: Rotation) -> (i32, i32) {
+        let (x, y) = panel(rotation, pen.x.clamp(0.0, 1.0), pen.y.clamp(0.0, 1.0));
+        (touch_value(x), touch_value(y))
     }
 
     /// 触摸屏上的触点：控制器给的 id 占着哪个槽位、按没按着。
@@ -557,6 +750,11 @@ mod uinput {
                 frame.push((EV_ABS, ABS_MT_POSITION_X, x));
                 frame.push((EV_ABS, ABS_MT_POSITION_Y, y));
                 frame.push((EV_ABS, ABS_MT_TOUCH_MAJOR, touch_value(2.0 * point.radius)));
+                frame.push((
+                    EV_ABS,
+                    ABS_MT_PRESSURE,
+                    (point.pressure.clamp(0.0, 1.0) * TOUCH_PRESSURE_MAX).round() as i32,
+                ));
             }
             // 第一个触点的单点坐标。实体触摸屏也会报，libinput 的单点回退路径读它。
             if let Some(point) = points.first() {
@@ -653,6 +851,7 @@ mod uinput {
                 x,
                 y,
                 radius: 0.02,
+                pressure: 0.5,
             }
         }
 
@@ -870,6 +1069,62 @@ mod uinput {
             assert!(frames[0].contains(&(EV_KEY, BTN_TOUCH, 0)));
             assert!(contacts.active.is_empty());
             assert!(contacts.step(3, &[], Rotation::Normal).unwrap().is_empty());
+        }
+
+        fn pen(eraser: bool, contact: bool, x: f32, y: f32, pressure: f32) -> Pen {
+            Pen {
+                eraser,
+                contact,
+                x,
+                y,
+                pressure,
+                tilt_x: -30.0,
+                tilt_y: 45.0,
+                rotation: 270.0,
+                barrel: true,
+                secondary: false,
+            }
+        }
+
+        #[test]
+        fn a_pen_enters_reports_pressure_and_leaves_cleanly() {
+            let mut tablet = TabletState::default();
+            let frames = tablet.advance(1, &pen(false, true, 0.25, 0.75, 0.5), Rotation::Normal);
+            assert_eq!(frames.len(), 1);
+            let frame = &frames[0];
+            assert!(frame.contains(&(EV_KEY, BTN_TOOL_PEN, 1)));
+            assert!(frame.contains(&(EV_KEY, BTN_TOUCH, 1)));
+            assert!(frame.contains(&(EV_KEY, BTN_STYLUS, 1)));
+            assert!(frame.contains(&(EV_ABS, ABS_PRESSURE, 1024)));
+            assert!(frame.contains(&(EV_ABS, ABS_TILT_X, -30)));
+            assert!(frame.contains(&(EV_ABS, ABS_TILT_Y, 45)));
+            assert!(frame.contains(&(EV_ABS, ABS_TWIST, 270)));
+            assert!(frame.contains(&(EV_ABS, ABS_DISTANCE, 0)));
+
+            let frames = tablet.advance(2, &pen(false, false, 0.25, 0.75, 0.5), Rotation::Normal);
+            let frame = &frames[0];
+            assert!(frame.contains(&(EV_KEY, BTN_TOUCH, 0)));
+            assert!(frame.contains(&(EV_ABS, ABS_PRESSURE, 0)));
+            assert!(frame.contains(&(EV_ABS, ABS_DISTANCE, 1)));
+            assert!(!frame.contains(&(EV_KEY, BTN_TOOL_PEN, 0)));
+
+            let frames = tablet.advance(3, &pen(false, false, 0.25, 0.75, 0.0), Rotation::Normal);
+            assert_eq!(frames.len(), 1);
+            assert!(frames[0].contains(&(EV_KEY, BTN_TOOL_PEN, 0)));
+            assert!(frames[0].contains(&(EV_KEY, BTN_STYLUS, 0)));
+            assert!(tablet.advance(3, &pen(false, false, 0.0, 0.0, 0.0), Rotation::Normal).is_empty());
+        }
+
+        #[test]
+        fn an_eraser_switches_tools_in_separate_frames() {
+            let mut tablet = TabletState::default();
+            tablet.advance(1, &pen(false, true, 0.5, 0.5, 0.5), Rotation::Normal);
+            let frames = tablet.advance(2, &pen(true, true, 0.5, 0.5, 0.5), Rotation::Normal);
+            assert_eq!(frames.len(), 2);
+            assert!(frames[0].contains(&(EV_KEY, BTN_TOOL_PEN, 0)));
+            assert!(frames[0].contains(&(EV_KEY, BTN_TOUCH, 0)));
+            assert!(frames[1].contains(&(EV_KEY, BTN_TOOL_RUBBER, 1)));
+            assert!(frames[1].contains(&(EV_KEY, BTN_TOUCH, 1)));
         }
 
         /// Where a screen position lands on an untransformed panel: on an output
@@ -1283,6 +1538,9 @@ pub(crate) struct Injector {
     absolute: Option<Absolute>,
     /// 多点触摸屏，拿不到就没有：触摸退回单指模拟。
     touchscreen: Option<uinput::Touchscreen>,
+    /// 手写笔数位板，和触摸屏一样只在 Wayland + uinput 下建；拿不到时手写笔
+    /// 退回普通指针。
+    tablet: Option<uinput::Tablet>,
     /// X11 矩形 → Hyprland 逻辑矩形的映射（按显示器名对齐）。
     screen_maps: Vec<(String, (i32, i32, i32, i32), (i32, i32, i32, i32))>,
 }
@@ -1350,6 +1608,20 @@ impl Injector {
         } else {
             None
         };
+        let tablet = if uinput.is_some() {
+            match uinput::Tablet::create() {
+                Ok(tablet) => {
+                    tracing::info!("虚拟手写笔数位板已就绪，控制器用笔时由合成器派发压感与倾斜");
+                    Some(tablet)
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "没有虚拟手写笔数位板，手写笔退回指针模拟");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let screen_maps = if uinput.is_some() && hyprland() {
             let maps = screen_rect_maps();
             if maps.is_empty() {
@@ -1369,6 +1641,7 @@ impl Injector {
             uinput,
             absolute,
             touchscreen,
+            tablet,
             screen_maps,
         })
     }
@@ -1413,6 +1686,38 @@ impl Injector {
         if let Err(error) = &result {
             tracing::warn!(%error, "虚拟触摸屏写入失败，停用它，触摸退回单指模拟");
             self.touchscreen = None;
+        }
+        result
+    }
+
+    pub fn has_tablet(&self) -> bool {
+        self.tablet.is_some()
+    }
+
+    /// 把手写笔状态交给虚拟数位板。返回 false 表示数位板不可用（见
+    /// `has_tablet`），调用方退回指针模拟。
+    pub fn pen(&mut self, kind: u8, pen: &Pen, rotation: Rotation) -> Result<bool> {
+        let Some(tablet) = self.tablet.as_mut() else {
+            return Ok(false);
+        };
+        let written = tablet.update(kind, pen, rotation);
+        self.keep_tablet(written)?;
+        Ok(true)
+    }
+
+    /// 抬起手写笔、退出邻近范围。会话结束、换屏、取消时调用。
+    pub fn release_pen(&mut self) -> Result<()> {
+        let Some(tablet) = self.tablet.as_mut() else {
+            return Ok(());
+        };
+        let released = tablet.release();
+        self.keep_tablet(released)
+    }
+
+    fn keep_tablet(&mut self, result: Result<()>) -> Result<()> {
+        if let Err(error) = &result {
+            tracing::warn!(%error, "虚拟手写笔数位板写入失败，停用它，手写笔退回指针模拟");
+            self.tablet = None;
         }
         result
     }
@@ -1987,6 +2292,7 @@ mod session_tests {
             x: 0.999,
             y: 0.999,
             radius: 0.01,
+            pressure: 0.5,
         };
         let rotation = crate::platform::Rotation::Normal;
         if !injector.touch(2, &[point], rotation).unwrap() {
@@ -1997,4 +2303,3 @@ mod session_tests {
         injector.flush().unwrap();
     }
 }
-

@@ -78,6 +78,24 @@ impl StreamControlHandle {
         self.mouse().touch(owner, phase, id, pressure, spot, native)
     }
 
+    /// Forwards one stylus report on `spot`'s screen. Like native touch it is
+    /// reserved for an OpenUUYC host that advertised pen injection; otherwise
+    /// the caller falls back to the touch path.
+    pub(crate) fn pen(
+        &self,
+        owner: u64,
+        phase: crate::features::remote_input::Phase,
+        report: crate::features::remote_input::pen::Report,
+        spot: Option<crate::features::remote_input::Spot>,
+    ) -> bool {
+        let native = spot.is_some_and(|(screen, ..)| {
+            let s = lock(&self.shared);
+            s.current_screen_id == screen
+                && s.capability.as_ref().is_some_and(|c| c.openuuyc_stylus)
+        });
+        self.mouse().pen(owner, phase, report, spot, native)
+    }
+
     #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn take_mouse_restore_point(&self, track: i32) -> Option<[f64; 2]> {
         let mut s = lock(&self.shared);

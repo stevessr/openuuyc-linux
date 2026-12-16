@@ -50,6 +50,7 @@ pub(crate) struct Engine {
     mouse_route: Option<MouseRoute>,
     mouse_mode: MouseMode,
     touch: system::Touch,
+    pen: system::Pen,
     geometry: Geometry,
     desktop: system::Desktop,
     last_heartbeat: Instant,
@@ -89,6 +90,7 @@ impl Engine {
             mouse_route: None,
             mouse_mode: MouseMode::Absolute,
             touch: Default::default(),
+            pen: Default::default(),
             geometry: Default::default(),
             desktop: system::Desktop::new()?,
             last_heartbeat: now,
@@ -634,6 +636,10 @@ impl Engine {
                 let r = self.geometry.screen(None)?.rect()?;
                 self.touch.update(kind, &points, native_rect(r))?;
             }
+            Event::Pen(state) => {
+                let r = self.geometry.screen(None)?.rect()?;
+                self.pen.update(&state, native_rect(r))?;
+            }
         }
         Ok(())
     }
@@ -672,6 +678,9 @@ impl Engine {
             self.mouse_route = None;
         }
         if let Err(e) = self.touch.cancel() {
+            failure = Some(e);
+        }
+        if let Err(e) = self.pen.cancel() {
             failure = Some(e);
         }
         self.interruptible = false;

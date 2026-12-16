@@ -242,10 +242,12 @@ EDITABLE 的控件按非输入框处理；KWin 的属性由 Plasma 虚拟键盘�
 ### 触摸映射（niri）
 
 niri 没有按设备配置输入（`input { touch "NAME" ... }` 会被 `niri validate`
-拒绝），`input.touch.map-to-output` 对全部触摸设备同时生效，未配置时映射到
-第一块输出。被控端在每一串触摸开始时把目标输出与当前映射对齐：不一致时写
-一份包含用户原配置的临时配置（保留 touch 的 `off` 与 `calibration-matrix`），
-只覆盖 `map-to-output`，校验后用 `niri msg action load-config-file` 加载；
+拒绝），`input.touch.map-to-output` 与 `input.tablet.map-to-output` 对同类设备
+同时生效，未配置时映射到第一块输出。被控端在每一串触摸或手写笔开始时把目标
+输出与当前映射对齐：不一致时写一份包含用户原配置的临时配置（保留 touch 的
+`off` 与 `calibration-matrix`，tablet 的 `off`、`left-handed` 与
+`calibration-matrix`），只覆盖两类设备的 `map-to-output`，校验后用
+`niri msg action load-config-file` 加载；
 会话释放时恢复原配置，进程异常退出由看门狗恢复。窗口级源先切到可见工作区，
 再按窗口在输出里的实时矩形把触点从窗口比例换算到输出比例，原生多点也能落到
 窗口上。`OPENUUYC_NIRI_TOUCH_REMAP=0`（旧名 `OPENUUYC_NIRI_TEMP_TOUCH_MAP=0`）

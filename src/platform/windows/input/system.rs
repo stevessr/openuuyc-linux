@@ -1,10 +1,18 @@
 //! Thread-affine Windows input operations. Ownership lives in the input engine.
-use anyhow::{Result, ensure};
-use std::time::{Duration, Instant};
+use anyhow::{Context, Result, ensure};
+use std::{
+    collections::HashMap,
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
+};
 use windows::Win32::{
     Foundation::{HANDLE, POINT, RECT},
     System::{StationsAndDesktops::*, Threading::GetCurrentThreadId},
     UI::{
+        Controls::{
+            CreateSyntheticPointerDevice, DestroySyntheticPointerDevice, POINTER_FEEDBACK_DEFAULT,
+            POINTER_TYPE_INFO, POINTER_TYPE_INFO_0,
+        },
         Input::{KeyboardAndMouse::*, Pointer::*},
         WindowsAndMessaging::*,
     },
@@ -24,6 +32,99 @@ pub(crate) fn touch_message(extra: usize) -> bool {
 /// The message being dispatched is one [`touch_message`] describes.
 pub(crate) fn touch_promoted() -> bool {
     touch_message(unsafe { GetMessageExtraInfo().0 as usize })
+}
+
+/// Last observed state of each pen pointer id. Winit folds `WM_POINTER` pen
+/// contacts into `WindowEvent::Touch` with pressure only; the window message
+/// hook records the tool, tilt, rotation and barrel state here so the viewer
+/// can forward the same contact as a pen instead of a finger.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PenSample {
+    pub in_range: bool,
+    pub contact: bool,
+    pub pressure: u32,
+    pub rotation: u32,
+    pub tilt_x: i32,
+    pub tilt_y: i32,
+    pub eraser: bool,
+    pub barrel: bool,
+    pub secondary: bool,
+}
+
+struct PenEntry {
+    sample: PenSample,
+    at: Instant,
+}
+
+fn pen_entries() -> &'static Mutex<HashMap<u32, PenEntry>> {
+    static PENS: OnceLock<Mutex<HashMap<u32, PenEntry>>> = OnceLock::new();
+    PENS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Observe a window message before winit turns it into a `WindowEvent`.
+pub(crate) fn observe_pointer_message(msg: &MSG) {
+    if !matches!(msg.message, WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP) {
+        return;
+    }
+    let id = (msg.wParam.0 & 0xffff) as u32;
+    let mut pointer_type = Default::default();
+    if unsafe { GetPointerType(id, &mut pointer_type) }.is_err() || pointer_type != PT_PEN {
+        return;
+    }
+    let mut info = POINTER_PEN_INFO::default();
+    if unsafe { GetPointerPenInfo(id, &mut info) }.is_err() {
+        if let Ok(mut map) = pen_entries().lock() {
+            map.remove(&id);
+        }
+        return;
+    }
+    let flags = info.pointerInfo.pointerFlags.0;
+    let sample = PenSample {
+        in_range: flags & POINTER_FLAG_INRANGE.0 != 0,
+        contact: flags & POINTER_FLAG_INCONTACT.0 != 0,
+        pressure: if info.penMask & PEN_MASK_PRESSURE != 0 {
+            info.pressure
+        } else {
+            0
+        },
+        rotation: if info.penMask & PEN_MASK_ROTATION != 0 {
+            info.rotation
+        } else {
+            0
+        },
+        tilt_x: if info.penMask & PEN_MASK_TILT_X != 0 {
+            info.tiltX
+        } else {
+            0
+        },
+        tilt_y: if info.penMask & PEN_MASK_TILT_Y != 0 {
+            info.tiltY
+        } else {
+            0
+        },
+        eraser: info.penFlags & (PEN_FLAG_ERASER | PEN_FLAG_INVERTED) != 0,
+        barrel: info.penFlags & PEN_FLAG_BARREL != 0,
+        secondary: flags & POINTER_FLAG_SECONDBUTTON.0 != 0,
+    };
+    if let Ok(mut map) = pen_entries().lock() {
+        map.insert(id, PenEntry { sample, at: Instant::now() });
+    }
+}
+
+pub(crate) fn pen_sample(id: u32) -> Option<PenSample> {
+    let mut map = pen_entries().lock().ok()?;
+    let entry = map.get(&id)?;
+    if entry.at.elapsed() > Duration::from_secs(2) {
+        map.remove(&id);
+        return None;
+    }
+    Some(entry.sample)
+}
+
+pub(crate) fn clear_pen_sample(id: u32) {
+    if let Ok(mut map) = pen_entries().lock() {
+        map.remove(&id);
+    }
 }
 
 pub(crate) fn send(items: &[INPUT]) -> Result<()> {
@@ -425,5 +526,145 @@ impl Touch {
 impl Drop for Touch {
     fn drop(&mut self) {
         let _ = self.cancel();
+    }
+}
+
+/// 合成数位笔注入。Windows 的笔走 `InjectSyntheticPointerInput(PT_PEN)`，
+/// 和触摸注入（`InjectTouchInput`）是两套 API：只有前者能让画图程序看到
+/// 压力、倾斜、橡皮擦和笔侧键。
+pub(crate) struct Pen {
+    device: Option<windows::Win32::UI::Controls::HSYNTHETICPOINTERDEVICE>,
+    active: bool,
+    contact: bool,
+    barrel: bool,
+    last: POINTER_PEN_INFO,
+}
+impl Default for Pen {
+    fn default() -> Self {
+        Self {
+            device: None,
+            active: false,
+            contact: false,
+            barrel: false,
+            last: POINTER_PEN_INFO::default(),
+        }
+    }
+}
+impl Pen {
+    fn inject(&mut self, info: POINTER_PEN_INFO) -> Result<()> {
+        if self.device.is_none() {
+            let device = unsafe {
+                CreateSyntheticPointerDevice(PT_PEN, 1, POINTER_FEEDBACK_DEFAULT)
+            }
+            .context("创建合成手写笔设备失败")?;
+            self.device = Some(device);
+        }
+        let item = POINTER_TYPE_INFO {
+            r#type: PT_PEN,
+            Anonymous: POINTER_TYPE_INFO_0 { penInfo: info },
+        };
+        unsafe {
+            InjectSyntheticPointerInput(
+                self.device.expect("created above"),
+                std::slice::from_ref(&item),
+            )
+        }
+        .context("注入手写笔输入失败")
+    }
+
+    fn info(
+        &self,
+        flags: POINTER_FLAGS,
+        state: &crate::features::host::input::wire::PenState,
+        rect: RECT,
+    ) -> POINTER_PEN_INFO {
+        let mut info = POINTER_PEN_INFO::default();
+        info.pointerInfo.pointerType = PT_PEN;
+        info.pointerInfo.pointerId = 1;
+        info.pointerInfo.pointerFlags = flags;
+        let x = (rect.left
+            + ((rect.right - rect.left) as f32 * state.x as f32).round() as i32)
+            .clamp(rect.left, rect.right - 1);
+        let y = (rect.top
+            + ((rect.bottom - rect.top) as f32 * state.y as f32).round() as i32)
+            .clamp(rect.top, rect.bottom - 1);
+        info.pointerInfo.ptPixelLocation = POINT { x, y };
+        info.penMask = PEN_MASK_PRESSURE | PEN_MASK_TILT_X | PEN_MASK_TILT_Y | PEN_MASK_ROTATION;
+        info.penFlags = if state.tool == crate::features::host::input::wire::PEN_TOOL_ERASER {
+            PEN_FLAG_INVERTED | PEN_FLAG_ERASER
+        } else if state.buttons != 0 {
+            PEN_FLAG_BARREL
+        } else {
+            PEN_FLAG_NONE
+        };
+        info.pressure = if state.contact {
+            (state.pressure.clamp(0.0, 1.0) as f32 * 1024.0).round() as u32
+        } else {
+            0
+        };
+        info.rotation = state.rotation.rem_euclid(360.0).round() as u32 % 360;
+        info.tiltX = state.tilt_x.round().clamp(-90.0, 90.0) as i32;
+        info.tiltY = state.tilt_y.round().clamp(-90.0, 90.0) as i32;
+        info
+    }
+
+    pub fn update(
+        &mut self,
+        state: &crate::features::host::input::wire::PenState,
+        rect: RECT,
+    ) -> Result<()> {
+        if state.kind >= 3 {
+            return self.cancel();
+        }
+        if state.kind == 1 && self.active {
+            let _ = self.cancel();
+        }
+        let entering = !self.active;
+        let touching = state.contact;
+        let mut flags = POINTER_FLAG_INRANGE;
+        if touching {
+            flags |= POINTER_FLAG_INCONTACT;
+        }
+        if (entering && touching) || (touching && !self.contact) {
+            flags |= POINTER_FLAG_DOWN;
+        } else if !touching && self.contact {
+            flags |= POINTER_FLAG_UP;
+        } else {
+            flags |= POINTER_FLAG_UPDATE;
+        }
+        let info = self.info(flags, state, rect);
+        if let Err(error) = self.inject(info) {
+            let _ = self.cancel();
+            return Err(error);
+        }
+        self.last = info;
+        self.active = true;
+        self.contact = touching;
+        self.barrel = state.buttons != 0;
+        Ok(())
+    }
+
+    pub fn cancel(&mut self) -> Result<()> {
+        if !self.active {
+            return Ok(());
+        }
+        let mut info = self.last;
+        info.pointerInfo.pointerFlags = POINTER_FLAG_UP;
+        info.pressure = 0;
+        let result = self.inject(info);
+        if result.is_ok() {
+            self.active = false;
+            self.contact = false;
+            self.barrel = false;
+        }
+        result
+    }
+}
+impl Drop for Pen {
+    fn drop(&mut self) {
+        let _ = self.cancel();
+        if let Some(device) = self.device.take() {
+            unsafe { DestroySyntheticPointerDevice(device) };
+        }
     }
 }

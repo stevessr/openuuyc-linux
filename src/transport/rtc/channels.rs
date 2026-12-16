@@ -522,6 +522,7 @@ pub(super) async fn send_remote_input(
                 | InputEvent::Correction { .. } => "movement",
                 InputEvent::Wheel { .. } => "wheel",
                 InputEvent::Touch { .. } => "touch",
+                InputEvent::Pen(_) => "pen",
                 InputEvent::Heartbeat => "keyboard_heartbeat",
                 InputEvent::Gamepad(_) => "gamepad",
             };

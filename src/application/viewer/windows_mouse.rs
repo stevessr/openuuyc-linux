@@ -348,6 +348,7 @@ impl RawRouter {
             return false;
         }
         let msg = unsafe { &*pointer.cast::<MSG>() };
+        crate::platform::windows::input::system::observe_pointer_message(msg);
         if msg.message == WM_MOUSEMOVE || host_button_flags(msg).is_some() {
             self.host_message(msg);
             return false;
@@ -753,7 +754,30 @@ impl WindowMouse {
             && unsafe { ClientToScreen(HWND(target.hwnd as _), &mut point).as_bool() })
         .then(|| target.position(point, false))
         .flatten();
-        super::touch::forward(control, self.owner, event, spot)
+        let id = u32::try_from(event.id).unwrap_or(u32::MAX);
+        let pen = crate::platform::windows::input::system::pen_sample(id).map(|sample| {
+            use crate::features::host::input::wire::{PEN_TOOL_ERASER, PEN_TOOL_PEN};
+            crate::features::remote_input::pen::Report {
+                in_range: sample.in_range,
+                contact: sample.contact,
+                tool: if sample.eraser {
+                    PEN_TOOL_ERASER
+                } else {
+                    PEN_TOOL_PEN
+                },
+                pressure: f64::from(sample.pressure) / 1024.0,
+                tilt_x: f64::from(sample.tilt_x),
+                tilt_y: f64::from(sample.tilt_y),
+                rotation: f64::from(sample.rotation),
+                buttons: (if sample.barrel { 1 } else { 0 })
+                    | (if sample.secondary { 2 } else { 0 }),
+            }
+        });
+        let consumed = super::touch::forward(control, self.owner, event, spot, pen);
+        if pen.is_some_and(|sample| !sample.in_range) {
+            crate::platform::windows::input::system::clear_pen_sample(id);
+        }
+        consumed
     }
 
     fn release_capture(&mut self, window: &Window) -> bool {

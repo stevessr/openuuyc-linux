@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
-use crate::features::host::input::wire::Point;
+use crate::features::host::input::wire::{PenState, Point};
 use crate::protocol::gamepad::{GamepadEvent, GamepadState, GamepadVibration, MAX_GAMEPADS};
 use crate::protocol::keyboard::KeyboardKey;
 use anyhow::{Result, bail};
@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
 pub(crate) mod polling;
+pub(crate) mod pen;
 mod recovery;
 pub(crate) mod touch;
 pub(crate) use recovery::{InputRecovery, InputWork};
@@ -110,6 +111,9 @@ pub(crate) enum InputEvent {
         kind: u8,
         points: Vec<Point>,
     },
+    /// Native pen snapshot. Carries tool, contact and tilt state the touch
+    /// frame cannot express; only sent to hosts advertising `openuuyc_stylus`.
+    Pen(PenState),
     Heartbeat,
 }
 
@@ -130,6 +134,7 @@ impl InputEvent {
                 | Self::AssistButton { .. }
                 | Self::Gamepad(_)
                 | Self::Touch { .. }
+                | Self::Pen(_)
         )
     }
     pub fn send_timeout(&self) -> std::time::Duration {
@@ -153,6 +158,7 @@ impl InputEvent {
                 | Self::AssistButton { down: false, .. }
                 | Self::Touch { kind: 3 | 4, .. }
         ) || matches!(self, Self::Gamepad(event) if event.release())
+            || matches!(self, Self::Pen(state) if state.kind == 3 || state.kind == 4)
     }
     pub(crate) fn encode(&self) -> Vec<u8> {
         // The host dispatches on the first byte: '{' opens the JSON dialect,
@@ -161,6 +167,11 @@ impl InputEvent {
         if let Self::Touch { kind, points } = self {
             return crate::features::stream_control::encode_touch_input(
                 crate::features::host::input::wire::encode_touch(*kind, points),
+            );
+        }
+        if let Self::Pen(state) = self {
+            return crate::features::stream_control::encode_touch_input(
+                crate::features::host::input::wire::encode_pen(state),
             );
         }
         let value = match *self {
@@ -188,6 +199,7 @@ impl InputEvent {
             Self::Gamepad(event) => event.json(),
             Self::Heartbeat => serde_json::json!({"heartbeat":"kbd_heartbeat"}),
             Self::Touch { .. } => unreachable!("touch encodes above"),
+            Self::Pen(_) => unreachable!("pen encodes above"),
         };
         serde_json::to_vec(&value).expect("finite mouse events serialize")
     }
@@ -263,6 +275,7 @@ struct State {
     view_only: bool,
     queue: VecDeque<InputEvent>,
     touch: touch::Forwarder,
+    pen: pen::Forwarder,
     in_flight: bool,
     in_flight_assist: Option<u64>,
     epoch: u64,
@@ -812,6 +825,7 @@ impl RemoteInput {
             s.keys.clear();
             // Transport is gone; the host's own engine release lifts touches.
             s.touch.clear();
+            s.pen.clear();
             s.keyboard_generation = s.keyboard_generation.wrapping_add(1);
             s.queue.clear();
             s.in_flight = false;
@@ -942,6 +956,9 @@ impl RemoteInput {
         if let Some((kind, points)) = s.touch.clear() {
             s.queue.push_back(InputEvent::Touch { kind, points });
         }
+        if let Some(state) = s.pen.clear() {
+            s.queue.push_back(InputEvent::Pen(state));
+        }
         Self::release_gamepads_locked(s);
         s.owner = None;
     }
@@ -997,6 +1014,9 @@ impl RemoteInput {
             if let Some((kind, points)) = s.touch.clear() {
                 s.queue.push_back(InputEvent::Touch { kind, points });
             }
+            if let Some(state) = s.pen.clear() {
+                s.queue.push_back(InputEvent::Pen(state));
+            }
             if !s.gamepads.is_empty()
                 || !s.confirmed_gamepads.is_empty()
                 || !s.gamepad_feedback.is_empty()
@@ -1005,6 +1025,54 @@ impl RemoteInput {
             }
         } else {
             Self::release_locked(s);
+        }
+        true
+    }
+
+    /// Forwards one stylus report. Native pen messages are only sent to a
+    /// host that advertised `openuuyc_stylus`; false leaves the event for the
+    /// touch fallback or the local UI.
+    pub fn pen(
+        &self,
+        owner: u64,
+        phase: Phase,
+        report: pen::Report,
+        spot: Option<Spot>,
+        native: bool,
+    ) -> bool {
+        let mut s = self.lock();
+        let mut next = s.pen.clone();
+        let mut step = next.step(phase, report, spot, native);
+        if step == pen::Step::Local {
+            return false;
+        }
+        let release = matches!(&step, pen::Step::Frame(state) if state.kind == 3 || state.kind == 4);
+        if s.owner != Some(owner) {
+            if release || !Self::claim(&mut s, owner) {
+                return false;
+            }
+            next = s.pen.clone();
+            step = next.step(phase, report, spot, native);
+        } else if !release && !Self::claim(&mut s, owner) {
+            return false;
+        }
+        s.pen = next;
+        match step {
+            pen::Step::Local | pen::Step::Held => {}
+            pen::Step::Frame(state) => {
+                if state.kind == 2
+                    && let Some(InputEvent::Pen(old)) = s.queue.back_mut()
+                    && old.kind == 2
+                {
+                    *old = state;
+                } else if state.kind == 3 || state.kind == 4 {
+                    s.queue.push_back(InputEvent::Pen(state));
+                } else {
+                    Self::push(&mut s, InputEvent::Pen(state));
+                }
+                drop(s);
+                self.wake.notify_one();
+            }
         }
         true
     }
@@ -1519,6 +1587,12 @@ impl RemoteInput {
                     // Full snapshots: the newest frame alone decides the
                     // contact set; an intermediate one is redundant.
                     *points = next_points.clone();
+                }
+                (
+                    InputEvent::Pen(state),
+                    Some(InputEvent::Pen(next_state)),
+                ) if state.kind == 2 && next_state.kind == 2 => {
+                    *state = next_state.clone();
                 }
                 (
                     InputEvent::Gamepad(GamepadEvent::Update { index, state }),
@@ -2566,6 +2640,113 @@ mod touch_tests {
         assert!(!touch(&input, 1, Phase::Start, 4, None));
         assert!(!touch(&input, 1, Phase::Move, 4, Some((0.5, 0.5))));
         assert_eq!(input.lock().queue.len(), 0);
+    }
+
+    fn pen_report(contact: bool) -> pen::Report {
+        pen::Report {
+            in_range: true,
+            contact,
+            tool: 0,
+            pressure: if contact { 0.5 } else { 0.0 },
+            tilt_x: -20.0,
+            tilt_y: 15.0,
+            rotation: 90.0,
+            buttons: 1,
+        }
+    }
+
+    fn decode_pen(bytes: &[u8]) -> PenState {
+        let inner = crate::features::stream_control::publisher::input_event(bytes)
+            .expect("protobuf envelope decodes")
+            .expect("is an input event");
+        match crate::features::host::input::wire::touch(inner.as_slice())
+            .expect("pen frame decodes")
+            .expect("is a pen event")
+        {
+            crate::features::host::input::wire::Event::Pen(state) => state,
+            _ => panic!("expected a pen event"),
+        }
+    }
+
+    #[tokio::test]
+    async fn pen_travels_the_binary_channel_and_releases() {
+        let input = controlling();
+        assert!(input.pen(
+            1,
+            Phase::Start,
+            pen_report(true),
+            Some((0, 0.25, 0.75)),
+            true
+        ));
+        let start = event(&input).await;
+        let state = decode_pen(&start.event.encode());
+        assert_eq!((state.kind, state.contact, state.tool), (1, true, 0));
+        assert!((state.x - 0.25).abs() < 1e-6);
+        assert!((state.tilt_x + 20.0).abs() < 1e-6);
+        assert_eq!(state.buttons, 1);
+        input.complete(&start, Ok(()));
+        // Hover after lifting keeps the tool in range but ends contact.
+        assert!(input.pen(
+            1,
+            Phase::End,
+            pen_report(false),
+            Some((0, 0.25, 0.75)),
+            true
+        ));
+        let hover = event(&input).await;
+        let state = decode_pen(&hover.event.encode());
+        assert_eq!((state.kind, state.contact), (2, false));
+        input.complete(&hover, Ok(()));
+        // The tool leaving range is a release obligation even after control loss.
+        input.enable(MouseMode::View, false).unwrap();
+        let lift = event(&input).await;
+        assert!(lift.event.release());
+        assert_eq!(decode_pen(&lift.event.encode()).kind, 3);
+        // Stale tail events after the flush stay local.
+        assert!(!input.pen(
+            1,
+            Phase::Move,
+            pen_report(false),
+            Some((0, 0.25, 0.75)),
+            true
+        ));
+    }
+
+    #[tokio::test]
+    async fn pen_requires_native_support_and_coalesces_updates() {
+        let input = controlling();
+        assert!(!input.pen(
+            1,
+            Phase::Start,
+            pen_report(true),
+            Some((0, 0.25, 0.75)),
+            false
+        ));
+        assert!(input.pen(
+            1,
+            Phase::Start,
+            pen_report(true),
+            Some((0, 0.25, 0.75)),
+            true
+        ));
+        let start = event(&input).await;
+        input.complete(&start, Ok(()));
+        for step in 0..20 {
+            let mut report = pen_report(true);
+            report.pressure = 0.3 + f64::from(step) * 0.01;
+            assert!(input.pen(
+                1,
+                Phase::Move,
+                report,
+                Some((0, 0.25, 0.75)),
+                true
+            ));
+        }
+        assert_eq!(input.lock().queue.len(), 1);
+        let latest = event(&input).await;
+        let state = decode_pen(&latest.event.encode());
+        assert_eq!(state.kind, 2);
+        assert!((state.pressure - 0.49).abs() < 1e-2);
     }
 }
 

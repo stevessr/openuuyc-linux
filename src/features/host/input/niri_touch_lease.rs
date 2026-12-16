@@ -1,14 +1,14 @@
 //! Explicit opt-in temporary Niri configuration. Original files are never edited.
 //!
-//! Niri has no per-device touch configuration (an `input { touch "NAME" ... }`
-//! block is rejected by `niri validate`), and `input.touch.map-to-output`
-//! applies to every touch device at once. Native multi-touch therefore only
-//! reaches the configured output. When the controller watches another screen,
-//! this lease writes a temporary config that includes the user's real one and
-//! overrides just the touch mapping, loads it, and restores the real config on
-//! release. Everything else in the user's config (touch `off`,
-//! `calibration-matrix`) is copied over so the physical panel keeps its own
-//! behaviour apart from the output it is pointed at.
+//! Niri has no per-device touch configuration and `input.touch.map-to-output` /
+//! `input.tablet.map-to-output` apply to every device of that class at once.
+//! Native touch and pen therefore only reach the configured output. When the
+//! controller watches another screen, this lease writes a temporary config that
+//! includes the user's real one and overrides just the two mappings, loads it,
+//! and restores the real config on release. Everything else in the user's config
+//! (touch `off`, tablet `off`, `left-handed`, `calibration-matrix`) is copied over
+//! so the physical devices keep their own behaviour apart from the output they
+//! are pointed at.
 use anyhow::{Context, Result, ensure};
 use std::{
     path::PathBuf,
@@ -18,21 +18,28 @@ use std::{
 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static OWNER: Mutex<Option<PathBuf>> = Mutex::new(None);
 
-/// 原配置里与触摸有关、但临时配置必须保留的设置。
+/// 原配置里一类输入设备（touch 或 tablet）与映射有关的设置。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct TouchSettings {
+pub(super) struct DeviceSettings {
     pub off: bool,
+    pub left_handed: bool,
     pub calibration: Option<Vec<String>>,
+    pub map_to_output: Option<String>,
 }
 
 pub(super) struct Lease {
     original: PathBuf,
     temporary: PathBuf,
     output: Option<String>,
-    touch: TouchSettings,
+    touch: DeviceSettings,
+    tablet: DeviceSettings,
 }
 impl Lease {
-    pub(super) fn new(original: PathBuf, touch: TouchSettings) -> Result<Self> {
+    pub(super) fn new(
+        original: PathBuf,
+        touch: DeviceSettings,
+        tablet: DeviceSettings,
+    ) -> Result<Self> {
         let mut owner = OWNER
             .lock()
             .map_err(|_| anyhow::anyhow!("触摸映射锁不可用"))?;
@@ -51,6 +58,7 @@ impl Lease {
             temporary,
             output: None,
             touch,
+            tablet,
         })
     }
     pub(super) fn maps_to(&self, output: &str) -> bool {
@@ -66,7 +74,7 @@ impl Lease {
                 .all(|c| c.is_ascii_alphanumeric() || "-_. ".contains(c)),
             "输出名称无效"
         );
-        let source = touch_config(&self.original, output, &self.touch)?;
+        let source = input_config(&self.original, output, &self.touch, &self.tablet)?;
         std::fs::write(&self.temporary, source)?;
         ensure!(
             Command::new("niri")
@@ -96,7 +104,7 @@ impl Lease {
                 .arg(std::process::id().to_string()).arg(&self.temporary).arg(&self.original)
                 .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
         }
-        tracing::info!(%output,"会话临时启用 Niri 原生触摸映射；断开后恢复原配置");
+        tracing::info!(%output,"会话临时启用 Niri 原生触摸/手写笔映射；断开后恢复原配置");
         std::thread::sleep(std::time::Duration::from_millis(80));
         Ok(())
     }
@@ -124,15 +132,35 @@ impl Drop for Lease {
     }
 }
 
-/// 临时配置：包含用户原配置，只把触摸的目标输出换掉；原配置里与触摸有关的
-/// 其他设置原样带过去（niri 合并时整个 `touch` 段被替换，不会自动保留）。
-fn touch_config(original: &std::path::Path, output: &str, touch: &TouchSettings) -> Result<String> {
+/// 临时配置：包含用户原配置，只把触摸和数位板的目标输出换掉；原配置里与这两类
+/// 设备有关的其他设置原样带过去（niri 合并时整个 `touch`/`tablet` 段被替换，不会
+/// 自动保留）。
+fn input_config(
+    original: &std::path::Path,
+    output: &str,
+    touch: &DeviceSettings,
+    tablet: &DeviceSettings,
+) -> Result<String> {
     let original = original.to_str().context("配置路径无效")?;
+    let touch = section(output, touch, false)?;
+    let tablet = section(output, tablet, true)?;
+    Ok(format!(
+        "include {}\ninput {{\n{}{}}}\n",
+        serde_json::to_string(original)?,
+        touch,
+        tablet
+    ))
+}
+
+fn section(output: &str, settings: &DeviceSettings, tablet: bool) -> Result<String> {
     let mut body = String::new();
-    if touch.off {
+    if settings.off {
         body.push_str("off\n");
     }
-    if let Some(calibration) = &touch.calibration {
+    if tablet && settings.left_handed {
+        body.push_str("left-handed\n");
+    }
+    if let Some(calibration) = &settings.calibration {
         ensure!(
             calibration
                 .iter()
@@ -147,13 +175,13 @@ fn touch_config(original: &std::path::Path, output: &str, touch: &TouchSettings)
         "map-to-output {}\n",
         serde_json::to_string(output)?
     ));
-    Ok(format!(
-        "include {}\ninput {{\n    touch {{\n{}    }}\n}}\n",
-        serde_json::to_string(original)?,
-        body.lines()
-            .map(|line| format!("        {line}\n"))
-            .collect::<String>()
-    ))
+    let name = if tablet { "tablet" } else { "touch" };
+    let mut section = format!("    {name} {{\n");
+    for line in body.lines() {
+        section.push_str(&format!("        {line}\n"));
+    }
+    section.push_str("    }\n");
+    Ok(section)
 }
 
 #[cfg(test)]
@@ -161,41 +189,64 @@ mod tests {
     use super::*;
     #[test]
     fn the_temporary_config_keeps_the_other_touch_settings() {
-        let config = touch_config(
+        let config = input_config(
             std::path::Path::new("/home/example/.config/niri/config.kdl"),
             "eDP-1",
-            &TouchSettings {
+            &DeviceSettings {
                 off: false,
-                calibration: Some(vec!["1".into(), "0".into(), "0".into(), "0".into(), "1".into(), "0".into()]),
+                left_handed: false,
+                calibration: Some(vec![
+                    "1".into(),
+                    "0".into(),
+                    "0".into(),
+                    "0".into(),
+                    "1".into(),
+                    "0".into(),
+                ]),
+                map_to_output: None,
             },
+            &DeviceSettings::default(),
         )
         .unwrap();
         assert!(config.contains("include \"/home/example/.config/niri/config.kdl\""));
         assert!(config.contains("calibration-matrix 1 0 0 0 1 0"));
         assert!(config.contains("map-to-output \"eDP-1\""));
         assert!(!config.contains("off"));
+        assert!(config.contains("tablet {\n        map-to-output \"eDP-1\""));
     }
     #[test]
     fn a_disabled_or_malformed_touch_section_is_carried_over_or_refused() {
-        let config = touch_config(
+        let config = input_config(
             std::path::Path::new("/etc/niri.kdl"),
             "HDMI-A-1",
-            &TouchSettings {
+            &DeviceSettings {
                 off: true,
+                left_handed: false,
                 calibration: None,
+                map_to_output: None,
+            },
+            &DeviceSettings {
+                off: false,
+                left_handed: true,
+                calibration: None,
+                map_to_output: None,
             },
         )
         .unwrap();
         assert!(config.contains("off"));
+        assert!(config.contains("left-handed"));
         assert!(config.contains("map-to-output \"HDMI-A-1\""));
         assert!(
-            touch_config(
+            input_config(
                 std::path::Path::new("/etc/niri.kdl"),
                 "DP-1",
-                &TouchSettings {
+                &DeviceSettings {
                     off: false,
+                    left_handed: false,
                     calibration: Some(vec!["1".into(), "x".into()]),
+                    map_to_output: None,
                 },
+                &DeviceSettings::default(),
             )
             .is_err()
         );
