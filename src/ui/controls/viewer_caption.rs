@@ -269,34 +269,34 @@ fn paint_caption_icon(
     color: egui::Color32,
 ) {
     let center = rect.center();
-    let stroke = egui::Stroke::new(theme::ICON_STROKE, color);
+    let stroke = egui::Stroke::new(1.55, color);
     match icon {
         ViewerCaptionIcon::Microphone => {
+            // Material Symbols Rounded `mic`: smooth capsule + semicircular cradle + stem
             painter.rect_stroke(
-                egui::Rect::from_center_size(center + egui::vec2(0.0, -3.0), egui::vec2(6.0, 10.0)),
-                3.0,
+                egui::Rect::from_center_size(
+                    center + egui::vec2(0.0, -3.2),
+                    egui::vec2(5.8, 9.2),
+                ),
+                2.9,
                 stroke,
                 egui::StrokeKind::Inside,
             );
-            painter.line(
-                vec![
-                    center + egui::vec2(-6.0, -2.0),
-                    center + egui::vec2(-6.0, 1.0),
-                    center + egui::vec2(-3.0, 4.0),
-                    center + egui::vec2(3.0, 4.0),
-                    center + egui::vec2(6.0, 1.0),
-                    center + egui::vec2(6.0, -2.0),
-                ],
-                stroke,
-            );
+            let cradle: Vec<egui::Pos2> = (0..=16)
+                .map(|i| {
+                    let a = std::f32::consts::PI * (i as f32 / 16.0);
+                    center + egui::vec2(-5.4 * a.cos(), -1.5 + 5.4 * a.sin())
+                })
+                .collect();
+            painter.add(egui::Shape::line(cradle, stroke));
             painter.line_segment(
-                [center + egui::vec2(0.0, 4.0), center + egui::vec2(0.0, 8.0)],
+                [center + egui::vec2(0.0, 3.9), center + egui::vec2(0.0, 7.2)],
                 stroke,
             );
             painter.line_segment(
                 [
-                    center + egui::vec2(-4.0, 8.0),
-                    center + egui::vec2(4.0, 8.0),
+                    center + egui::vec2(-3.6, 7.2),
+                    center + egui::vec2(3.6, 7.2),
                 ],
                 stroke,
             );
@@ -309,84 +309,48 @@ fn paint_caption_icon(
         ),
         ViewerCaptionIcon::Plugins => crate::plugins::paint_plugin_icon(painter, rect, color),
         ViewerCaptionIcon::OneToOne => {
+            // Material Symbols Rounded `center_focus_strong` / 1:1 frame
             for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-                let corner = center + egui::vec2(x * 7.0, y * 6.0);
+                let corner = center + egui::vec2(x * 6.5, y * 5.8);
                 painter.line(
                     vec![
-                        corner - egui::vec2(x * 4.0, 0.0),
+                        corner - egui::vec2(x * 3.8, 0.0),
                         corner,
-                        corner - egui::vec2(0.0, y * 4.0),
+                        corner - egui::vec2(0.0, y * 3.6),
                     ],
                     stroke,
                 );
             }
-            painter.rect_stroke(
-                egui::Rect::from_center_size(center, egui::vec2(3.0, 3.0)),
-                0.0,
-                stroke,
-                egui::StrokeKind::Inside,
-            );
-        }
-        ViewerCaptionIcon::Fullscreen => {
-            for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-                let outer = center + egui::vec2(x * 6.5, y * 5.5);
-                let inner = center + egui::vec2(x * 2.5, y * 2.0);
-                painter.line_segment([inner, outer], stroke);
-                painter.line(
-                    vec![
-                        outer - egui::vec2(x * 3.5, 0.0),
-                        outer,
-                        outer - egui::vec2(0.0, y * 3.5),
-                    ],
-                    stroke,
-                );
-            }
-        }
-        ViewerCaptionIcon::ExitFullscreen => {
-            for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-                let corner = center + egui::vec2(x * 2.5, y * 2.0);
-                let outer = center + egui::vec2(x * 6.5, y * 5.5);
-                painter.line_segment([outer, corner], stroke);
-                painter.line(
-                    vec![
-                        corner + egui::vec2(x * 3.5, 0.0),
-                        corner,
-                        corner + egui::vec2(0.0, y * 3.5),
-                    ],
-                    stroke,
-                );
-            }
+            painter.circle_filled(center, 2.1, color);
         }
         ViewerCaptionIcon::Mouse => {
-            let body = egui::Rect::from_center_size(center, egui::vec2(11.0, 16.0));
-            painter.rect_stroke(body, 5.0, stroke, egui::StrokeKind::Inside);
-            painter.line_segment(
-                [
-                    center + egui::vec2(0.0, -6.0),
-                    center + egui::vec2(0.0, -2.0),
-                ],
-                stroke,
-            );
-            painter.line_segment(
-                [
-                    center + egui::vec2(-4.5, -1.0),
-                    center + egui::vec2(4.5, -1.0),
-                ],
-                stroke,
+            // Material Symbols Rounded `mouse`: sleek pill silhouette + scroll wheel capsule
+            let body = egui::Rect::from_center_size(center, egui::vec2(11.4, 15.6));
+            painter.rect_stroke(body, 5.7, stroke, egui::StrokeKind::Inside);
+            painter.rect_filled(
+                egui::Rect::from_center_size(center + egui::vec2(0.0, -3.2), egui::vec2(2.0, 4.2)),
+                1.0,
+                color,
             );
         }
         ViewerCaptionIcon::Clipboard => {
-            // 一块带夹子的板子，缩到 12px 也还认得出。
+            // Material Symbols Rounded `assignment` / `content_paste`: rounded board + clip + lines
             let board =
-                egui::Rect::from_center_size(center + egui::vec2(0.0, 1.0), egui::vec2(11.0, 13.0));
-            painter.rect_stroke(board, 2.0, stroke, egui::StrokeKind::Inside);
-            painter.rect_filled(
-                egui::Rect::from_center_size(
-                    egui::pos2(center.x, board.top() + 1.0),
-                    egui::vec2(5.5, 3.5),
-                ),
-                1.0,
-                color,
+                egui::Rect::from_center_size(center + egui::vec2(0.0, 1.2), egui::vec2(11.6, 13.4));
+            painter.rect_stroke(board, 2.5, stroke, egui::StrokeKind::Inside);
+            let clip = egui::Rect::from_center_size(
+                egui::pos2(center.x, board.top() + 0.4),
+                egui::vec2(5.8, 3.0),
+            );
+            painter.rect_filled(clip, 1.5, color);
+            let inner = egui::Stroke::new(1.3, color);
+            painter.line_segment(
+                [center + egui::vec2(-2.8, 0.6), center + egui::vec2(2.8, 0.6)],
+                inner,
+            );
+            painter.line_segment(
+                [center + egui::vec2(-2.8, 3.8), center + egui::vec2(1.4, 3.8)],
+                inner,
             );
         }
         ViewerCaptionIcon::Privacy => {
@@ -412,40 +376,65 @@ fn paint_caption_icon(
             );
         }
         ViewerCaptionIcon::Quality => {
-            for (offset, knob) in [(-5.0, -3.0), (0.0, 4.0), (5.0, -1.0)] {
-                painter.line_segment(
-                    [
-                        egui::pos2(center.x - 7.0, center.y + offset),
-                        egui::pos2(center.x + 7.0, center.y + offset),
+            // Material Symbols Rounded `tune`: split tracks around crisp ringed slider knobs
+            let knob_r = 2.3;
+            for (offset, knob_x) in [(-4.8_f32, -2.6_f32), (0.0, 3.2), (4.8, -0.8)] {
+                let y = center.y + offset;
+                let lx = center.x - 6.8;
+                let rx = center.x + 6.8;
+                let kx = center.x + knob_x;
+                if kx - knob_r - 0.8 > lx {
+                    painter.line_segment([egui::pos2(lx, y), egui::pos2(kx - knob_r - 0.5, y)], stroke);
+                }
+                if kx + knob_r + 0.8 < rx {
+                    painter.line_segment([egui::pos2(kx + knob_r + 0.5, y), egui::pos2(rx, y)], stroke);
+                }
+                painter.circle_stroke(egui::pos2(kx, y), knob_r, stroke);
+            }
+        }
+        ViewerCaptionIcon::Fullscreen | ViewerCaptionIcon::ExitFullscreen => {
+            let exiting = matches!(icon, ViewerCaptionIcon::ExitFullscreen);
+            let (distance, direction) = if exiting {
+                (egui::vec2(2.6, 2.2), 1.0)
+            } else {
+                (egui::vec2(6.6, 5.6), -1.0)
+            };
+            for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                let corner = center + egui::vec2(x * distance.x, y * distance.y);
+                painter.line(
+                    vec![
+                        corner + egui::vec2(x * 3.8 * direction, 0.0),
+                        corner,
+                        corner + egui::vec2(0.0, y * 3.6 * direction),
                     ],
                     stroke,
                 );
-                painter.circle_filled(egui::pos2(center.x + knob, center.y + offset), 2.0, color);
             }
         }
         ViewerCaptionIcon::Minimize => {
-            painter.line_segment(
-                [
-                    egui::pos2(center.x - 6.0, center.y + 4.0),
-                    egui::pos2(center.x + 6.0, center.y + 4.0),
-                ],
-                stroke,
+            painter.rect_filled(
+                egui::Rect::from_center_size(
+                    center + egui::vec2(0.0, 3.6),
+                    egui::vec2(11.0, 1.6),
+                ),
+                0.8,
+                color,
             );
         }
         ViewerCaptionIcon::Maximize => {
             painter.rect_stroke(
-                egui::Rect::from_center_size(center, egui::vec2(11.0, 9.0)),
-                0.5,
+                egui::Rect::from_center_size(center, egui::vec2(11.0, 9.6)),
+                2.2,
                 stroke,
                 egui::StrokeKind::Inside,
             );
         }
         ViewerCaptionIcon::Restore => {
             let back = egui::Rect::from_min_size(
-                egui::pos2(center.x - 4.0, center.y - 6.0),
-                egui::vec2(9.0, 8.0),
+                egui::pos2(center.x - 3.8, center.y - 5.6),
+                egui::vec2(9.0, 8.2),
             );
-            let front = back.translate(egui::vec2(-2.5, 2.5));
+            let front = back.translate(egui::vec2(-2.4, 2.4));
             let inset = 0.5;
             painter.line(
                 vec![
@@ -457,17 +446,17 @@ fn paint_caption_icon(
                 ],
                 stroke,
             );
-            painter.rect_stroke(front, 0.5, stroke, egui::StrokeKind::Inside);
+            painter.rect_stroke(front, 1.8, stroke, egui::StrokeKind::Inside);
         }
         ViewerCaptionIcon::Close => {
             painter.line_segment(
-                [center - egui::vec2(5.0, 5.0), center + egui::vec2(5.0, 5.0)],
+                [center - egui::vec2(4.6, 4.6), center + egui::vec2(4.6, 4.6)],
                 stroke,
             );
             painter.line_segment(
                 [
-                    center + egui::vec2(-5.0, 5.0),
-                    center + egui::vec2(5.0, -5.0),
+                    center + egui::vec2(-4.6, 4.6),
+                    center + egui::vec2(4.6, -4.6),
                 ],
                 stroke,
             );

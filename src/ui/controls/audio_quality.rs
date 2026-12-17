@@ -28,13 +28,61 @@ pub(crate) fn audio_quality_segments(ui: &mut egui::Ui, quality: &mut Quality) -
 }
 fn quality_segments(ui: &mut egui::Ui, quality: &mut Quality, tooltips: bool) -> bool {
     let previous = *quality;
+    let p = super::theme::live();
+    let enabled = ui.is_enabled();
     ui.horizontal(|ui| {
-        let width = (ui.available_width() - ui.spacing().item_spacing.x * 3.0) / 4.0;
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let width = (ui.available_width() - 4.0 * 3.0) / 4.0;
         for kbps in Quality::RATES {
-            let response = ui.add_sized(
-                [width, super::theme::MENU_HEIGHT],
-                egui::Button::new(kbps.to_string()).selected(quality.kbps == kbps),
+            let selected = quality.kbps == kbps;
+            let (rect, response) = ui.allocate_exact_size(
+                egui::vec2(width, super::theme::MENU_HEIGHT),
+                if enabled {
+                    egui::Sense::click()
+                } else {
+                    egui::Sense::hover()
+                },
             );
+            let radius = rect.height() / 2.0;
+            let fill = if !enabled {
+                p.surface
+            } else if selected {
+                if response.hovered() {
+                    p.active
+                } else {
+                    p.selected
+                }
+            } else if response.hovered() {
+                p.hover
+            } else {
+                p.surface
+            };
+            let stroke = if selected && enabled {
+                egui::Stroke::new(1.0, p.accent.gamma_multiply(0.55))
+            } else {
+                egui::Stroke::new(1.0, p.line)
+            };
+            ui.painter()
+                .rect(rect, radius, fill, stroke, egui::StrokeKind::Inside);
+            let fg = if !enabled {
+                p.disabled
+            } else if selected {
+                p.on_selected
+            } else {
+                p.text
+            };
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                kbps.to_string(),
+                egui::FontId::proportional(super::theme::SMALL),
+                fg,
+            );
+            let response = if enabled {
+                response.on_hover_cursor(egui::CursorIcon::PointingHand)
+            } else {
+                response
+            };
             let response = if tooltips {
                 response
                     .on_hover_text(label(kbps))
@@ -42,7 +90,7 @@ fn quality_segments(ui: &mut egui::Ui, quality: &mut Quality, tooltips: bool) ->
             } else {
                 response
             };
-            if response.clicked() {
+            if enabled && response.clicked() {
                 quality.kbps = kbps;
             }
         }
@@ -55,12 +103,13 @@ pub(crate) fn remote_audio_quality(
     ui: &mut egui::Ui,
     handle: &crate::features::stream_control::StreamControlHandle,
 ) {
+    let p = super::theme::live();
     let status = handle.audio_quality_snapshot();
     ui.horizontal(|ui| {
         ui.label(
             egui::RichText::new("接收音质 · kbps")
                 .size(super::theme::SMALL)
-                .color(super::theme::MUTED),
+                .color(p.muted),
         );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let note = if status.pending {
@@ -73,7 +122,7 @@ pub(crate) fn remote_audio_quality(
             ui.label(
                 egui::RichText::new(note)
                     .size(super::theme::TINY)
-                    .color(super::theme::MUTED),
+                    .color(p.muted),
             );
         });
     });
@@ -81,7 +130,7 @@ pub(crate) fn remote_audio_quality(
         ui.label(
             egui::RichText::new("音质由被控端设置")
                 .size(super::theme::SMALL)
-                .color(super::theme::MUTED),
+                .color(p.muted),
         )
         .on_hover_text("当前被控端未提供音质切换，需要两端均使用支持此功能的 OpenUUYC。");
         return;

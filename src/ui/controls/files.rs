@@ -183,35 +183,53 @@ pub(crate) fn icon(ui: &mut Ui, icon: Icon, label: &str, enabled: bool) -> Respo
 
 pub(crate) fn paint_icon(p: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
     let c = rect.center();
-    let s = Stroke::new(theme::ICON_STROKE, color);
+    let s = Stroke::new(1.55, color);
     let line = |a: egui::Vec2, b: egui::Vec2| {
         p.line_segment([c + a, c + b], s);
     };
     match icon {
         Icon::Back | Icon::Forward => {
             let d = if matches!(icon, Icon::Back) { -1. } else { 1. };
-            line(vec2(-6., 0.), vec2(6., 0.));
-            line(vec2(6. * d, 0.), vec2(1. * d, -5.));
-            line(vec2(6. * d, 0.), vec2(1. * d, 5.));
+            line(vec2(-5.5, 0.), vec2(5.5, 0.));
+            p.add(egui::Shape::line(
+                vec![
+                    c + vec2(1.0 * d, -4.5),
+                    c + vec2(5.5 * d, 0.),
+                    c + vec2(1.0 * d, 4.5),
+                ],
+                s,
+            ));
         }
         Icon::Up => {
-            line(vec2(0., 6.), vec2(0., -6.));
-            line(vec2(0., -6.), vec2(-5., -1.));
-            line(vec2(0., -6.), vec2(5., -1.));
+            line(vec2(0., 5.5), vec2(0., -5.5));
+            p.add(egui::Shape::line(
+                vec![
+                    c + vec2(-4.5, -1.0),
+                    c + vec2(0., -5.5),
+                    c + vec2(4.5, -1.0),
+                ],
+                s,
+            ));
         }
         Icon::Search => {
-            p.circle_stroke(c - vec2(2., 2.), 5., s);
-            line(vec2(2., 2.), vec2(7., 7.));
+            p.circle_stroke(c - vec2(1.8, 1.8), 4.8, s);
+            line(vec2(1.8, 1.8), vec2(6.4, 6.4));
         }
         Icon::Refresh => paint_refresh_glyph(p, c, 6.2, 0.0, color),
         Icon::Pause => {
-            line(vec2(-3., -6.), vec2(-3., 6.));
-            line(vec2(3., -6.), vec2(3., 6.));
+            for x in [-2.8, 2.8] {
+                p.rect_filled(
+                    Rect::from_center_size(c + vec2(x, 0.), vec2(2.4, 10.8)),
+                    1.2,
+                    color,
+                );
+            }
         }
         Icon::Resume => {
-            p.add(egui::Shape::closed_line(
-                vec![c + vec2(-4., -6.), c + vec2(6., 0.), c + vec2(-4., 6.)],
-                s,
+            p.add(egui::Shape::convex_polygon(
+                vec![c + vec2(-3.8, -5.6), c + vec2(5.8, 0.), c + vec2(-3.8, 5.6)],
+                color,
+                Stroke::NONE,
             ));
         }
         Icon::Close => super::paint_close(p, rect.shrink(6.), color),
@@ -221,18 +239,24 @@ pub(crate) fn paint_icon(p: &egui::Painter, rect: Rect, icon: Icon, color: Color
             } else {
                 -1.
             };
-            line(vec2(-5., -2. * d), vec2(0., 3. * d));
-            line(vec2(0., 3. * d), vec2(5., -2. * d));
+            p.add(egui::Shape::line(
+                vec![
+                    c + vec2(-4.6, -2.0 * d),
+                    c + vec2(0., 2.6 * d),
+                    c + vec2(4.6, -2.0 * d),
+                ],
+                s,
+            ));
         }
         Icon::Computer => {
             p.rect_stroke(
-                Rect::from_center_size(c - vec2(0., 2.), vec2(18., 12.)),
-                2,
+                Rect::from_center_size(c - vec2(0., 1.8), vec2(16.8, 11.4)),
+                2.5,
                 s,
                 egui::StrokeKind::Inside,
             );
-            line(vec2(0., 4.), vec2(0., 7.));
-            line(vec2(-5., 8.), vec2(5., 8.));
+            line(vec2(0., 4.0), vec2(0., 6.8));
+            line(vec2(-4.5, 7.2), vec2(4.5, 7.2));
         }
     }
 }

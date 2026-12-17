@@ -168,6 +168,7 @@ fn sized_switch(ui: &mut egui::Ui, value: &mut bool, size: egui::Vec2) -> egui::
 }
 
 /// Shared appearance for standalone switches and whole-row menu switches (MD3 switch).
+#[allow(dead_code)]
 pub(crate) fn paint_switch(ui: &egui::Ui, rect: egui::Rect, value: bool) {
     paint_switch_animated(ui, rect, if value { 1.0 } else { 0.0 }, false);
 }
@@ -1433,6 +1434,7 @@ pub fn back_icon_button(ui: &mut egui::Ui, hint: &str, size: f32) -> egui::Respo
 }
 
 pub fn close_button(ui: &mut egui::Ui, hint: &str, size: f32) -> egui::Response {
+    let p = theme::live();
     let (rect, response) = icon_button_area(ui, size);
     response
         .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), hint));
@@ -1440,26 +1442,56 @@ pub fn close_button(ui: &mut egui::Ui, hint: &str, size: f32) -> egui::Response 
         ui.painter(),
         rect,
         if !ui.is_enabled() {
-            theme::DISABLED
+            p.disabled
         } else if response.hovered() {
-            TEXT
+            p.text
         } else {
-            MUTED
+            p.muted
         },
     );
     response.on_hover_text(hint).on_disabled_hover_text(hint)
 }
 
 pub(crate) fn audio_output_button(ui: &mut egui::Ui, hint: &str, size: f32) -> egui::Response {
-    let (rect, response) = icon_button_area(ui, size);
+    audio_output_button_highlighted(ui, hint, size, false)
+}
+
+pub(crate) fn audio_output_button_highlighted(
+    ui: &mut egui::Ui,
+    hint: &str,
+    size: f32,
+    selected: bool,
+) -> egui::Response {
+    let p = theme::live();
+    let (rect, response) = ui.allocate_exact_size(vec2(size, size), egui::Sense::click());
+    if ui.is_enabled() && (selected || response.hovered() || response.is_pointer_button_down_on()) {
+        ui.painter().rect_filled(
+            rect,
+            size / 2.0,
+            if selected {
+                p.selected
+            } else if response.is_pointer_button_down_on() {
+                p.active
+            } else {
+                p.hover
+            },
+        );
+    }
+    let response = if ui.is_enabled() {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    };
     response
         .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), hint));
     let color = if !ui.is_enabled() {
-        theme::DISABLED
+        p.disabled
+    } else if selected {
+        p.on_selected
     } else if response.hovered() {
-        TEXT
+        p.text
     } else {
-        MUTED
+        p.muted
     };
     paint_headphones(ui.painter(), rect, color);
     response.on_hover_text(hint)
@@ -1467,19 +1499,18 @@ pub(crate) fn audio_output_button(ui: &mut egui::Ui, hint: &str, size: f32) -> e
 
 pub(crate) fn paint_headphones(painter: &egui::Painter, rect: egui::Rect, color: Color32) {
     let center = rect.center();
-    let stroke = Stroke::new(theme::ICON_STROKE, color);
+    let stroke = Stroke::new(1.55, color);
     let band = (0..=20)
         .map(|step| {
             let angle = std::f32::consts::PI * (1.0 + step as f32 / 20.0);
-            center + vec2(6.0 * angle.cos(), 6.0 * angle.sin() - 1.0)
+            center + vec2(6.0 * angle.cos(), 6.0 * angle.sin() - 0.6)
         })
         .collect();
     painter.add(egui::Shape::line(band, stroke));
-    // Join the band at each earcup's top center, away from its rounded corners.
-    for x in [-6.0, 6.0] {
+    for x in [-5.8, 5.8] {
         painter.rect_stroke(
-            egui::Rect::from_center_size(center + vec2(x, 2.5), vec2(4.0, 7.0)),
-            1.0,
+            egui::Rect::from_center_size(center + vec2(x, 2.8), vec2(3.6, 6.4)),
+            1.6,
             stroke,
             egui::StrokeKind::Middle,
         );
@@ -1567,14 +1598,14 @@ pub fn screen_tab(
         );
     } else {
         let center = rect.left_center() + vec2(16.0, -1.0);
-        let icon = egui::Rect::from_center_size(center, vec2(13.0, 9.0));
-        let stroke = Stroke::new(1.15, if selected { p.accent } else { p.muted });
+        let icon = egui::Rect::from_center_size(center, vec2(13.6, 9.6));
+        let stroke = Stroke::new(1.45, if selected { p.accent } else { p.muted });
         ui.painter()
-            .rect_stroke(icon, 2.0, stroke, egui::StrokeKind::Inside);
+            .rect_stroke(icon, 2.4, stroke, egui::StrokeKind::Inside);
         ui.painter()
-            .line_segment([center + vec2(0.0, 4.0), center + vec2(0.0, 7.0)], stroke);
+            .line_segment([center + vec2(0.0, 4.4), center + vec2(0.0, 7.0)], stroke);
         ui.painter()
-            .line_segment([center + vec2(-3.5, 7.0), center + vec2(3.5, 7.0)], stroke);
+            .line_segment([center + vec2(-3.6, 7.0), center + vec2(3.6, 7.0)], stroke);
     }
     let mut job = egui::text::LayoutJob::simple(label.to_owned(), font, color, width - 48.0);
     job.wrap.max_rows = 1;
