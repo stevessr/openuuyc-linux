@@ -334,6 +334,7 @@ pub(super) struct ControlCenter {
     pub(super) settings_tab: SettingsTab,
     pub(super) theme_mode: ThemeMode,
     pub(super) palette_idx: usize,
+    theme_anim_scheduled: bool,
     embedded_terminal: Option<Entity<terminal::EmbeddedTerminal>>,
 
     // Persistent input entities (never recreated on snapshot updates)
@@ -411,6 +412,7 @@ impl ControlCenter {
             settings_tab: SettingsTab::General,
             theme_mode,
             palette_idx,
+            theme_anim_scheduled: false,
             embedded_terminal: None,
             search_input,
             sms_country_input,
@@ -496,11 +498,22 @@ impl ControlCenter {
             t.theme_mode = self.theme_mode;
             t.palette_idx = self.palette_idx;
         }
+        self.step_theme_transition(window, cx);
+        cx.notify();
+    }
+
+    fn step_theme_transition(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let scheme = PALETTES[self.palette_idx]
             .0
             .scheme(self.theme_mode, Contrast::Standard);
-        theme::advance_component_theme(scheme, 1.0, window, cx);
-        cx.notify();
+        let running = theme::advance_component_theme(scheme, 1.0, window, cx);
+        if running && !self.theme_anim_scheduled {
+            self.theme_anim_scheduled = true;
+            cx.on_next_frame(window, |this, window, cx| {
+                this.theme_anim_scheduled = false;
+                this.step_theme_transition(window, cx);
+            });
+        }
     }
 
     pub(super) fn toggle_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {

@@ -488,6 +488,7 @@ impl ControlCenter {
                                             },
                                         )
                                         .button_size(ButtonSize::Small)
+                                        .w(px(124.0))
                                         .icon(sym("play_arrow"))
                                         .disabled(!can_connect)
                                         .child(connect_label)
