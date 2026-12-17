@@ -15,7 +15,7 @@ use gpui_kit_material::{prelude::*, theme};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 mod devices;
 mod login;
@@ -180,6 +180,27 @@ struct WindowTracker {
     palette_idx: usize,
 }
 
+#[derive(Clone, Copy)]
+struct ThemeTransitionFx {
+    started: Instant,
+    duration: Duration,
+    origin: Point<Pixels>,
+    accent: Rgba,
+    tint: Rgba,
+    is_mode_switch: bool,
+    to_dark: bool,
+}
+
+impl ThemeTransitionFx {
+    fn progress(&self) -> f32 {
+        (self.started.elapsed().as_secs_f32() / self.duration.as_secs_f32()).clamp(0.0, 1.0)
+    }
+
+    fn finished(&self) -> bool {
+        self.started.elapsed() >= self.duration
+    }
+}
+
 pub(crate) fn run(background: bool) -> Result<()> {
     gpui_kit::application()
         .with_assets(Assets::with(os_icons::OsIconAssets))
@@ -335,6 +356,7 @@ pub(super) struct ControlCenter {
     pub(super) theme_mode: ThemeMode,
     pub(super) palette_idx: usize,
     theme_anim_scheduled: bool,
+    theme_fx: Option<ThemeTransitionFx>,
     embedded_terminal: Option<Entity<terminal::EmbeddedTerminal>>,
 
     // Persistent input entities (never recreated on snapshot updates)
@@ -413,6 +435,7 @@ impl ControlCenter {
             theme_mode,
             palette_idx,
             theme_anim_scheduled: false,
+            theme_fx: None,
             embedded_terminal: None,
             search_input,
             sms_country_input,
@@ -492,11 +515,39 @@ impl ControlCenter {
         }
     }
 
-    pub(super) fn apply_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn apply_theme(
+        &mut self,
+        origin: Point<Pixels>,
+        is_mode_switch: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         {
             let mut t = self.tracker.borrow_mut();
             t.theme_mode = self.theme_mode;
             t.palette_idx = self.palette_idx;
+        }
+        let scheme = PALETTES[self.palette_idx]
+            .0
+            .scheme(self.theme_mode, Contrast::Standard);
+        if !cx.reduce_motion() {
+            let accent = theme::rgba(scheme.get(ColorRole::PRIMARY));
+            let tint = theme::rgba(scheme.get(if is_mode_switch {
+                ColorRole::SURFACE_CONTAINER_HIGHEST
+            } else {
+                ColorRole::PRIMARY_CONTAINER
+            }));
+            self.theme_fx = Some(ThemeTransitionFx {
+                started: Instant::now(),
+                duration: Duration::from_millis(if is_mode_switch { 540 } else { 460 }),
+                origin,
+                accent,
+                tint,
+                is_mode_switch,
+                to_dark: self.theme_mode == ThemeMode::Dark,
+            });
+        } else {
+            self.theme_fx = None;
         }
         self.step_theme_transition(window, cx);
         cx.notify();
@@ -506,8 +557,16 @@ impl ControlCenter {
         let scheme = PALETTES[self.palette_idx]
             .0
             .scheme(self.theme_mode, Contrast::Standard);
-        let running = theme::advance_component_theme(scheme, 1.0, window, cx);
-        if running && !self.theme_anim_scheduled {
+        let theme_running = theme::advance_component_theme(scheme, 1.0, window, cx);
+        if self.theme_fx.is_some_and(|fx| fx.finished()) {
+            self.theme_fx = None;
+            cx.notify();
+        }
+        let fx_running = self.theme_fx.is_some();
+        if fx_running {
+            cx.notify();
+        }
+        if (theme_running || fx_running) && !self.theme_anim_scheduled {
             self.theme_anim_scheduled = true;
             cx.on_next_frame(window, |this, window, cx| {
                 this.theme_anim_scheduled = false;
@@ -516,17 +575,27 @@ impl ControlCenter {
         }
     }
 
-    pub(super) fn toggle_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn toggle_mode(
+        &mut self,
+        origin: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.theme_mode = match self.theme_mode {
             ThemeMode::Dark => ThemeMode::Light,
             ThemeMode::Light => ThemeMode::Dark,
         };
-        self.apply_theme(window, cx);
+        self.apply_theme(origin, true, window, cx);
     }
 
-    pub(super) fn next_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn next_palette(
+        &mut self,
+        origin: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.palette_idx = (self.palette_idx + 1) % PALETTES.len();
-        self.apply_theme(window, cx);
+        self.apply_theme(origin, false, window, cx);
     }
 
     pub(super) fn open_detail(&mut self, id: String, cx: &mut Context<Self>) {
@@ -709,19 +778,59 @@ impl ControlCenter {
                                 .child(format!("{active_count} 个观看窗口")),
                         )
                     })
-                    .child(
+                    .child({
+                        let palette_angle = self
+                            .theme_fx
+                            .filter(|fx| !fx.is_mode_switch)
+                            .map(|fx| {
+                                let curve = gpui_kit_material::motion::curve(
+                                    gpui_kit_material::motion::MotionToken::FastSpatial,
+                                );
+                                let t = (fx.started.elapsed().as_secs_f32()
+                                    / curve.duration().as_secs_f32())
+                                .clamp(0.0, 1.0);
+                                0.72 * (1.0 - curve.ease()(t))
+                            })
+                            .unwrap_or(0.0);
                         material_button("theme-palette-btn", ButtonVariant::Text)
                             .button_size(ButtonSize::ExtraSmall)
-                            .icon(sym("palette"))
-                            .child(palette_name)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.next_palette(window, cx);
-                            })),
-                    )
-                    .child(
+                            .icon(sym("palette").rotate(palette_angle))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .size(px(8.0))
+                                            .rounded_full()
+                                            .bg(color(ColorRole::PRIMARY)),
+                                    )
+                                    .child(palette_name),
+                            )
+                            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                                this.next_palette(event.position(), window, cx);
+                            }))
+                    })
+                    .child({
+                        let mode_angle = self
+                            .theme_fx
+                            .filter(|fx| fx.is_mode_switch)
+                            .map(|fx| {
+                                let curve = gpui_kit_material::motion::curve(
+                                    gpui_kit_material::motion::MotionToken::FastSpatial,
+                                );
+                                let t = (fx.started.elapsed().as_secs_f32()
+                                    / curve.duration().as_secs_f32())
+                                .clamp(0.0, 1.0);
+                                let dir = if fx.to_dark { -1.0 } else { 1.0 };
+                                dir * std::f32::consts::PI * (1.0 - curve.ease()(t))
+                            })
+                            .unwrap_or(0.0);
                         IconButton::new(
                             "theme-mode-btn",
-                            sym(if is_dark { "light_mode" } else { "dark_mode" }),
+                            sym(if is_dark { "light_mode" } else { "dark_mode" })
+                                .rotate(mode_angle),
                             if is_dark {
                                 "切换为浅色主题"
                             } else {
@@ -729,10 +838,10 @@ impl ControlCenter {
                             },
                         )
                         .button_size(ButtonSize::ExtraSmall)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.toggle_mode(window, cx);
-                        })),
-                    ),
+                        .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                            this.toggle_mode(event.position(), window, cx);
+                        }))
+                    }),
             ),
         )
     }
@@ -1012,8 +1121,104 @@ impl Render for ControlCenter {
             .text_color(color(ColorRole::ON_SURFACE))
             .child(self.render_title_bar(cx))
             .child(body)
+            .children(self.theme_fx.map(render_theme_transition_overlay))
             .children(self.render_dialogs(cx))
     }
+}
+
+fn render_theme_transition_overlay(fx: ThemeTransitionFx) -> AnyElement {
+    div()
+        .absolute()
+        .inset_0()
+        .overflow_hidden()
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    let p = fx.progress();
+                    if p >= 1.0 {
+                        return;
+                    }
+                    let origin = if f32::from(fx.origin.x) <= 1.0 && f32::from(fx.origin.y) <= 1.0
+                    {
+                        point(
+                            bounds.origin.x + bounds.size.width - px(140.0),
+                            bounds.origin.y + px(TITLE_BAR_HEIGHT * 0.5),
+                        )
+                    } else {
+                        fx.origin
+                    };
+
+                    let ox = f32::from(origin.x);
+                    let oy = f32::from(origin.y);
+                    let left = f32::from(bounds.origin.x);
+                    let top = f32::from(bounds.origin.y);
+                    let right = left + f32::from(bounds.size.width);
+                    let bottom = top + f32::from(bounds.size.height);
+                    let dx = (ox - left).abs().max((right - ox).abs());
+                    let dy = (oy - top).abs().max((bottom - oy).abs());
+                    let max_r = (dx * dx + dy * dy).sqrt() + 48.0;
+
+                    let ease_out = |t: f32| 1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3);
+                    let r1 = 18.0 + (max_r - 18.0) * ease_out(p);
+                    let p2 = ((p - 0.07) / 0.93).clamp(0.0, 1.0);
+                    let r2 = 12.0 + (max_r * 0.92 - 12.0) * ease_out(p2);
+
+                    let fade_in = (p / 0.09).min(1.0);
+                    let fill_alpha =
+                        fade_in * (1.0 - p).powf(1.65) * if fx.is_mode_switch { 0.22 } else { 0.14 };
+                    let ring1_alpha =
+                        fade_in * (1.0 - p).powf(1.25) * if fx.is_mode_switch { 0.62 } else { 0.54 };
+                    let ring2_alpha = fade_in * (1.0 - p2).powf(1.45) * 0.30;
+
+                    // Origin accent spark halo during initial expansion
+                    if p < 0.42 {
+                        let bp = p / 0.42;
+                        let rb = 10.0 + 64.0 * ease_out(bp);
+                        let burst_alpha = (1.0 - bp).powi(2) * 0.34;
+                        let mut burst = fill(
+                            Bounds::new(
+                                point(px(ox - rb), px(oy - rb)),
+                                size(px(rb * 2.0), px(rb * 2.0)),
+                            ),
+                            fx.accent.opacity(burst_alpha),
+                        );
+                        burst.corner_radii = Corners::all(px(rb));
+                        window.paint_quad(burst);
+                    }
+
+                    // Primary expanding radial wash + luminous rim
+                    let mut wave1 = fill(
+                        Bounds::new(
+                            point(px(ox - r1), px(oy - r1)),
+                            size(px(r1 * 2.0), px(r1 * 2.0)),
+                        ),
+                        fx.tint.opacity(fill_alpha),
+                    );
+                    wave1.corner_radii = Corners::all(px(r1));
+                    wave1.border_widths = Edges::all(px(2.5));
+                    wave1.border_color = fx.accent.opacity(ring1_alpha).into();
+                    window.paint_quad(wave1);
+
+                    // Secondary trailing harmonic ring
+                    if p2 > 0.0 && ring2_alpha > 0.01 {
+                        let mut wave2 = fill(
+                            Bounds::new(
+                                point(px(ox - r2), px(oy - r2)),
+                                size(px(r2 * 2.0), px(r2 * 2.0)),
+                            ),
+                            transparent_black(),
+                        );
+                        wave2.corner_radii = Corners::all(px(r2));
+                        wave2.border_widths = Edges::all(px(1.5));
+                        wave2.border_color = fx.accent.opacity(ring2_alpha).into();
+                        window.paint_quad(wave2);
+                    }
+                },
+            )
+            .size_full(),
+        )
+        .into_any_element()
 }
 
 fn encode_qr_png(content: &str) -> Option<gpui_kit::Image> {
