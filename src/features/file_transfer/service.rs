@@ -106,6 +106,15 @@ pub(crate) struct Listing {
     pub revision: u64,
 }
 #[derive(Clone, Default)]
+pub(crate) struct PeekListing {
+    pub remote: bool,
+    pub path: String,
+    pub entries: Arc<Vec<FileEntry>>,
+    pub busy: bool,
+    pub error: Option<String>,
+    pub revision: u64,
+}
+#[derive(Clone, Default)]
 pub(crate) struct Snapshot {
     pub mutation: u64,
     pub connected: bool,
@@ -115,6 +124,7 @@ pub(crate) struct Snapshot {
     pub error_seq: u64,
     pub local: Listing,
     pub remote: Listing,
+    pub peek: PeekListing,
     pub records: Vec<Arc<Record>>,
     pub progress: HashMap<String, Progress>,
     pub takeover: Option<crate::account::api::DeviceInfo>,
@@ -130,6 +140,7 @@ pub(crate) enum Command {
     Connect,
     Takeover(crate::session::controller::takeover::Approval),
     Browse(bool, String),
+    Peek(bool, String),
     Add(Vec<Record>),
     Pause(String),
     Resume(String),
@@ -417,6 +428,7 @@ async fn run(
     let mut queries = tokio::task::JoinSet::new();
     let mut remote_query = stop.child_token();
     let mut local_query = stop.child_token();
+    let mut peek_query = stop.child_token();
     let mut power = crate::platform::suspend::subscribe()?;
     let mut power_state = crate::platform::suspend::state();
     loop {
@@ -425,6 +437,7 @@ async fn run(
             if now.epoch != power_state.epoch || now.suspended {
                 remote_query.cancel();
                 local_query.cancel();
+                peek_query.cancel();
                 for (cancel, _) in running.values() {
                     cancel.cancel();
                 }
@@ -464,9 +477,11 @@ async fn run(
         if !visible && had_window {
             remote_query.cancel();
             local_query.cancel();
+            peek_query.cancel();
             let mut s = lock(&state);
             s.local.busy = false;
             s.remote.busy = false;
+            s.peek.busy = false;
             s.takeover = None;
         }
         had_window = visible;
@@ -661,7 +676,7 @@ async fn run(
         if *windows.borrow() == 0
             && matches!(
                 command,
-                Command::Browse(..) | Command::Connect | Command::Takeover(..)
+                Command::Browse(..) | Command::Peek(..) | Command::Connect | Command::Takeover(..)
             )
         {
             continue;
@@ -772,6 +787,54 @@ async fn run(
                             Err(e) => {
                                 l.entries = Arc::default();
                                 l.error = Some(e.to_string())
+                            }
+                        }
+                    });
+                }
+                Command::Peek(remote, path) => {
+                    ensure!(!path.contains('\0') && path.len() < 65536, "目录路径无效");
+                    peek_query.cancel();
+                    peek_query = stop.child_token();
+                    let token = peek_query.clone();
+                    let rev = {
+                        let mut s = lock(&state);
+                        s.peek.revision += 1;
+                        s.peek.remote = remote;
+                        s.peek.path = path.clone();
+                        s.peek.entries = Arc::default();
+                        s.peek.busy = true;
+                        s.peek.error = None;
+                        s.peek.revision
+                    };
+                    let state = state.clone();
+                    let w = wire.clone();
+                    queries.spawn(async move {
+                        let result = if remote {
+                            match w {
+                                Some(w) => tasks::directory(w, path, token.clone()).await,
+                                None => Err(anyhow::anyhow!("文件连接未就绪")),
+                            }
+                        } else {
+                            tokio::task::spawn_blocking(move || local_list(&path))
+                                .await
+                                .unwrap_or_else(|e| Err(e.into()))
+                        };
+                        if token.is_cancelled() {
+                            return;
+                        }
+                        let mut s = lock(&state);
+                        if s.peek.revision != rev {
+                            return;
+                        }
+                        s.peek.busy = false;
+                        match result {
+                            Ok(v) => {
+                                s.peek.entries = Arc::new(v);
+                                s.peek.error = None;
+                            }
+                            Err(e) => {
+                                s.peek.entries = Arc::default();
+                                s.peek.error = Some(e.to_string());
                             }
                         }
                     });
@@ -905,6 +968,7 @@ async fn run(
     }
     remote_query.cancel();
     local_query.cancel();
+    peek_query.cancel();
     if let Err(error) = pause_queued(&repo) {
         repo.report(error.to_string());
     }

@@ -1116,7 +1116,7 @@ impl Terminal {
                     egui::pos2(cursor.left(), cursor.bottom() - 2.0),
                     cursor.right_bottom(),
                 );
-                painter.rect_filled(bar, 0.0, DEFAULT_FG);
+                painter.rect_filled(bar, 1.0, crate::ui::theme::live().accent);
             }
         }
         let mut inputs = Vec::new();
@@ -1126,8 +1126,8 @@ impl Terminal {
         if response.has_focus() {
             painter.rect_stroke(
                 rect,
-                2.0,
-                egui::Stroke::new(1.0, ui.visuals().selection.stroke.color),
+                6.0,
+                egui::Stroke::new(1.5, crate::ui::theme::live().accent),
                 egui::StrokeKind::Inside,
             );
             let ctrl = ui.input(|input| input.modifiers.ctrl);
@@ -1173,7 +1173,9 @@ impl Terminal {
         }
     }
     pub(crate) fn ui(&self, ctx: &egui::Context) {
-        let (view, grid) = {
+        crate::ui::theme::sync_egui(ctx);
+        let p = crate::ui::theme::live();
+        let (view, grid, current_size) = {
             let mut s = self.lock();
             // Remember the context so the output path can request exactly one
             // repaint when new bytes arrive; there is no 60fps timer.
@@ -1202,6 +1204,7 @@ impl Terminal {
                     auto_open: s.auto_open,
                 },
                 Arc::clone(&s.grid),
+                (s.cols, s.rows),
             )
         };
         let View {
@@ -1228,191 +1231,496 @@ impl Terminal {
         let mut send: Option<Vec<u8>> = None;
         let mut terminal_inputs: Vec<Vec<u8>> = Vec::new();
         let mut end_session: Option<u32> = None;
-        let mut confirm_end: Option<u32> = None;
+        let window_id = egui::Id::new(("remote-terminal", Arc::as_ptr(&self.0) as usize));
+        let confirm_key = window_id.with("confirm-end-session");
+        let mut confirm_end: Option<u32> = ctx.data(|d| d.get_temp(confirm_key));
+
+        let egui_theme = if p.dark {
+            egui::Theme::Dark
+        } else {
+            egui::Theme::Light
+        };
+        let frame = egui::Frame::new()
+            .fill(p.surface_high)
+            .stroke(egui::Stroke::new(1.0, p.line))
+            .corner_radius(crate::ui::theme::PANEL_RADIUS)
+            .shadow(ctx.style_of(egui_theme).visuals.window_shadow)
+            .inner_margin(egui::Margin::same(16));
+
+        let pill_btn = |ui: &mut egui::Ui,
+                        label: &str,
+                        fill: egui::Color32,
+                        fg: egui::Color32,
+                        stroke: egui::Stroke,
+                        enabled: bool|
+         -> egui::Response {
+            let btn = egui::Button::new(
+                egui::RichText::new(label)
+                    .size(crate::ui::theme::COMPACT_TEXT)
+                    .color(if enabled { fg } else { p.disabled }),
+            )
+            .fill(if enabled { fill } else { p.surface })
+            .stroke(if enabled {
+                stroke
+            } else {
+                egui::Stroke::new(1.0, p.line)
+            })
+            .corner_radius(crate::ui::theme::PILL_RADIUS)
+            .min_size(egui::vec2(0.0, 30.0));
+            let resp = ui.add_enabled(enabled, btn);
+            if enabled {
+                resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+            } else {
+                resp
+            }
+        };
+
         egui::Window::new("远端终端")
-            .id(egui::Id::new((
-                "remote-terminal",
-                Arc::as_ptr(&self.0) as usize,
-            )))
-            .open(&mut visible)
-            .default_width(740.)
+            .id(window_id)
+            .title_bar(false)
+            .frame(frame)
+            .default_width(780.0)
+            .resizable(true)
             .show(ctx, |ui| {
-                ui.label(
-                    "命令在当前连接的远端设备执行；需要被控端单独授权。关闭此窗口只是离开，\
-                     Shell 会留在远端继续运行，再打开可接回同一个 Shell。下面列出远端已经\
-                     开着的会话，可以直接接入。",
-                );
-                ui.label(status);
+                // Header bar with live status pill and close button
                 ui.horizontal(|ui| {
-                    if !active && !pending {
-                        if ui
-                            .button("新建 Shell")
-                            .on_hover_text("让远端新建一个 Shell，编号由远端分配")
+                    let (icon_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::hover());
+                    ui.painter().rect_filled(icon_rect, 8.0, p.selected);
+                    let ic = icon_rect.center();
+                    let is = egui::Stroke::new(1.5, p.on_selected);
+                    ui.painter().add(egui::Shape::line(
+                        vec![
+                            ic + egui::vec2(-5.5, -3.5),
+                            ic + egui::vec2(-1.5, 0.0),
+                            ic + egui::vec2(-5.5, 3.5),
+                        ],
+                        is,
+                    ));
+                    ui.painter().line_segment(
+                        [ic + egui::vec2(0.5, 3.5), ic + egui::vec2(5.5, 3.5)],
+                        is,
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new("远端终端")
+                            .size(crate::ui::theme::SECTION)
+                            .color(p.text)
+                            .strong(),
+                    );
+                    ui.add_space(6.0);
+                    let (badge_label, badge_bg, badge_fg) = if active {
+                        (
+                            if handle != 0 {
+                                format!("● 已连接 · #{handle}")
+                            } else {
+                                "● 已连接".to_owned()
+                            },
+                            crate::ui::theme::GREEN.gamma_multiply(0.16),
+                            crate::ui::theme::GREEN,
+                        )
+                    } else if pending {
+                        (
+                            "● 连接中…".to_owned(),
+                            crate::ui::theme::AMBER.gamma_multiply(0.18),
+                            crate::ui::theme::AMBER,
+                        )
+                    } else {
+                        ("未接入".to_owned(), p.surface, p.muted)
+                    };
+                    egui::Frame::new()
+                        .fill(badge_bg)
+                        .corner_radius(crate::ui::theme::PILL_RADIUS)
+                        .inner_margin(egui::Margin::symmetric(10, 3))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(badge_label)
+                                    .size(crate::ui::theme::TINY)
+                                    .color(badge_fg),
+                            );
+                        });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if crate::ui::controls::close_button(ui, "关闭窗口（离开但不结束 Shell）", 28.0)
                             .clicked()
+                        {
+                            visible = false;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new(if status.is_empty() {
+                            "命令在当前连接的远端设备执行；关闭窗口只是离开，Shell 会留在远端继续运行。"
+                        } else {
+                            status.as_str()
+                        })
+                        .size(crate::ui::theme::SMALL)
+                        .color(p.muted),
+                    );
+                });
+                ui.add_space(10.0);
+
+                // Action toolbar (left: session lifecycle, right: terminal size chips)
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if !active && !pending {
+                        if pill_btn(
+                            ui,
+                            "新建 Shell",
+                            p.accent,
+                            p.on_primary,
+                            egui::Stroke::NONE,
+                            true,
+                        )
+                        .on_hover_text("让远端新建一个 Shell，编号由远端分配")
+                        .clicked()
                         {
                             open = Some(0);
                         }
                         if handle != 0
-                            && ui
-                                .button("接回上次 Shell")
-                                .on_hover_text(format!("接回编号 {handle} 的会话"))
-                                .clicked()
+                            && pill_btn(
+                                ui,
+                                "接回上次 Shell",
+                                p.selected,
+                                p.on_selected,
+                                egui::Stroke::NONE,
+                                true,
+                            )
+                            .on_hover_text(format!("接回编号 {handle} 的会话"))
+                            .clicked()
                         {
                             open = Some(handle);
                         }
                     }
                     if (active || pending)
-                        && ui
-                            .button("离开 Shell（不结束）")
-                            .on_hover_text("只离开，Shell 继续在远端运行；窗口留着，可以再接回")
-                            .clicked()
+                        && pill_btn(
+                            ui,
+                            "离开 Shell（不结束）",
+                            p.surface,
+                            p.text,
+                            egui::Stroke::new(1.0, p.line),
+                            true,
+                        )
+                        .on_hover_text("只离开，Shell 继续在远端运行；窗口留着，可以再接回")
+                        .clicked()
                     {
                         leave = true;
                     }
                     if (active || pending || handle != 0)
-                        && ui
-                            .button("结束 Shell")
-                            .on_hover_text("让远端结束这个 Shell；只是离开窗口不需要点它")
-                            .clicked()
+                        && pill_btn(
+                            ui,
+                            "结束 Shell",
+                            p.danger_fill,
+                            p.on_danger,
+                            egui::Stroke::NONE,
+                            true,
+                        )
+                        .on_hover_text("让远端结束这个 Shell；只是离开窗口不需要点它")
+                        .clicked()
                     {
                         end = true;
                     }
-                });
-                ui.add_space(4.0);
-                egui::ScrollArea::both()
-                    .id_salt("remote-terminal-grid")
-                    .max_height(500.0)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        // Hold the grid lock only while drawing. Input bytes
-                        // are sent after the lock is released so the output
-                        // path never waits on a UI callback holding state.
-                        let grid = grid.lock().unwrap_or_else(|error| error.into_inner());
-                        terminal_inputs.extend(Self::terminal_grid(ui, &grid, &pending_input));
-                    });
-                ui.label(
-                    egui::RichText::new(
-                        "点击终端后可直接输入；Enter 执行。关闭窗口只是离开，Shell 会留在远端继续运行。",
-                    )
-                    .small()
-                    .weak(),
-                );
-                ui.horizontal(|ui| {
-                    for (cols, rows) in [(80u16, 24u16), (100, 30), (120, 36)] {
-                        if ui
-                            .add_enabled(!pending, egui::Button::new(format!("{cols}×{rows}")))
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        for (cols, rows) in [(120u16, 36u16), (100, 30), (80, 24)] {
+                            let is_current = current_size == (cols, rows);
+                            if pill_btn(
+                                ui,
+                                &format!("{cols}×{rows}"),
+                                if is_current { p.selected } else { p.surface },
+                                if is_current { p.on_selected } else { p.muted },
+                                egui::Stroke::new(
+                                    1.0,
+                                    if is_current {
+                                        p.accent.gamma_multiply(0.55)
+                                    } else {
+                                        p.line
+                                    },
+                                ),
+                                !pending,
+                            )
                             .clicked()
-                        {
-                            let mut s = self.lock();
-                            let payload = serde_json::json!({"cols":cols,"rows":rows}).to_string();
-                            if !s.active || Self::send(&s, FrameType::Resize, payload.as_bytes()) {
-                                s.cols = cols;
-                                s.rows = rows;
-                                s.parser.screen_mut().set_size(rows, cols);
-                                if let Some(ghostty) = s.ghostty.as_mut() {
-                                    ghostty.resize(cols, rows);
-                                }
-                                Self::refresh_grid(&mut s);
-                                s.status = if s.active {
-                                    "终端尺寸已请求（协议无独立尺寸确认）"
+                            {
+                                let mut s = self.lock();
+                                let payload =
+                                    serde_json::json!({"cols":cols,"rows":rows}).to_string();
+                                if !s.active
+                                    || Self::send(&s, FrameType::Resize, payload.as_bytes())
+                                {
+                                    s.cols = cols;
+                                    s.rows = rows;
+                                    s.parser.screen_mut().set_size(rows, cols);
+                                    if let Some(ghostty) = s.ghostty.as_mut() {
+                                        ghostty.resize(cols, rows);
+                                    }
+                                    Self::refresh_grid(&mut s);
+                                    s.status = if s.active {
+                                        "终端尺寸已请求（协议无独立尺寸确认）"
+                                    } else {
+                                        "已选择下一 Shell 的终端尺寸"
+                                    }
+                                    .into();
                                 } else {
-                                    "已选择下一 Shell 的终端尺寸"
+                                    s.status = "终端尺寸未发送".into();
                                 }
-                                .into();
-                            } else {
-                                s.status = "终端尺寸未发送".into();
-                            }
-                        }
-                    }
-                });
-                ui.add_enabled_ui(active, |ui| {
-                    ui.horizontal(|ui| {
-                        for (label, bytes) in [
-                            ("Ctrl+C", "\x03"),
-                            ("Ctrl+D", "\x04"),
-                            ("Tab", "\t"),
-                            ("↑", "\x1b[A"),
-                            ("↓", "\x1b[B"),
-                            ("←", "\x1b[D"),
-                            ("→", "\x1b[C"),
-                            ("Esc", "\x1b"),
-                        ] {
-                            if ui.button(label).clicked() {
-                                send = Some(bytes.as_bytes().to_vec());
                             }
                         }
                     });
                 });
-                ui.separator();
+                ui.add_space(10.0);
+
+                // MD3 Terminal Canvas Container
+                egui::Frame::new()
+                    .fill(DEFAULT_BG)
+                    .stroke(egui::Stroke::new(1.0, p.line))
+                    .corner_radius(12)
+                    .inner_margin(egui::Margin::same(8))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::both()
+                            .id_salt("remote-terminal-grid")
+                            .max_height(460.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                let grid =
+                                    grid.lock().unwrap_or_else(|error| error.into_inner());
+                                terminal_inputs.extend(Self::terminal_grid(
+                                    ui,
+                                    &grid,
+                                    &pending_input,
+                                ));
+                            });
+                    });
+
+                ui.add_space(8.0);
+                // Quick shortcut bar + input hint
                 ui.horizontal(|ui| {
-                    ui.label("远端会话");
-                    if ui
-                        .add_enabled(!listing, egui::Button::new("刷新"))
-                        .on_hover_text("重新读取远端已经开着的终端会话")
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    for (label, bytes) in [
+                        ("Ctrl+C", "\x03"),
+                        ("Ctrl+D", "\x04"),
+                        ("Tab", "\t"),
+                        ("↑", "\x1b[A"),
+                        ("↓", "\x1b[B"),
+                        ("←", "\x1b[D"),
+                        ("→", "\x1b[C"),
+                        ("Esc", "\x1b"),
+                    ] {
+                        if pill_btn(
+                            ui,
+                            label,
+                            p.surface,
+                            p.text,
+                            egui::Stroke::new(1.0, p.line),
+                            active,
+                        )
                         .clicked()
-                    {
-                        refresh = true;
+                        {
+                            send = Some(bytes.as_bytes().to_vec());
+                        }
                     }
-                    if listing {
-                        ui.label("正在刷新…");
-                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new("点击终端区域直接输入 · Enter 执行")
+                                .size(crate::ui::theme::TINY)
+                                .color(p.muted),
+                        );
+                    });
+                });
+
+                ui.add_space(10.0);
+                let (sep_rect, _) = ui
+                    .allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
+                ui.painter().line_segment(
+                    [sep_rect.left_center(), sep_rect.right_center()],
+                    egui::Stroke::new(1.0, p.line.gamma_multiply(0.8)),
+                );
+                ui.add_space(8.0);
+
+                // Remote sessions header + MD3 refresh button
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("远端会话")
+                            .size(crate::ui::theme::COMPACT_TEXT)
+                            .color(p.text)
+                            .strong(),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!("{} 个", sessions.len()))
+                            .size(crate::ui::theme::SMALL)
+                            .color(p.muted),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if listing {
+                            ui.add(egui::Spinner::new().size(15.0).color(p.accent));
+                        } else if crate::ui::controls::viewer_refresh_button(
+                            ui,
+                            true,
+                            "重新读取远端已经开着的终端会话",
+                        )
+                        .clicked()
+                        {
+                            refresh = true;
+                        }
+                    });
                 });
                 let has_error = !list_error.is_empty();
                 if has_error {
-                    let color = ui.visuals().error_fg_color;
-                    ui.label(egui::RichText::new(list_error.as_str()).color(color));
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(list_error.as_str())
+                            .size(crate::ui::theme::SMALL)
+                            .color(crate::ui::theme::RED),
+                    );
                 }
+                ui.add_space(6.0);
                 egui::ScrollArea::vertical()
-                    .max_height(160.)
+                    .id_salt("remote-terminal-sessions")
+                    .max_height(156.0)
                     .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 6.0;
                         if sessions.is_empty() && !has_error {
-                            ui.label("远端没有可接入的会话");
+                            egui::Frame::new()
+                                .fill(p.surface)
+                                .corner_radius(crate::ui::theme::CONTROL_RADIUS)
+                                .inner_margin(egui::Margin::symmetric(12, 10))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.label(
+                                        egui::RichText::new("远端暂无可接入的会话，点击上方「新建 Shell」开始")
+                                            .size(crate::ui::theme::SMALL)
+                                            .color(p.muted),
+                                    );
+                                });
                         }
                         for session in &sessions {
-                            ui.horizontal(|ui| {
-                                ui.label(format!(
-                                    "{} · {} · {} · 编号 {}",
-                                    session.name, session.shell, session.state, session.id
+                            let is_current = active && session.id == handle;
+                            egui::Frame::new()
+                                .fill(if is_current { p.selected } else { p.surface })
+                                .stroke(egui::Stroke::new(
+                                    1.0,
+                                    if is_current {
+                                        p.accent.gamma_multiply(0.5)
+                                    } else {
+                                        p.line
+                                    },
                                 ))
-                                .on_hover_text(format!(
-                                    "创建于 {}；最近活动 {}",
-                                    Self::stamp(session.created_ms),
-                                    Self::stamp(session.last_active_ms),
-                                ));
-                                let attachable = Self::attachable(session, active, pending, handle);
-                                let hover = if session.id == 0 {
-                                    "编号 0 在请求里表示新建 Shell，不能用来接入"
-                                } else {
-                                    "接回这个远端会话，远端会重放它当前的屏幕"
-                                };
-                                if ui
-                                    .add_enabled(attachable, egui::Button::new("接入"))
-                                    .on_hover_text(hover)
-                                    .clicked()
-                                {
-                                    open = Some(session.id);
-                                }
-                                if session.state == "exited" {
-                                    // Nothing left to terminate.
-                                } else if confirm_end == Some(session.id) {
-                                    if ui.button("确认结束").clicked() {
-                                        end_session = Some(session.id);
-                                        confirm_end = None;
-                                    }
-                                    if ui.button("取消").clicked() {
-                                        confirm_end = None;
-                                    }
-                                } else if ui
-                                    .button("结束")
-                                    .on_hover_text("结束远端 Shell（会终止进程）")
-                                    .clicked()
-                                {
-                                    confirm_end = Some(session.id);
-                                }
-                            });
+                                .corner_radius(crate::ui::theme::CONTROL_RADIUS)
+                                .inner_margin(egui::Margin::symmetric(12, 8))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal(|ui| {
+                                        let fg = if is_current { p.on_selected } else { p.text };
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{}  ·  {}",
+                                                session.name, session.shell
+                                            ))
+                                            .size(crate::ui::theme::COMPACT_TEXT)
+                                            .color(fg)
+                                            .strong(),
+                                        )
+                                        .on_hover_text(format!(
+                                            "创建于 {}；最近活动 {}",
+                                            Self::stamp(session.created_ms),
+                                            Self::stamp(session.last_active_ms),
+                                        ));
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "#{} · {}",
+                                                session.id, session.state
+                                            ))
+                                            .size(crate::ui::theme::TINY)
+                                            .color(if is_current {
+                                                p.on_selected.gamma_multiply(0.85)
+                                            } else {
+                                                p.muted
+                                            }),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                if session.state == "exited" {
+                                                    // Nothing left to terminate.
+                                                } else if confirm_end == Some(session.id) {
+                                                    if pill_btn(
+                                                        ui,
+                                                        "取消",
+                                                        p.surface_high,
+                                                        p.text,
+                                                        egui::Stroke::new(1.0, p.line),
+                                                        true,
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        confirm_end = None;
+                                                    }
+                                                    if pill_btn(
+                                                        ui,
+                                                        "确认结束",
+                                                        p.danger_fill,
+                                                        p.on_danger,
+                                                        egui::Stroke::NONE,
+                                                        true,
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        end_session = Some(session.id);
+                                                        confirm_end = None;
+                                                    }
+                                                } else if pill_btn(
+                                                    ui,
+                                                    "结束",
+                                                    p.surface_high,
+                                                    crate::ui::theme::RED,
+                                                    egui::Stroke::new(
+                                                        1.0,
+                                                        crate::ui::theme::RED.gamma_multiply(0.35),
+                                                    ),
+                                                    true,
+                                                )
+                                                .on_hover_text("结束远端 Shell（会终止进程）")
+                                                .clicked()
+                                                {
+                                                    confirm_end = Some(session.id);
+                                                }
+                                                let attachable = Self::attachable(
+                                                    session, active, pending, handle,
+                                                );
+                                                let hover = if session.id == 0 {
+                                                    "编号 0 在请求里表示新建 Shell，不能用来接入"
+                                                } else {
+                                                    "接回这个远端会话，远端会重放它当前的屏幕"
+                                                };
+                                                if pill_btn(
+                                                    ui,
+                                                    if is_current { "当前" } else { "接入" },
+                                                    p.selected,
+                                                    p.on_selected,
+                                                    egui::Stroke::NONE,
+                                                    attachable,
+                                                )
+                                                .on_hover_text(hover)
+                                                .clicked()
+                                                {
+                                                    open = Some(session.id);
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
                         }
                     });
             });
+        ctx.data_mut(|d| {
+            if let Some(id) = confirm_end {
+                d.insert_temp(confirm_key, id);
+            } else {
+                d.remove::<u32>(confirm_key);
+            }
+        });
         for bytes in terminal_inputs {
             self.send_bytes(epoch, &bytes);
         }
@@ -1436,7 +1744,6 @@ impl Terminal {
         } else if refresh {
             self.request_list();
         }
-
     }
 }
 #[cfg(test)]

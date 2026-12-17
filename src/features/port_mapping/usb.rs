@@ -1,8 +1,11 @@
 //! Explicit, window-owned Linux USB device forwarding with the built-in
 //! Rust usbip engine. Never starts with a saved rule; the remote side must
 //! run the built-in relay and attach.
-use super::{Protocol, service::Handle};
+use super::Protocol;
 use super::usbip::StopFlag;
+use crate::ui::theme;
+use egui::{RichText, Stroke, vec2};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
 
 fn append_error(buffer: &mut Vec<u8>, bytes: &[u8]) {
@@ -193,21 +196,23 @@ struct ServeJob {
 }
 
 pub(super) struct Forward {
-    device: String,
+    devices_by_rule: HashMap<u64, String>,
     rule: Option<u64>,
     job: Option<ServeJob>,
     active_rule: Option<super::Rule>,
     message: String,
+    message_rule: Option<u64>,
     errors: Arc<Mutex<Vec<u8>>>,
 }
 impl Default for Forward {
     fn default() -> Self {
         Self {
-            device: String::new(),
+            devices_by_rule: HashMap::new(),
             rule: None,
             job: None,
             active_rule: None,
             message: String::new(),
+            message_rule: None,
             errors: Arc::default(),
         }
     }
@@ -225,9 +230,26 @@ impl ServeJob {
     }
 }
 
+fn device_caution(device: &UsbDevice) -> String {
+    match device.kind {
+        "安全密钥" => "⚠ 安全密钥（passkey/FIDO）正在转发：本机的触控与验证请求将被对面接管，认证须在对面完成。".into(),
+        "指纹" => "⚠ 指纹设备正在转发：本机登录时指纹识别不可用，恢复需等待转发停止。".into(),
+        "摄像头" => "⚠ 摄像头正在转发：本机应用将无法打开该摄像头。".into(),
+        "音频" => "⚠ 音频设备正在转发：本机声音将不再经过此设备。".into(),
+        "存储" => "⚠ 存储设备正在转发：转发期间请勿在本机读写该设备。".into(),
+        "集线器" => "⚠ 正在转发整个集线器：其下所有子设备都会被对面接管，通常应只转发末端设备。".into(),
+        "输入/HID" => format!(
+            "⚠ 正在转发{}：转发期间本机将收不到它的输入。",
+            device.hid_hint
+        ),
+        _ => String::new(),
+    }
+}
+
 impl Forward {
     fn stop(&mut self) {
         self.active_rule = None;
+        self.rule = None;
         if let Some(mut job) = self.job.take() {
             job.stop();
         }
@@ -240,138 +262,336 @@ impl Forward {
                     eligible(rule, status) && self.active_rule.as_ref() == Some(rule)
                 }))
         {
+            self.message_rule = self.active_rule.as_ref().map(|r| r.id);
             self.stop();
             self.message = "转发不可用，已停止 USB 服务端".into();
         }
     }
-    pub(super) fn show(&mut self, ui: &mut egui::Ui, handle: &Handle) {
-        let state = handle.snapshot();
-        self.enforce_route(&state);
-        let selected = state.rules.iter().find(|(rule, status)| {
-            Some(rule.id) == self.rule && eligible(rule, status)
-        });
-        let available = devices();
+
+    pub(super) fn tick(&mut self, state: &super::service::Snapshot) {
+        self.enforce_route(state);
         if let Some(job) = self.job.as_mut()
             && !job.is_running()
         {
+            self.message_rule = self.active_rule.as_ref().map(|r| r.id);
             job.stop();
             self.job = None;
             self.active_rule = None;
+            self.rule = None;
             self.message = "USB 服务端已退出；请检查设备占用、远端 relay 与 usbip attach".into();
         }
-        egui::CollapsingHeader::new(if self.job.is_some() {
-            "● Linux USB 设备正在转发（展开可停止）"
-        } else {
-            "Linux USB 设备转发（实验性）"
-        })
-        .id_salt("usb-forward-panel")
-        .show(ui, |ui| {
-            ui.label("先在远端 modprobe vhci_hcd，再由对面 usbip attach 接管设备。本机设备将直接暴露给对面，用完请停止。");
-            if !self.device.is_empty() && !available.iter().any(|d| d.busid == self.device) {
-                ui.label("所选设备当前不在 sysfs 列表中，可能已拔出。");
-            }
-            if let Some(selected_device) = available.iter().find(|d| d.busid == self.device) {
-                let hint: String = match selected_device.kind {
-                    "安全密钥" => "⚠ 安全密钥（passkey/FIDO）正在转发：本机的触控与验证请求将被对面接管，认证须在对面完成。".into(),
-                    "指纹" => "⚠ 指纹设备正在转发：本机登录时指纹识别不可用，恢复需等待转发停止。".into(),
-                    "摄像头" => "⚠ 摄像头正在转发：本机应用将无法打开该摄像头。".into(),
-                    "音频" => "⚠ 音频设备正在转发：本机声音将不再经过此设备。".into(),
-                    "存储" => "⚠ 存储设备正在转发：转发期间请勿在本机读写该设备。".into(),
-                    "集线器" => "⚠ 正在转发整个集线器：其下所有子设备都会被对面接管，通常应只转发末端设备。".into(),
-                    "输入/HID" => format!(
-                        "⚠ 正在转发{}：转发期间本机将收不到它的输入。",
-                        selected_device.hid_hint
-                    ),
-                    _ => String::new(),
-                };
-                ui.label(hint);
-            }
-            ui.add_enabled_ui(self.job.is_none(), |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("设备");
-                    if available.is_empty() {
-                        ui.label("未发现 USB 设备节点");
-                    } else {
-                        if !available.iter().any(|d| d.busid == self.device) {
-                            self.device.clear();
-                        }
-                        egui::ComboBox::from_id_salt("usb-forward-device")
-                            .selected_text(if self.device.is_empty() {
-                                "选择 USB 设备".to_string()
-                            } else {
-                                available
-                                    .iter()
-                                    .find(|d| d.busid == self.device)
-                                    .map(|d| d.label.clone())
-                                    .unwrap_or_else(|| self.device.clone())
-                            })
-                            .show_ui(ui, |ui| {
-                                for device in &available {
-                                    ui.selectable_value(&mut self.device, device.busid.clone(), &device.label);
-                                }
-                            });
-                    }
-                    egui::ComboBox::from_id_salt("usb-forward-rule")
-                        .selected_text(selected.map(|(rule, _)| rule.name.as_str()).unwrap_or("选择已监听的 TCP 规则"))
-                        .show_ui(ui, |ui| {
-                            for (rule, status) in &state.rules {
-                                if eligible(rule, status) {
-                                    ui.selectable_value(&mut self.rule, Some(rule.id), &rule.name);
-                                }
-                            }
-                        });
-                });
-            });
-            if self.job.is_some() {
-                if ui.button("停止 USB 转发").clicked() {
-                    self.stop();
-                    self.message = "USB 服务端已停止；请在对面执行 usbip detach".into();
-                }
-            } else if ui
-                .add_enabled(
-                    state.connected && state.enabled && selected.is_some() && !self.device.is_empty(),
-                    egui::Button::new("开始转发"),
-                )
-                .clicked()
+    }
+
+    pub(super) fn is_running_for(&self, rule_id: u64) -> bool {
+        self.job.is_some() && self.active_rule.as_ref().is_some_and(|r| r.id == rule_id)
+    }
+
+    fn start_for(&mut self, rule: &super::Rule) {
+        let device = self
+            .devices_by_rule
+            .get(&rule.id)
+            .cloned()
+            .unwrap_or_default();
+        if device.is_empty() {
+            return;
+        }
+        // Pure in-process engine: validates the busid, opens the
+        // usbfs node, then speaks usbip over the loopback rule.
+        let stop: StopFlag = Arc::default();
+        let errors: Arc<Mutex<Vec<u8>>> = Arc::default();
+        self.errors = Arc::clone(&errors);
+        let port = rule.local_port;
+        let worker_stop = Arc::clone(&stop);
+        let worker_errors = Arc::clone(&errors);
+        let handle = std::thread::spawn(move || {
+            let result = super::usbip::serve(&device, port, &worker_stop);
+            if let Err(error) = result
+                && !super::usbip::is_stop_error(&error)
             {
-                if let Some((rule, _)) = selected {
-                    // Pure in-process engine: validates the busid, opens the
-                    // usbfs node, then speaks usbip over the loopback rule.
-                    let stop: StopFlag = Arc::default();
-                    let errors: Arc<Mutex<Vec<u8>>> = Arc::default();
-                    self.errors = Arc::clone(&errors);
-                    let device = self.device.clone();
-                    let port = rule.local_port;
-                    let worker_stop = Arc::clone(&stop);
-                    let worker_errors = Arc::clone(&errors);
-                    let handle = std::thread::spawn(move || {
-                        let result = super::usbip::serve(&device, port, &worker_stop);
-                        if let Err(error) = result
-                            && !super::usbip::is_stop_error(&error)
-                        {
-                            append_error(&mut super::lock(&worker_errors), format!("{error:#}\n").as_bytes());
-                        }
-                    });
-                    self.active_rule = Some(rule.clone());
-                    self.job = Some(ServeJob {
-                        stop,
-                        handle: Some(handle),
-                    });
-                    self.message = "USB 服务端已启动；请在对面执行 usbip attach".into();
-                }
-            }
-            if !self.message.is_empty() {
-                ui.label(&self.message);
-            }
-            let errors = super::lock(&self.errors);
-            if !errors.is_empty() {
-                egui::CollapsingHeader::new("USB 服务端错误详情").show(ui, |ui| {
-                    egui::ScrollArea::vertical().max_height(100.0).show(ui, |ui| {
-                        ui.monospace(String::from_utf8_lossy(&errors));
-                    });
-                });
+                append_error(
+                    &mut super::lock(&worker_errors),
+                    format!("{error:#}\n").as_bytes(),
+                );
             }
         });
+        self.rule = Some(rule.id);
+        self.active_rule = Some(rule.clone());
+        self.job = Some(ServeJob {
+            stop,
+            handle: Some(handle),
+        });
+        self.message_rule = Some(rule.id);
+        self.message = "USB 服务端已启动；请在对面执行 usbip attach".into();
+    }
+
+    pub(super) fn render_editor_fields(&mut self, ui: &mut egui::Ui, rule_id: u64) {
+        let p = theme::live();
+        let locked = self.is_running_for(rule_id);
+        let available = devices();
+        let dev = self.devices_by_rule.entry(rule_id).or_default();
+        if !dev.is_empty() && !available.iter().any(|d| d.busid == *dev) {
+            dev.clear();
+        }
+        egui::Frame::new()
+            .fill(p.surface)
+            .stroke(Stroke::new(1.0, p.line))
+            .corner_radius(theme::CONTROL_RADIUS)
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new("本机 USB 设备绑定（usbip 内置中继）")
+                        .size(theme::COMPACT_TEXT)
+                        .color(p.text)
+                        .strong(),
+                );
+                ui.label(
+                    RichText::new("先在远端 modprobe vhci_hcd 并由对面 usbip attach 接管；本机设备将直接暴露给对面。")
+                        .size(theme::TINY)
+                        .color(p.muted),
+                );
+                ui.add_space(8.0);
+                ui.add_enabled_ui(!locked, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("USB 设备").size(theme::SMALL).color(p.muted));
+                        if available.is_empty() {
+                            ui.label(
+                                RichText::new("未发现 USB 设备节点")
+                                    .size(theme::SMALL)
+                                    .color(p.muted),
+                            );
+                        } else {
+                            egui::ComboBox::from_id_salt(("editor-usb-dev", rule_id))
+                                .width((ui.available_width() - 8.0).max(200.0))
+                                .selected_text(if dev.is_empty() {
+                                    "选择要转发的 USB 设备".to_string()
+                                } else {
+                                    available
+                                        .iter()
+                                        .find(|d| d.busid == *dev)
+                                        .map(|d| d.label.clone())
+                                        .unwrap_or_else(|| dev.clone())
+                                })
+                                .show_ui(ui, |ui| {
+                                    for device in &available {
+                                        ui.selectable_value(
+                                            dev,
+                                            device.busid.clone(),
+                                            &device.label,
+                                        );
+                                    }
+                                });
+                        }
+                    });
+                });
+                if let Some(selected_device) = available.iter().find(|d| d.busid == *dev) {
+                    let hint = device_caution(selected_device);
+                    if !hint.is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(hint).size(theme::TINY).color(theme::AMBER));
+                    }
+                }
+            });
+    }
+
+    pub(super) fn render_rule_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        rule: &super::Rule,
+        status: &super::RuleStatus,
+        state: &super::service::Snapshot,
+    ) {
+        let p = theme::live();
+        let running_here = self.is_running_for(rule.id);
+        let running_other = self.job.is_some() && !running_here;
+        let available = devices();
+
+        let mut start_clicked = false;
+        let mut stop_clicked = false;
+
+        let dev_entry = self.devices_by_rule.entry(rule.id).or_default();
+        let missing_device =
+            !dev_entry.is_empty() && !available.iter().any(|d| d.busid == *dev_entry);
+        if !running_here && missing_device {
+            dev_entry.clear();
+        }
+        let has_device = !dev_entry.is_empty();
+        let can_start = state.connected
+            && state.enabled
+            && eligible(rule, status)
+            && has_device
+            && !running_other;
+        let caution = available
+            .iter()
+            .find(|d| d.busid == *dev_entry)
+            .map(device_caution)
+            .unwrap_or_default();
+
+        egui::Frame::new()
+            .fill(if running_here {
+                p.selected.gamma_multiply(0.55)
+            } else {
+                p.surface
+            })
+            .stroke(Stroke::new(
+                1.0,
+                if running_here {
+                    p.accent.gamma_multiply(0.45)
+                } else {
+                    p.line.gamma_multiply(0.75)
+                },
+            ))
+            .corner_radius(theme::CONTROL_RADIUS)
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    egui::Frame::new()
+                        .fill(if running_here {
+                            theme::GREEN.gamma_multiply(0.18)
+                        } else {
+                            p.selected
+                        })
+                        .corner_radius(theme::PILL_RADIUS)
+                        .inner_margin(egui::Margin::symmetric(8, 3))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(if running_here {
+                                    "● USB 转发中"
+                                } else {
+                                    "USB 设备"
+                                })
+                                .size(theme::TINY)
+                                .color(if running_here {
+                                    theme::GREEN
+                                } else {
+                                    p.on_selected
+                                }),
+                            );
+                        });
+
+                    ui.add_enabled_ui(!running_here, |ui| {
+                        if available.is_empty() {
+                            ui.label(
+                                RichText::new("未发现 USB 设备节点")
+                                    .size(theme::SMALL)
+                                    .color(p.muted),
+                            );
+                        } else {
+                            let combo_w = (ui.available_width() - 108.0).clamp(160.0, 420.0);
+                            egui::ComboBox::from_id_salt(("rule-usb-dev", rule.id))
+                                .width(combo_w)
+                                .selected_text(if dev_entry.is_empty() {
+                                    "选择 USB 设备".to_string()
+                                } else {
+                                    available
+                                        .iter()
+                                        .find(|d| d.busid == *dev_entry)
+                                        .map(|d| d.label.clone())
+                                        .unwrap_or_else(|| dev_entry.clone())
+                                })
+                                .show_ui(ui, |ui| {
+                                    for device in &available {
+                                        ui.selectable_value(
+                                            dev_entry,
+                                            device.busid.clone(),
+                                            &device.label,
+                                        );
+                                    }
+                                });
+                        }
+                    });
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if running_here {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("停止转发")
+                                            .size(theme::SMALL)
+                                            .color(p.on_danger),
+                                    )
+                                    .fill(p.danger_fill)
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(theme::PILL_RADIUS)
+                                    .min_size(vec2(88.0, 26.0)),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
+                                stop_clicked = true;
+                            }
+                        } else {
+                            let btn = ui.add_enabled(
+                                can_start,
+                                egui::Button::new(
+                                    RichText::new("开始转发")
+                                        .size(theme::SMALL)
+                                        .color(if can_start {
+                                            p.on_primary
+                                        } else {
+                                            p.disabled
+                                        }),
+                                )
+                                .fill(if can_start { p.accent } else { p.surface_high })
+                                .stroke(Stroke::NONE)
+                                .corner_radius(theme::PILL_RADIUS)
+                                .min_size(vec2(88.0, 26.0)),
+                            );
+                            let btn = if can_start {
+                                btn.on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text("启动内置 usbip 服务端；需在远端 modprobe vhci_hcd 并执行 usbip attach")
+                            } else if running_other {
+                                btn.on_disabled_hover_text("已有另一条规则正在转发 USB 设备，请先停止")
+                            } else if !has_device {
+                                btn.on_disabled_hover_text("请先选择要转发的 USB 设备")
+                            } else {
+                                btn.on_disabled_hover_text("请先开启端口转发服务并等待本规则进入监听状态")
+                            };
+                            if btn.clicked() {
+                                start_clicked = true;
+                            }
+                        }
+                    });
+                });
+
+                if !caution.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(caution).size(theme::TINY).color(theme::AMBER));
+                }
+                if self.message_rule == Some(rule.id) && !self.message.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(&self.message)
+                            .size(theme::TINY)
+                            .color(p.muted),
+                    );
+                }
+                if self.message_rule == Some(rule.id) {
+                    let errors = super::lock(&self.errors);
+                    if !errors.is_empty() {
+                        ui.add_space(4.0);
+                        egui::CollapsingHeader::new("USB 服务端错误详情")
+                            .id_salt(("usb-err", rule.id))
+                            .show(ui, |ui| {
+                                egui::ScrollArea::vertical()
+                                    .max_height(88.0)
+                                    .show(ui, |ui| {
+                                        ui.monospace(String::from_utf8_lossy(&errors));
+                                    });
+                            });
+                    }
+                }
+            });
+
+        if stop_clicked {
+            self.message_rule = Some(rule.id);
+            self.stop();
+            self.message = "USB 服务端已停止；请在对面执行 usbip detach".into();
+        } else if start_clicked {
+            self.start_for(rule);
+        }
     }
 }
 
@@ -397,6 +617,7 @@ mod tests {
             protocol: Protocol::Tcp,
             udp_realtime: false,
             usb_relay: true,
+            camera_forward: false,
         }
     }
 

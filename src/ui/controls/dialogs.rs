@@ -14,10 +14,11 @@ pub(crate) enum DialogIcon {
 }
 
 fn paint_dialog_icon(ui: &mut egui::Ui, rect: Rect, icon: DialogIcon) {
+    let live = theme::live();
     let color = match icon {
         DialogIcon::Required | DialogIcon::Warning => theme::AMBER,
         DialogIcon::Error => theme::RED,
-        _ => theme::ACCENT,
+        _ => live.accent,
     };
     let p = ui.painter_at(rect);
     p.circle_filled(
@@ -111,10 +112,11 @@ pub(crate) fn dialog_header(
             row.bottom(),
         ),
     );
+    let live = theme::live();
     let mut job = egui::text::LayoutJob::simple_singleline(
         title.into(),
         FontId::proportional(theme::DIALOG_HEADING),
-        TEXT,
+        live.text,
     );
     job.wrap.max_width = title_rect.width().max(0.);
     job.wrap.max_rows = 1;
@@ -123,16 +125,27 @@ pub(crate) fn dialog_header(
     ui.painter().galley(
         title_rect.left_center() - vec2(0., galley.size().y / 2.),
         galley,
-        TEXT,
+        live.text,
     );
     let close = if closable {
-        ui.scope_builder(
-            egui::UiBuilder::new()
-                .id_salt("dialog-close")
-                .max_rect(close_rect),
-            |ui| super::close_button(ui, "关闭", h).clicked(),
-        )
-        .inner
+        let response = ui
+            .interact(close_rect, ui.id().with("dialog-close"), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        if response.hovered() {
+            ui.painter()
+                .circle_filled(close_rect.center(), close_rect.width() / 2.0, live.hover);
+        }
+        paint_close(
+            ui.painter(),
+            close_rect,
+            if response.hovered() {
+                live.text
+            } else {
+                live.muted
+            },
+        );
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "关闭"));
+        response.on_hover_text("关闭").clicked()
     } else {
         false
     };
@@ -244,21 +257,41 @@ fn action_button(
     hint: &str,
     disabled_hint: Option<&str>,
 ) -> bool {
+    let live = theme::live();
+    let button = if danger {
+        egui::Button::new(RichText::new(label).color(live.on_danger).strong())
+            .fill(live.danger_fill)
+            .stroke(Stroke::NONE)
+            .corner_radius(theme::PILL_RADIUS)
+            .min_size(vec2(72.0, theme::CONTROL_HEIGHT))
+    } else if primary {
+        egui::Button::new(
+            RichText::new(label)
+                .color(if enabled {
+                    live.on_primary
+                } else {
+                    live.disabled
+                })
+                .strong(),
+        )
+        .fill(if enabled { live.accent } else { live.surface })
+        .stroke(Stroke::NONE)
+        .corner_radius(theme::PILL_RADIUS)
+        .min_size(vec2(72.0, theme::CONTROL_HEIGHT))
+    } else {
+        egui::Button::new(RichText::new(label).color(live.text))
+            .fill(live.surface)
+            .stroke(Stroke::new(1.0, live.line))
+            .corner_radius(theme::PILL_RADIUS)
+            .min_size(vec2(72.0, theme::CONTROL_HEIGHT))
+    };
     ui.scope_builder(
         egui::UiBuilder::new()
             .id_salt(("dialog-action", label))
             .max_rect(rect),
         |ui| {
             let response = ui
-                .add_enabled_ui(enabled, |ui| {
-                    if danger {
-                        ui.put(rect, super::danger(label).truncate())
-                    } else if primary {
-                        ui.put(rect, super::primary(label).truncate())
-                    } else {
-                        ui.put(rect, super::secondary(label).truncate())
-                    }
-                })
+                .add_enabled_ui(enabled, |ui| ui.put(rect, button.truncate()))
                 .inner;
             let response = if hint.is_empty() {
                 response

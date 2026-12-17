@@ -477,6 +477,10 @@ pub(crate) struct Rule {
     /// relay instead of dialing a target service (usbip forwarding).
     #[serde(default)]
     pub usb_relay: bool,
+    /// Marks this TCP rule as a Linux local camera capture/send route so its
+    /// camera device and start/stop controls live directly inside the rule row.
+    #[serde(default)]
+    pub camera_forward: bool,
 }
 impl Rule {
     pub(crate) fn validate(&self) -> Result<()> {

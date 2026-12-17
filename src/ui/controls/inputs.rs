@@ -12,6 +12,7 @@ fn margin(height: f32) -> egui::Margin {
 /// Standard form fields and compact toolbar fields use the same colors and
 /// typography; the reserved atom also keeps an empty TextEdit at its full height.
 pub(crate) fn singleline(value: &mut String, height: f32) -> egui::TextEdit<'_> {
+    let p = theme::live();
     let margin = margin(height);
     egui::TextEdit::singleline(value)
         .font(FontId::proportional(if height >= theme::CONTROL_HEIGHT {
@@ -19,8 +20,8 @@ pub(crate) fn singleline(value: &mut String, height: f32) -> egui::TextEdit<'_> 
         } else {
             theme::COMPACT_TEXT
         }))
-        .background_color(theme::SURFACE_HIGH)
-        .text_color(theme::TEXT)
+        .background_color(p.surface)
+        .text_color(p.text)
         .prefix(egui::Atom {
             size: Some(vec2(
                 0.,
@@ -47,9 +48,10 @@ pub(crate) fn number_input(ui: &mut Ui, size: Vec2, value: egui::DragValue<'_>) 
                 vec2(margin.left as f32, ((size.y - text_height) / 2.).max(0.));
             ui.spacing_mut().interact_size = size;
             ui.style_mut().drag_value_text_style = egui::TextStyle::Body;
+            let p = theme::live();
             let inactive = &mut ui.style_mut().visuals.widgets.inactive;
-            inactive.bg_fill = theme::SURFACE_HIGH;
-            inactive.weak_bg_fill = theme::SURFACE_HIGH;
+            inactive.bg_fill = p.surface;
+            inactive.weak_bg_fill = p.surface;
             ui.add_sized(size, value)
         },
     )

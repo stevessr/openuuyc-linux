@@ -102,6 +102,7 @@ enum Dialog {
 }
 enum Action {
     Browse(String),
+    Peek(String),
     History(String),
     Transfer,
     Create,
@@ -114,6 +115,8 @@ impl crate::ui::App for Window {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
+        theme::sync_egui(ui.ctx());
+        let p = theme::live();
         let s = self.handle.snapshot();
         if s.connected && (!self.ready || self.connection_generation != s.connection_generation) {
             self.ready = true;
@@ -130,14 +133,14 @@ impl crate::ui::App for Window {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(theme::BG)
+                    .fill(p.bg)
                     .inner_margin(theme::FILES_MARGIN),
             )
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 4.;
                 ui.horizontal(|ui| {
                     let (icon, _) = ui.allocate_exact_size(vec2(26., 30.), egui::Sense::hover());
-                    files::paint_icon(ui.painter(), icon, Icon::Computer, theme::MUTED);
+                    files::paint_icon(ui.painter(), icon, Icon::Computer, p.muted);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .add_enabled(
@@ -170,7 +173,7 @@ impl crate::ui::App for Window {
                             .color(if s.connected {
                                 theme::GREEN
                             } else {
-                                theme::MUTED
+                                p.muted
                             }),
                         );
                         if s.connected {
@@ -180,7 +183,10 @@ impl crate::ui::App for Window {
                         }
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             ui.add(
-                                egui::Label::new(RichText::new(&self.alias).strong()).truncate(),
+                                egui::Label::new(
+                                    RichText::new(&self.alias).color(p.text).strong(),
+                                )
+                                .truncate(),
                             );
                         });
                     });
@@ -244,6 +250,7 @@ impl crate::ui::App for Window {
                     left,
                     &mut self.local,
                     &s.local,
+                    &s.peek,
                     false,
                     &self.alias,
                     s.connected,
@@ -256,6 +263,7 @@ impl crate::ui::App for Window {
                     right,
                     &mut self.remote,
                     &s.remote,
+                    &s.peek,
                     true,
                     &self.alias,
                     s.connected,
@@ -330,6 +338,9 @@ impl Window {
                 };
                 pane.visit(&path);
                 self.submit(Command::Browse(remote, path));
+            }
+            Action::Peek(path) => {
+                self.submit(Command::Peek(remote, path));
             }
             Action::History(path) => self.submit(Command::Browse(remote, path)),
             Action::Create => {
@@ -423,8 +434,10 @@ impl Window {
     }
 }
 fn operation_prompt(ctx: &egui::Context, d: &mut Dialog, policy: &mut i32) -> (bool, bool) {
+    let p = theme::live();
     let mut yes = false;
     let mut no = false;
+    let mut submit_by_enter = false;
     let response = egui::Modal::new(egui::Id::new("file-operation"))
         .frame(controls::dialog_frame())
         .show(ctx, |ui| {
@@ -452,20 +465,36 @@ fn operation_prompt(ctx: &egui::Context, d: &mut Dialog, policy: &mut i32) -> (b
                 },
                 true,
             );
-            let mut enter_submit = false;
+            let can_confirm = match d {
+                Dialog::Create(_, _, name, _) | Dialog::Rename(_, _, name, _) => {
+                    !name.trim().is_empty()
+                }
+                _ => true,
+            };
             match d {
                 Dialog::Transfer(records) => {
-                    ui.label(format!("{} 个项目", records.len()));
+                    ui.label(
+                        RichText::new(format!("{} 个项目", records.len())).color(p.text),
+                    );
                     egui::ScrollArea::vertical()
                         .id_salt("file-transfer-confirm-items")
                         .max_height(120.)
                         .show(ui, |ui| {
                             for record in records.iter() {
-                                ui.add(egui::Label::new(&record.source).truncate());
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&record.source).color(p.text),
+                                    )
+                                    .truncate(),
+                                );
                             }
                         });
                     if let Some(r) = records.first() {
-                        ui.label(format!("目标：{}", r.destination));
+                        ui.label(
+                            RichText::new(format!("目标：{}", r.destination))
+                                .size(theme::SMALL)
+                                .color(p.muted),
+                        );
                     }
                     ui.add_space(12.);
                     egui::ComboBox::from_id_salt("file-conflict")
@@ -480,56 +509,132 @@ fn operation_prompt(ctx: &egui::Context, d: &mut Dialog, policy: &mut i32) -> (b
                             ui.selectable_value(policy, 3, "同名时跳过");
                         });
                 }
-                Dialog::Create(_, path, name, focus) | Dialog::Rename(_, path, name, focus) => {
-                    ui.label(path.as_str());
-                    let input = ui.add_sized(
+                Dialog::Create(_, path, name, focus) => {
+                    egui::Frame::new()
+                        .fill(p.surface)
+                        .stroke(egui::Stroke::new(1.0, p.line))
+                        .corner_radius(theme::CONTROL_RADIUS)
+                        .inner_margin(egui::Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("所在目录：{path}"))
+                                        .size(theme::SMALL)
+                                        .color(p.muted),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(path.as_str());
+                        });
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new("文件夹名称")
+                            .size(theme::COMPACT_TEXT)
+                            .color(p.muted),
+                    );
+                    ui.add_space(4.0);
+                    let edit = ui.add_sized(
                         [ui.available_width(), theme::CONTROL_HEIGHT],
-                        controls::singleline(name, theme::CONTROL_HEIGHT).hint_text("请输入名称"),
+                        controls::singleline(name, theme::CONTROL_HEIGHT)
+                            .hint_text("输入新文件夹名称"),
                     );
                     if *focus {
-                        input.request_focus();
+                        edit.request_focus();
                         *focus = false;
                     }
-                    if input.lost_focus()
-                        && !name.trim().is_empty()
-                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                    {
-                        enter_submit = true;
+                    if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        submit_by_enter = true;
+                    }
+                }
+                Dialog::Rename(_, path, name, focus) => {
+                    egui::Frame::new()
+                        .fill(p.surface)
+                        .stroke(egui::Stroke::new(1.0, p.line))
+                        .corner_radius(theme::CONTROL_RADIUS)
+                        .inner_margin(egui::Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(path.as_str())
+                                        .size(theme::SMALL)
+                                        .color(p.muted),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(path.as_str());
+                        });
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new("新名称")
+                            .size(theme::COMPACT_TEXT)
+                            .color(p.muted),
+                    );
+                    ui.add_space(4.0);
+                    let edit = ui.add_sized(
+                        [ui.available_width(), theme::CONTROL_HEIGHT],
+                        controls::singleline(name, theme::CONTROL_HEIGHT)
+                            .hint_text("输入新的文件或文件夹名称"),
+                    );
+                    if *focus {
+                        edit.request_focus();
+                        *focus = false;
+                    }
+                    if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        submit_by_enter = true;
                     }
                 }
                 Dialog::Delete(remote, e) => {
-                    ui.label(format!(
-                        "{}：{}",
-                        if *remote { "远端" } else { "本机" },
-                        e.full_path
-                    ));
-                    ui.label(if e.entry_type < 4 {
-                        "将永久删除此文件夹及其中全部内容。"
-                    } else {
-                        "将永久删除此文件，无法撤销。"
-                    });
+                    egui::Frame::new()
+                        .fill(p.surface)
+                        .stroke(egui::Stroke::new(1.0, p.line))
+                        .corner_radius(theme::CONTROL_RADIUS)
+                        .inner_margin(egui::Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!(
+                                        "{}：{}",
+                                        if *remote { "远端" } else { "本机" },
+                                        e.full_path
+                                    ))
+                                    .size(theme::SMALL)
+                                    .color(p.muted),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&e.full_path);
+                        });
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(if e.entry_type < 4 {
+                            "将永久删除此文件夹及其中全部内容。"
+                        } else {
+                            "将永久删除此文件，无法撤销。"
+                        })
+                        .color(p.text),
+                    );
                 }
                 Dialog::Cancel(_) => {
-                    ui.label("停止此任务并清理未完成的临时文件。已完成的文件会保留。");
+                    ui.label(
+                        RichText::new("停止此任务并清理未完成的临时文件。已完成的文件会保留。")
+                            .color(p.text),
+                    );
                 }
             }
-            let valid = match d {
-                Dialog::Create(_, _, name, _) | Dialog::Rename(_, _, name, _) => {
-                    !name.trim().is_empty()
-                }
-                _ => true,
-            };
             let (accept, dismiss) = crate::ui::controls::dialog_actions(
                 ui,
                 Some(
                     crate::ui::controls::DialogAction::new("确认")
-                        .enabled(valid)
-                        .disabled_hint((!valid).then_some("请输入名称"))
+                        .enabled(can_confirm)
+                        .disabled_hint((!can_confirm).then_some("请输入名称"))
                         .danger(matches!(d, Dialog::Delete(..) | Dialog::Cancel(..))),
                 ),
                 Some("取消"),
             );
-            yes = accept || enter_submit;
+            yes = accept || (submit_by_enter && can_confirm);
             no |= dismiss;
         });
     (yes, no || response.should_close())

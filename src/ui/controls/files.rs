@@ -69,6 +69,7 @@ pub(crate) fn button_at(
     enabled: bool,
     style: ButtonStyle,
 ) -> Response {
+    let p = theme::live();
     let response = ui.interact(
         rect,
         ui.id().with(label),
@@ -84,24 +85,22 @@ pub(crate) fn button_at(
         response
     };
     let fill = match style {
-        ButtonStyle::Primary if !enabled => theme::ACCENT.gamma_multiply(0.45),
-        ButtonStyle::Primary if response.is_pointer_button_down_on() => theme::ACCENT_ACTIVE,
-        ButtonStyle::Primary if response.hovered() => theme::ACCENT_HOVER,
-        ButtonStyle::Primary => theme::ACCENT,
-        ButtonStyle::Secondary if enabled && response.is_pointer_button_down_on() => theme::ACTIVE,
-        ButtonStyle::Secondary if enabled && response.hovered() => theme::HOVER,
-        ButtonStyle::Secondary => theme::SURFACE,
-        ButtonStyle::Quiet if enabled && response.is_pointer_button_down_on() => theme::ACTIVE,
-        ButtonStyle::Quiet if enabled && response.hovered() => theme::HOVER,
+        ButtonStyle::Primary if !enabled => p.accent.gamma_multiply(0.45),
+        ButtonStyle::Primary => p.accent,
+        ButtonStyle::Secondary if enabled && response.is_pointer_button_down_on() => p.active,
+        ButtonStyle::Secondary if enabled && response.hovered() => p.hover,
+        ButtonStyle::Secondary => p.surface,
+        ButtonStyle::Quiet if enabled && response.is_pointer_button_down_on() => p.active,
+        ButtonStyle::Quiet if enabled && response.hovered() => p.hover,
         ButtonStyle::Quiet => Color32::TRANSPARENT,
     };
     let stroke = if matches!(style, ButtonStyle::Secondary) {
         Stroke::new(
             1.,
             if enabled && response.hovered() {
-                theme::BORDER_FOCUS
+                p.accent
             } else {
-                theme::LINE
+                p.line
             },
         )
     } else {
@@ -120,15 +119,11 @@ pub(crate) fn button_at(
         egui::StrokeKind::Inside,
     );
     let color = if !enabled {
-        if matches!(style, ButtonStyle::Primary) {
-            Color32::WHITE.gamma_multiply(0.6)
-        } else {
-            theme::DISABLED
-        }
+        p.disabled
     } else if matches!(style, ButtonStyle::Primary) {
-        theme::ON_PRIMARY
+        p.on_primary
     } else {
-        theme::TEXT
+        p.text
     };
     let mut job = egui::text::LayoutJob::simple_singleline(
         label.into(),
@@ -143,7 +138,11 @@ pub(crate) fn button_at(
         .with_clip_rect(rect.intersect(ui.clip_rect()))
         .galley(rect.center() - galley.size() / 2., galley, color);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
-    response
+    if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
 }
 
 pub(crate) fn icon(ui: &mut Ui, icon: Icon, label: &str, enabled: bool) -> Response {
@@ -320,18 +319,12 @@ pub(crate) fn text(ui: &Ui, rect: Rect, value: &str, color: Color32, right: bool
 }
 
 pub(crate) fn panel(ui: &Ui, rect: Rect, active: bool) {
+    let p = theme::live();
     ui.painter().rect(
         rect,
         theme::CONTROL_RADIUS,
-        theme::SIDEBAR,
-        Stroke::new(
-            1.,
-            if active {
-                theme::BORDER_FOCUS
-            } else {
-                theme::LINE
-            },
-        ),
+        p.sidebar,
+        Stroke::new(1., if active { p.accent } else { p.line }),
         egui::StrokeKind::Inside,
     );
 }
@@ -375,6 +368,7 @@ pub(crate) fn file_row(
     icon_type: &str,
     selected: bool,
 ) -> Response {
+    let p = theme::live();
     let (r, response) = ui.allocate_exact_size(
         vec2(ui.available_width(), theme::FILES_ROW_HEIGHT),
         Sense::click(),
@@ -383,11 +377,7 @@ pub(crate) fn file_row(
         ui.painter().rect_filled(
             r,
             theme::CONTROL_RADIUS,
-            if selected {
-                theme::SELECTED
-            } else {
-                theme::HOVER
-            },
+            if selected { p.selected } else { p.hover },
         );
     }
     let cols = file_columns(r);
@@ -396,7 +386,13 @@ pub(crate) fn file_row(
     let mut name_rect = cols[0];
     name_rect.min.x += 32.;
     name_rect.max.x -= 8.;
-    let elided = text(ui, name_rect, name, theme::TEXT, false);
+    let elided = text(
+        ui,
+        name_rect,
+        name,
+        if selected { p.on_selected } else { p.text },
+        false,
+    );
     text(
         ui,
         cols[1].shrink2(vec2(6., 0.)),

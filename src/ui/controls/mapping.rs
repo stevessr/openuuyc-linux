@@ -48,6 +48,7 @@ fn columns(rect: Rect) -> [Rect; 7] {
     })
 }
 pub(crate) fn mapping_table_header(ui: &mut Ui) {
+    let p = theme::live();
     let (rect, _) = ui.allocate_exact_size(
         vec2(ui.available_width(), theme::MAPPING_TABLE_HEADER),
         Sense::hover(),
@@ -62,13 +63,14 @@ pub(crate) fn mapping_table_header(ui: &mut Ui) {
             Align2::LEFT_CENTER,
             label,
             FontId::proportional(theme::SMALL),
-            theme::MUTED,
+            p.muted,
         );
     }
     ui.painter()
-        .hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, theme::LINE));
+        .hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, p.line));
 }
 pub(crate) fn mapping_row(ui: &mut Ui, row: MappingRow<'_>, last: bool) -> MappingRowAction {
+    let p = theme::live();
     let (rect, _) = ui.allocate_exact_size(
         vec2(ui.available_width(), theme::MAPPING_ROW_HEIGHT),
         Sense::hover(),
@@ -76,13 +78,13 @@ pub(crate) fn mapping_row(ui: &mut Ui, row: MappingRow<'_>, last: bool) -> Mappi
     let cells = columns(rect);
     let center = pos2(cells[0].left() + 9.0, cells[0].center().y);
     let color = if row.url.is_some() {
-        theme::ACCENT
+        p.accent
     } else if row.reachable == Some(false) {
         theme::RED
     } else {
-        theme::MUTED
+        p.muted
     };
-    let stroke = Stroke::new(theme::ICON_STROKE, color);
+    let stroke = Stroke::new(1.5, color);
     if row.url.is_some() {
         ui.painter().circle_stroke(center, 8.0, stroke);
         ui.painter().add(egui::Shape::line(
@@ -98,13 +100,13 @@ pub(crate) fn mapping_row(ui: &mut Ui, row: MappingRow<'_>, last: bool) -> Mappi
             .line_segment([center - vec2(8.0, 0.0), center + vec2(8.0, 0.0)], stroke);
     } else {
         ui.painter().rect_stroke(
-            Rect::from_center_size(center, vec2(16.0, 12.0)),
-            2,
+            Rect::from_center_size(center, vec2(16.0, 11.4)),
+            2.5,
             stroke,
             egui::StrokeKind::Inside,
         );
         ui.painter()
-            .line_segment([center + vec2(-5.0, 9.0), center + vec2(5.0, 9.0)], stroke);
+            .line_segment([center + vec2(-4.5, 8.5), center + vec2(4.5, 8.5)], stroke);
     }
     ui.interact(cells[0], ui.id().with("service-type"), Sense::hover())
         .on_hover_text(if row.url.is_some() {
@@ -117,7 +119,7 @@ pub(crate) fn mapping_row(ui: &mut Ui, row: MappingRow<'_>, last: bool) -> Mappi
     line(
         ui,
         centered_line(cells[1]),
-        RichText::new(row.name).strong(),
+        RichText::new(row.name).color(p.text).strong(),
         false,
         true,
     );
@@ -131,7 +133,7 @@ pub(crate) fn mapping_row(ui: &mut Ui, row: MappingRow<'_>, last: bool) -> Mappi
         cell.label(
             RichText::new(label)
                 .size(theme::COMPACT_TEXT)
-                .color(theme::MUTED),
+                .color(p.muted),
         );
         let response = cell.add(
             egui::Label::new(
@@ -139,9 +141,9 @@ pub(crate) fn mapping_row(ui: &mut Ui, row: MappingRow<'_>, last: bool) -> Mappi
                     .monospace()
                     .size(theme::COMPACT_TEXT)
                     .color(if index == 0 && row.url.is_some() {
-                        theme::ACCENT
+                        p.accent
                     } else {
-                        theme::TEXT
+                        p.text
                     }),
             )
             .truncate()
@@ -186,14 +188,18 @@ pub(crate) fn mapping_row(ui: &mut Ui, row: MappingRow<'_>, last: bool) -> Mappi
                     ui.ctx().copy_text(value.to_owned());
                 }
             }
-            response.on_hover_text(format!(
-                "{value}\n{}",
-                if row.url.is_some() {
-                    "打开 HTTP 服务"
-                } else {
-                    "复制本地地址"
-                }
-            ));
+            response
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(format!(
+                    "{value}\n{}",
+                    if row.url.is_some() {
+                        "打开 HTTP 服务"
+                    } else {
+                        "复制本地地址"
+                    }
+                ));
+        } else {
+            response.on_hover_text(value);
         }
     }
     let detail = if row.probing {
@@ -227,7 +233,7 @@ pub(crate) fn mapping_row(ui: &mut Ui, row: MappingRow<'_>, last: bool) -> Mappi
         line(
             ui,
             pair_line(cells[3], 1),
-            RichText::new(detail).color(theme::MUTED),
+            RichText::new(detail).color(p.muted),
             false,
             true,
         );
@@ -243,7 +249,7 @@ pub(crate) fn mapping_row(ui: &mut Ui, row: MappingRow<'_>, last: bool) -> Mappi
             line(
                 ui,
                 rect,
-                RichText::new(*text).monospace().color(theme::MUTED),
+                RichText::new(*text).monospace().color(p.muted),
                 false,
                 false,
             )
@@ -280,7 +286,7 @@ pub(crate) fn mapping_row(ui: &mut Ui, row: MappingRow<'_>, last: bool) -> Mappi
         ui.painter().hline(
             (rect.left() + 12.0)..=(rect.right() - 12.0),
             rect.bottom(),
-            Stroke::new(1.0, theme::LINE),
+            Stroke::new(1.0, p.line),
         );
     }
     action
@@ -346,6 +352,7 @@ fn line(
 }
 
 pub(crate) fn mapping_empty(ui: &mut Ui, alias: &str, height: f32) -> bool {
+    let live = theme::live();
     ui.set_min_height(height);
     ui.add_space(((height - theme::MAPPING_EMPTY_HEIGHT) / 2.0).max(12.0));
     let mut add = false;
@@ -357,22 +364,26 @@ pub(crate) fn mapping_empty(ui: &mut Ui, alias: &str, height: f32) -> bool {
         ] {
             let node = Rect::from_min_size(pos2(x, rect.top()), vec2(128.0, 58.0));
             ui.painter()
-                .rect_filled(node, theme::CONTROL_RADIUS, theme::SURFACE);
+                .rect_filled(node, theme::CONTROL_RADIUS, live.surface);
             let mut cell = ui.new_child(
                 UiBuilder::new()
                     .max_rect(node.shrink2(vec2(10.0, 8.0)))
                     .layout(Layout::top_down(Align::Center)),
             );
-            cell.add(egui::Label::new(RichText::new(title).size(theme::BODY)).truncate());
+            cell.add(
+                egui::Label::new(RichText::new(title).size(theme::BODY).color(live.text))
+                    .truncate(),
+            )
+            .on_hover_text(title);
             cell.label(
                 RichText::new(subtitle)
                     .size(theme::SMALL)
-                    .color(theme::MUTED),
+                    .color(live.muted),
             );
         }
         let p = ui.painter();
         let c = rect.center();
-        let stroke = Stroke::new(theme::ICON_STROKE, theme::MUTED);
+        let stroke = Stroke::new(1.5, live.muted);
         p.line_segment([c - vec2(19.0, 0.0), c + vec2(19.0, 0.0)], stroke);
         p.line_segment([c + vec2(13.0, -5.0), c + vec2(19.0, 0.0)], stroke);
         p.line_segment([c + vec2(13.0, 5.0), c + vec2(19.0, 0.0)], stroke);

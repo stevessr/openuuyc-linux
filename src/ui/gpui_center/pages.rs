@@ -1645,6 +1645,7 @@ impl ControlCenter {
         // Rename device dialog
         if let Some((dev_id, dev_name)) = self.rename_target.clone() {
             let view = view.clone();
+            let draft_empty = self.rename_input.read(cx).value().trim().is_empty();
             out.push(
                 MaterialDialog::new("dlg-rename")
                     .modal(true)
@@ -1652,10 +1653,16 @@ impl ControlCenter {
                     .headline("重命名设备")
                     .supporting_text(format!("当前名称：{dev_name}"))
                     .content(
-                        TextField::new("rename-device-field", &self.rename_input)
-                            .outlined()
-                            .label("新设备名称")
-                            .placeholder("输入新的设备名称"),
+                        div()
+                            .w_full()
+                            .pt(px(8.0))
+                            .pb(px(4.0))
+                            .child(
+                                TextField::new("rename-device-field", &self.rename_input)
+                                    .outlined()
+                                    .label("新设备名称")
+                                    .placeholder("输入新的设备名称"),
+                            ),
                     )
                     .action(
                         material_button("dlg-rename-cancel", ButtonVariant::Text)
@@ -1667,9 +1674,13 @@ impl ControlCenter {
                     )
                     .action(
                         material_button("dlg-rename-ok", ButtonVariant::Filled)
+                            .disabled(draft_empty)
                             .child("保存名称")
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                let alias = this.rename_input.read(cx).value().to_string();
+                                let alias = this.rename_input.read(cx).value().trim().to_string();
+                                if alias.is_empty() {
+                                    return;
+                                }
                                 this.rename_target = None;
                                 gpui_bridge::dispatch(Action::Rename {
                                     id: dev_id.clone(),

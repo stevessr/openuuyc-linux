@@ -1,4 +1,4 @@
-use super::{Action, FileEntry, Listing, controls, theme};
+use super::{Action, FileEntry, Listing, PeekListing, controls, theme};
 use crate::ui::controls::files::{self, Icon};
 use egui::{Key, Rect, Ui, UiBuilder, pos2, vec2};
 use std::{collections::HashSet, sync::Arc};
@@ -212,6 +212,7 @@ pub(super) fn show(
     rect: Rect,
     p: &mut Pane,
     list: &Listing,
+    peek: &PeekListing,
     remote: bool,
     alias: &str,
     connected: bool,
@@ -219,6 +220,7 @@ pub(super) fn show(
     active: &mut bool,
     keyboard: bool,
 ) -> Option<Action> {
+    let live = theme::live();
     p.sync(list, remote);
     crate::ui::controls::observe_notice(
         ui.ctx(),
@@ -251,11 +253,11 @@ pub(super) fn show(
         egui::Align2::LEFT_CENTER,
         if remote { "远端" } else { "本机" },
         egui::FontId::proportional(theme::SECTION),
-        theme::TEXT,
+        live.text,
     );
     let alias_label = if remote { alias } else { "此电脑" };
     let alias_rect = Rect::from_min_max(title.min + vec2(44., 0.), title.max);
-    let alias_elided = files::text(ui, alias_rect, alias_label, theme::MUTED, false);
+    let alias_elided = files::text(ui, alias_rect, alias_label, live.muted, false);
     if alias_elided {
         ui.interact(alias_rect, ui.id().with("pane-alias"), egui::Sense::hover())
             .on_hover_text(alias_label);
@@ -356,21 +358,26 @@ pub(super) fn show(
                     .layout_no_wrap(
                         label.clone(),
                         egui::FontId::proportional(theme::COMPACT_TEXT),
-                        theme::TEXT,
+                        live.text,
                     )
                     .size()
                     .x
                     + 12.
             })
             .collect::<Vec<_>>();
-        let total = widths.iter().sum::<f32>() + (crumbs.len().saturating_sub(1) as f32 * 14.);
+        let sep_w = 18.0_f32;
+        let has_current_subfolders = !list.busy && list.entries.iter().any(|e| e.entry_type < 4);
+        let trailing_w = if has_current_subfolders { sep_w } else { 0.0 };
+        let total = widths.iter().sum::<f32>()
+            + (crumbs.len().saturating_sub(1) as f32 * sep_w)
+            + trailing_w;
         let mut start = 0;
         if total > content.width() {
             start = crumbs.len().saturating_sub(1);
-            let mut used = widths[start].min(content.width() - 30.) + 30.;
-            while start > 0 && used + widths[start - 1] + 14. <= content.width() {
+            let mut used = widths[start].min(content.width() - 30. - trailing_w) + 30. + trailing_w;
+            while start > 0 && used + widths[start - 1] + sep_w <= content.width() {
                 start -= 1;
-                used += widths[start] + 14.;
+                used += widths[start] + sep_w;
             }
         }
         let mut x = content.left();
@@ -387,7 +394,12 @@ pub(super) fn show(
             x += 30.;
         }
         for (index, (label, path)) in crumbs.iter().enumerate().skip(start) {
-            let width = widths[index].min((content.right() - x).max(0.));
+            let reserve = if index + 1 < crumbs.len() {
+                sep_w
+            } else {
+                trailing_w
+            };
+            let width = widths[index].min((content.right() - x - reserve).max(0.));
             if width <= 0. {
                 break;
             }
@@ -410,15 +422,189 @@ pub(super) fn show(
                 action = Some(Action::Browse(path.clone()));
             }
             x += width;
-            if index + 1 < crumbs.len() {
-                files::text(
-                    ui,
-                    Rect::from_min_size(pos2(x, content.top()), vec2(14., content.height())),
-                    "›",
-                    theme::MUTED,
-                    false,
+
+            let is_trailing = index + 1 == crumbs.len();
+            if !is_trailing || has_current_subfolders {
+                let chevron_rect =
+                    Rect::from_min_size(pos2(x, content.top()), vec2(sep_w, content.height()));
+                let chevron_id = id.with(("crumb-chevron", index, path.as_str()));
+                let chevron_resp = ui.interact(
+                    chevron_rect,
+                    chevron_id,
+                    if nav_enabled {
+                        egui::Sense::click()
+                    } else {
+                        egui::Sense::hover()
+                    },
                 );
-                x += 14.;
+                let popup_id = egui::Popup::default_response_id(&chevron_resp);
+                let is_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
+                if nav_enabled && (is_open || chevron_resp.hovered()) {
+                    ui.painter().rect_filled(
+                        chevron_rect.shrink(1.0),
+                        6.0,
+                        if is_open { live.selected } else { live.hover },
+                    );
+                }
+                let c = chevron_rect.center();
+                let fg = if !nav_enabled {
+                    live.disabled
+                } else if is_open {
+                    live.on_selected
+                } else if chevron_resp.hovered() {
+                    live.text
+                } else {
+                    live.muted
+                };
+                let stroke = egui::Stroke::new(1.35, fg);
+                if is_open {
+                    // Rotated downward chevron when sibling dropdown is open
+                    ui.painter().add(egui::Shape::line(
+                        vec![
+                            c + vec2(-3.2, -1.5),
+                            c + vec2(0.0, 2.0),
+                            c + vec2(3.2, -1.5),
+                        ],
+                        stroke,
+                    ));
+                } else {
+                    ui.painter().add(egui::Shape::line(
+                        vec![
+                            c + vec2(-1.6, -3.4),
+                            c + vec2(2.0, 0.0),
+                            c + vec2(-1.6, 3.4),
+                        ],
+                        stroke,
+                    ));
+                }
+                let chevron_resp = if nav_enabled {
+                    chevron_resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(if is_trailing {
+                            "展开当前目录下的子文件夹"
+                        } else {
+                            "选择同层级文件夹"
+                        })
+                } else {
+                    chevron_resp
+                };
+
+                if !is_trailing
+                    && chevron_resp.clicked()
+                    && !is_open
+                    && !(peek.remote == remote && peek.path == *path && !peek.busy && peek.error.is_none())
+                {
+                    action = Some(Action::Peek(path.clone()));
+                }
+
+                let next_path = crumbs.get(index + 1).map(|(_, next)| next.as_str());
+                let menu_frame = egui::Frame::new()
+                    .fill(live.surface_high)
+                    .stroke(egui::Stroke::new(1.0, live.line))
+                    .corner_radius(theme::PANEL_RADIUS)
+                    .inner_margin(egui::Margin::symmetric(8, 6));
+                egui::Popup::menu(&chevron_resp)
+                    .frame(menu_frame)
+                    .width(236.0)
+                    .show(|ui| {
+                        controls::configure(ui.style_mut(), theme::MENU_HEIGHT);
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        if is_trailing {
+                            let mut folders: Vec<&FileEntry> = list
+                                .entries
+                                .iter()
+                                .filter(|e| e.entry_type < 4)
+                                .collect();
+                            folders.sort_by_key(|e| e.name.to_lowercase());
+                            egui::ScrollArea::vertical()
+                                .id_salt(("crumb-subfolders", remote, index))
+                                .max_height(280.0)
+                                .show(ui, |ui| {
+                                    for folder in folders {
+                                        if controls::menu_row(
+                                            ui,
+                                            &folder.name,
+                                            "",
+                                            Some(false),
+                                            true,
+                                            false,
+                                        )
+                                        .on_hover_text(&folder.full_path)
+                                        .clicked()
+                                        {
+                                            action = Some(Action::Browse(folder.full_path.clone()));
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                        } else if peek.remote != remote || peek.path != *path {
+                            if action.is_none() && nav_enabled {
+                                action = Some(Action::Peek(path.clone()));
+                            }
+                            ui.horizontal(|ui| {
+                                ui.add(egui::Spinner::new().size(14.0).color(live.accent));
+                                ui.label(
+                                    egui::RichText::new("正在读取同级文件夹…")
+                                        .size(theme::SMALL)
+                                        .color(live.muted),
+                                );
+                            });
+                        } else if peek.busy {
+                            ui.horizontal(|ui| {
+                                ui.add(egui::Spinner::new().size(14.0).color(live.accent));
+                                ui.label(
+                                    egui::RichText::new("正在读取同级文件夹…")
+                                        .size(theme::SMALL)
+                                        .color(live.muted),
+                                );
+                            });
+                        } else if let Some(err) = peek.error.as_deref() {
+                            ui.label(
+                                egui::RichText::new(err)
+                                    .size(theme::SMALL)
+                                    .color(theme::RED),
+                            );
+                        } else {
+                            let mut folders: Vec<&FileEntry> = peek
+                                .entries
+                                .iter()
+                                .filter(|e| e.entry_type < 4)
+                                .collect();
+                            folders.sort_by_key(|e| e.name.to_lowercase());
+                            if folders.is_empty() {
+                                ui.label(
+                                    egui::RichText::new("此层级没有子文件夹")
+                                        .size(theme::SMALL)
+                                        .color(live.muted),
+                                );
+                            } else {
+                                egui::ScrollArea::vertical()
+                                    .id_salt(("crumb-siblings", remote, index))
+                                    .max_height(280.0)
+                                    .show(ui, |ui| {
+                                        for folder in folders {
+                                            let selected = next_path == Some(folder.full_path.as_str());
+                                            if controls::menu_row(
+                                                ui,
+                                                &folder.name,
+                                                "",
+                                                Some(selected),
+                                                true,
+                                                false,
+                                            )
+                                            .on_hover_text(&folder.full_path)
+                                            .clicked()
+                                            {
+                                                action =
+                                                    Some(Action::Browse(folder.full_path.clone()));
+                                                ui.close();
+                                            }
+                                        }
+                                    });
+                            }
+                        }
+                    });
+                x += sep_w;
             }
         }
     }

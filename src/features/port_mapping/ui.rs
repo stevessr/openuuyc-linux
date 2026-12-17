@@ -71,18 +71,24 @@ impl crate::ui::App for PortWindow {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
+        theme::sync_egui(ui.ctx());
+        let p = theme::live();
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(theme::BG)
+                    .fill(p.bg)
                     .inner_margin(theme::MAPPING_MARGIN),
             )
             .show(ui, |ui| {
-                #[cfg(target_os = "linux")]
-                self.camera.show(ui, &self.handle);
-                #[cfg(target_os = "linux")]
-                self.usb.show(ui, &self.handle);
-                self.editor.show(ui, &self.alias, &self.handle);
+                self.editor.show(
+                    ui,
+                    &self.alias,
+                    &self.handle,
+                    #[cfg(target_os = "linux")]
+                    &mut self.camera,
+                    #[cfg(target_os = "linux")]
+                    &mut self.usb,
+                );
             });
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(200));
@@ -105,6 +111,7 @@ struct Form {
     protocol: super::Protocol,
     udp_realtime: bool,
     usb_relay: bool,
+    camera_forward: bool,
     new: bool,
     focus: bool,
 }
@@ -121,6 +128,7 @@ impl From<&Rule> for Form {
             protocol: r.protocol,
             udp_realtime: r.udp_realtime,
             usb_relay: r.usb_relay,
+            camera_forward: r.camera_forward,
             new: false,
             focus: true,
         }
@@ -147,6 +155,7 @@ impl Form {
             protocol: self.protocol,
             udp_realtime: self.udp_realtime,
             usb_relay: self.usb_relay,
+            camera_forward: self.camera_forward,
         };
         rule.validate()?;
         Ok(rule)
@@ -159,6 +168,7 @@ impl Editor {
         form.name = "Linux 摄像头".into();
         form.local = "19001".into();
         form.remote = "19001".into();
+        form.camera_forward = true;
     }
     fn begin_usb(&mut self) {
         self.begin_add();
@@ -201,22 +211,42 @@ impl Editor {
             protocol: super::Protocol::Tcp,
             udp_realtime: false,
             usb_relay: false,
+            camera_forward: false,
             new: true,
             focus: true,
         });
         self.error = None;
     }
-    fn show(&mut self, ui: &mut egui::Ui, alias: &str, handle: &Handle) {
+    fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        alias: &str,
+        handle: &Handle,
+        #[cfg(target_os = "linux")] camera: &mut super::camera::Capture,
+        #[cfg(target_os = "linux")] usb: &mut super::usb::Forward,
+    ) {
+        let p = theme::live();
         let snapshot = handle.snapshot();
+        #[cfg(target_os = "linux")]
+        {
+            camera.tick(&snapshot);
+            usb.tick(&snapshot);
+        }
         ui.horizontal(|ui| {
             let left = (ui.available_width() - 210.0).max(200.0);
             ui.allocate_ui_with_layout(
                 vec2(left, 32.0),
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
-                    ui.label(RichText::new("端口转发").size(theme::DIALOG_TITLE).strong());
+                    ui.label(
+                        RichText::new("端口转发")
+                            .size(theme::DIALOG_TITLE)
+                            .color(p.text)
+                            .strong(),
+                    );
                     ui.add_space(8.0);
-                    ui.add(egui::Label::new(RichText::new(alias).color(theme::MUTED)).truncate());
+                    ui.add(egui::Label::new(RichText::new(alias).color(p.muted)).truncate())
+                        .on_hover_text(alias);
                 },
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -229,11 +259,11 @@ impl Editor {
                 }
                 ui.add_space(4.0);
                 let (label, color) = if !snapshot.enabled {
-                    ("服务已关闭", theme::MUTED)
+                    ("服务已关闭", p.muted)
                 } else if snapshot.busy {
-                    ("连接中…", theme::MUTED)
+                    ("连接中…", p.muted)
                 } else if snapshot.takeover.is_some() {
-                    ("等待确认", theme::MUTED)
+                    ("等待确认", p.muted)
                 } else if snapshot.connected {
                     ("服务运行中", theme::GREEN)
                 } else {
@@ -244,17 +274,17 @@ impl Editor {
         });
         ui.label(
             RichText::new(if snapshot.enabled {
-                "关闭此窗口后，转发服务仍保持运行"
+                "关闭此窗口后，端口转发服务仍保持运行（本机摄像头 / USB 采集随窗口关闭停止）"
             } else {
-                "开启服务后使用下方规则，重启客户端后默认关闭"
+                "开启服务后使用下方规则；摄像头与 USB 设备选择及启停直接内嵌在对应规则中"
             })
             .size(theme::SMALL)
-            .color(theme::MUTED),
+            .color(p.muted),
         );
-        ui.add_space(20.0);
+        ui.add_space(16.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("转发规则").strong());
-            ui.label(RichText::new(snapshot.rules.len().to_string()).color(theme::MUTED));
+            ui.label(RichText::new("转发规则").color(p.text).strong());
+            ui.label(RichText::new(snapshot.rules.len().to_string()).color(p.muted));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if snapshot.enabled
                     && !snapshot.busy
@@ -273,14 +303,14 @@ impl Editor {
                 {
                     self.begin_osc();
                 }
-                if ui.add(controls::quiet_button("USB 设备 TCP"))
-                    .on_hover_text("创建 TCP 19002 USB 中继草稿：把本机 USB 设备经 usbip 内置映射到远端。需在远端 modprobe vhci_hcd、装好 usbip 工具并由对面执行 usbip attach。此按钮不会打开设备。")
+                if ui.add(controls::quiet_button("USB 设备"))
+                    .on_hover_text("创建 USB 设备转发规则：可在规则中直接选择本机 USB 设备并启停内置 usbip 中继。")
                     .clicked()
                 {
                     self.begin_usb();
                 }
-                if ui.add(controls::quiet_button("摄像头 TCP"))
-                    .on_hover_text("创建 TCP 19001 草稿，配合 devtools/camera-bridge.py 使用；需手动启动两端工具并准备远端虚拟摄像头。此按钮不会打开摄像头。")
+                if ui.add(controls::quiet_button("摄像头"))
+                    .on_hover_text("创建摄像头发射规则：可在规则中直接选择本机 V4L2 摄像头、格式与分辨率并启停发送。")
                     .clicked()
                 {
                     self.begin_camera();
@@ -308,8 +338,8 @@ impl Editor {
         ui.add_space(10.0);
         let body_height = (ui.available_height() - 32.0).max(180.0);
         egui::Frame::new()
-            .fill(theme::SIDEBAR)
-            .stroke(egui::Stroke::new(1.0, theme::LINE))
+            .fill(p.sidebar)
+            .stroke(egui::Stroke::new(1.0, p.line))
             .corner_radius(theme::PANEL_RADIUS)
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -335,13 +365,13 @@ impl Editor {
                                         std::net::SocketAddr::new(rule.target, rule.remote_port)
                                     );
                                     let (label, color) = if !snapshot.enabled {
-                                        ("服务关闭".into(), theme::MUTED)
+                                        ("服务关闭".into(), p.muted)
                                     } else if !rule.enabled {
-                                        ("已停用".into(), theme::MUTED)
+                                        ("已停用".into(), p.muted)
                                     } else if status.error.is_some() && !status.listening {
                                         ("监听异常".into(), theme::RED)
                                     } else if !status.listening {
-                                        ("等待连接".into(), theme::MUTED)
+                                        ("等待连接".into(), p.muted)
                                     } else if rule.protocol == super::Protocol::Udp {
                                         (
                                             if status.error.is_some() {
@@ -359,7 +389,7 @@ impl Editor {
                                     } else {
                                         match &status.probe {
                                             super::ProbeStatus::Unknown => {
-                                                ("等待探测".into(), theme::MUTED)
+                                                ("等待探测".into(), p.muted)
                                             }
                                             super::ProbeStatus::Reachable { millis, .. } => {
                                                 (format!("TCP {:.0} ms", millis), theme::GREEN)
@@ -436,6 +466,18 @@ impl Editor {
                                             status.udp_dropped
                                         ));
                                     }
+                                    #[cfg(target_os = "linux")]
+                                    let has_inline_camera =
+                                        rule.camera_forward || camera.is_running_for(rule.id);
+                                    #[cfg(not(target_os = "linux"))]
+                                    let has_inline_camera = false;
+                                    #[cfg(target_os = "linux")]
+                                    let has_inline_usb =
+                                        rule.usb_relay || usb.is_running_for(rule.id);
+                                    #[cfg(not(target_os = "linux"))]
+                                    let has_inline_usb = false;
+                                    let has_inline = has_inline_camera || has_inline_usb;
+                                    let is_last = index + 1 == snapshot.rules.len();
                                     match controls::mapping_row(
                                         ui,
                                         controls::MappingRow {
@@ -457,7 +499,7 @@ impl Editor {
                                             enabled: rule.enabled,
                                             color,
                                         },
-                                        index + 1 == snapshot.rules.len(),
+                                        is_last || has_inline,
                                     ) {
                                         controls::MappingRowAction::None => {}
                                         controls::MappingRowAction::Probe => {
@@ -472,6 +514,49 @@ impl Editor {
                                         }
                                         controls::MappingRowAction::Delete => {
                                             self.delete = Some(rule.clone());
+                                        }
+                                    }
+                                    #[cfg(target_os = "linux")]
+                                    if has_inline {
+                                        egui::Frame::new()
+                                            .inner_margin(egui::Margin {
+                                                left: 12,
+                                                right: 12,
+                                                top: 0,
+                                                bottom: 10,
+                                            })
+                                            .show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                if has_inline_camera {
+                                                    camera.render_rule_controls(
+                                                        ui,
+                                                        rule,
+                                                        status,
+                                                        &snapshot,
+                                                    );
+                                                }
+                                                if has_inline_camera && has_inline_usb {
+                                                    ui.add_space(6.0);
+                                                }
+                                                if has_inline_usb {
+                                                    usb.render_rule_controls(
+                                                        ui,
+                                                        rule,
+                                                        status,
+                                                        &snapshot,
+                                                    );
+                                                }
+                                            });
+                                        if !is_last {
+                                            let (sep, _) = ui.allocate_exact_size(
+                                                vec2(ui.available_width(), 1.0),
+                                                egui::Sense::hover(),
+                                            );
+                                            ui.painter().hline(
+                                                (sep.left() + 12.0)..=(sep.right() - 12.0),
+                                                sep.center().y,
+                                                egui::Stroke::new(1.0, p.line),
+                                            );
                                         }
                                     }
                                     crate::ui::controls::observe_notice(
@@ -491,7 +576,7 @@ impl Editor {
             ui.label(
                 RichText::new("端口转发")
                     .size(theme::SMALL)
-                    .color(theme::MUTED),
+                    .color(p.muted),
             );
         });
         if snapshot.enabled
@@ -513,10 +598,24 @@ impl Editor {
                 None => {}
             }
         } else {
-            self.dialogs(ui.ctx(), handle);
+            self.dialogs(
+                ui.ctx(),
+                handle,
+                #[cfg(target_os = "linux")]
+                camera,
+                #[cfg(target_os = "linux")]
+                usb,
+            );
         }
     }
-    fn dialogs(&mut self, ctx: &egui::Context, handle: &Handle) {
+    fn dialogs(
+        &mut self,
+        ctx: &egui::Context,
+        handle: &Handle,
+        #[cfg(target_os = "linux")] camera: &mut super::camera::Capture,
+        #[cfg(target_os = "linux")] usb: &mut super::usb::Forward,
+    ) {
+        let p = theme::live();
         if let Some(form) = &mut self.form {
             let mut save = false;
             let mut cancel = false;
@@ -535,6 +634,78 @@ impl Editor {
                         true,
                     );
                     let mut enter_submit = false;
+                    // Rule mode segmented pills so camera / USB forwarding live directly inside rules
+                    ui.label(
+                        RichText::new("规则类型")
+                            .size(theme::COMPACT_TEXT)
+                            .color(p.muted),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let mode_pill =
+                            |ui: &mut egui::Ui, label: &str, selected: bool| -> egui::Response {
+                                ui.add(
+                                    egui::Button::new(
+                                        RichText::new(label)
+                                            .size(theme::SMALL)
+                                            .color(if selected { p.on_selected } else { p.text }),
+                                    )
+                                    .fill(if selected { p.selected } else { p.surface })
+                                    .stroke(egui::Stroke::new(
+                                        1.0,
+                                        if selected {
+                                            p.accent.gamma_multiply(0.55)
+                                        } else {
+                                            p.line
+                                        },
+                                    ))
+                                    .corner_radius(theme::PILL_RADIUS)
+                                    .min_size(vec2(0.0, 28.0)),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            };
+                        let is_general = !form.camera_forward && !form.usb_relay;
+                        if mode_pill(ui, "通用端口", is_general).clicked() {
+                            form.camera_forward = false;
+                            form.usb_relay = false;
+                        }
+                        #[cfg(target_os = "linux")]
+                        {
+                            if mode_pill(ui, "摄像头发射", form.camera_forward).clicked() {
+                                form.camera_forward = true;
+                                form.usb_relay = false;
+                                form.protocol = super::Protocol::Tcp;
+                                form.udp_realtime = false;
+                                if form.name.trim().is_empty() {
+                                    form.name = "Linux 摄像头".into();
+                                }
+                                if form.local.trim().is_empty() {
+                                    form.local = "19001".into();
+                                }
+                                if form.remote.trim().is_empty() {
+                                    form.remote = "19001".into();
+                                }
+                            }
+                            if mode_pill(ui, "USB 设备转发", form.usb_relay).clicked() {
+                                form.usb_relay = true;
+                                form.camera_forward = false;
+                                form.protocol = super::Protocol::Tcp;
+                                form.udp_realtime = false;
+                                if form.name.trim().is_empty() {
+                                    form.name = "Linux USB 设备".into();
+                                }
+                                if form.local.trim().is_empty() {
+                                    form.local = "19002".into();
+                                }
+                                if form.remote.trim().is_empty() {
+                                    form.remote = "19002".into();
+                                }
+                            }
+                        }
+                    });
+                    ui.add_space(10.0);
+
                     let name_resp = field(ui, "规则名称", &mut form.name, "例如：开发服务");
                     if form.focus {
                         name_resp.request_focus();
@@ -542,45 +713,68 @@ impl Editor {
                     }
                     enter_submit |=
                         name_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    ui.add_space(6.0);
+                    let protocol_locked = form.camera_forward || form.usb_relay;
                     ui.horizontal(|ui| {
-                        ui.label("协议");
-                        egui::ComboBox::from_id_salt("mapping-protocol")
-                            .selected_text(form.protocol.label())
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(
-                                    &mut form.protocol,
-                                    super::Protocol::Tcp,
-                                    "TCP",
-                                );
-                                ui.selectable_value(
-                                    &mut form.protocol,
-                                    super::Protocol::Udp,
-                                    "UDP",
-                                );
-                            });
+                        ui.label(RichText::new("协议").size(theme::COMPACT_TEXT).color(p.muted));
+                        ui.add_enabled_ui(!protocol_locked, |ui| {
+                            egui::ComboBox::from_id_salt("mapping-protocol")
+                                .selected_text(form.protocol.label())
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut form.protocol,
+                                        super::Protocol::Tcp,
+                                        "TCP",
+                                    );
+                                    ui.selectable_value(
+                                        &mut form.protocol,
+                                        super::Protocol::Udp,
+                                        "UDP",
+                                    );
+                                });
+                        });
+                        if protocol_locked {
+                            ui.label(
+                                RichText::new("此规则类型固定使用 TCP")
+                                    .size(theme::TINY)
+                                    .color(p.muted),
+                            );
+                        }
                     });
                     if form.protocol == super::Protocol::Udp {
                         ui.checkbox(&mut form.udp_realtime, "丢弃本地排队超过 100 ms 的 UDP 数据")
                             .on_hover_text("适用于 OSC 追踪；不影响已经进入可靠传输通道的数据。普通 UDP 请求建议关闭。");
                         ui.label(
                             RichText::new("UDP 需要两端 OpenUUYC；弱网下可靠传输可能增加等待。")
-                                .color(theme::MUTED),
+                                .size(theme::TINY)
+                                .color(p.muted),
                         );
                     }
-                    ui.add_space(16.0);
+                    #[cfg(target_os = "linux")]
+                    if form.camera_forward {
+                        ui.add_space(8.0);
+                        camera.render_editor_fields(ui, form.id);
+                    }
+                    #[cfg(target_os = "linux")]
+                    if form.usb_relay {
+                        ui.add_space(8.0);
+                        usb.render_editor_fields(ui, form.id);
+                    }
+                    ui.add_space(14.0);
                     ui.columns(2, |columns| {
                         egui::Frame::new()
-                            .fill(theme::SIDEBAR)
+                            .fill(p.surface)
+                            .stroke(egui::Stroke::new(1.0, p.line))
                             .corner_radius(theme::PANEL_RADIUS)
                             .inner_margin(14)
                             .show(&mut columns[0], |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.set_min_height(theme::MAPPING_ENDPOINT_HEIGHT);
-                                ui.label(RichText::new("本机").strong());
+                                ui.label(RichText::new("本机").color(p.text).strong());
                                 ui.label(
                                     RichText::new("提供访问入口")
                                         .size(theme::COMPACT_TEXT)
-                                        .color(theme::MUTED),
+                                        .color(p.muted),
                                 );
                                 ui.add_space(12.0);
                                 let r1 = field(ui, "监听地址", &mut form.local_addr, "127.0.0.1");
@@ -590,17 +784,18 @@ impl Editor {
                                     && ui.input(|i| i.key_pressed(egui::Key::Enter));
                             });
                         egui::Frame::new()
-                            .fill(theme::SIDEBAR)
+                            .fill(p.surface)
+                            .stroke(egui::Stroke::new(1.0, p.line))
                             .corner_radius(theme::PANEL_RADIUS)
                             .inner_margin(14)
                             .show(&mut columns[1], |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.set_min_height(theme::MAPPING_ENDPOINT_HEIGHT);
-                                ui.label(RichText::new("目标服务").strong());
+                                ui.label(RichText::new("目标服务").color(p.text).strong());
                                 ui.label(
                                     RichText::new("由被控设备访问")
                                         .size(theme::COMPACT_TEXT)
-                                        .color(theme::MUTED),
+                                        .color(p.muted),
                                 );
                                 ui.add_space(12.0);
                                 let r3 = field(ui, "目标 IP", &mut form.target, "127.0.0.1");
@@ -688,7 +883,7 @@ fn field(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str) -> egui
     ui.label(
         RichText::new(label)
             .size(theme::COMPACT_TEXT)
-            .color(theme::MUTED),
+            .color(theme::live().muted),
     );
     ui.add_sized(
         vec2(ui.available_width(), controls::HEIGHT),
