@@ -29,7 +29,6 @@ use crate::ui::chrome::{
     resize_regions, set_fullscreen, title_bar_height, title_bar_panel,
     update_nonmodal_window_resize, window_title_bar,
 };
-use crate::ui::controls::files::Icon;
 use crate::ui::controls::{ViewerCaptionIcon, viewer_caption_button as caption_button};
 use crate::ui::gfx::{UiPresenter, UiTimingAudit, split_output};
 use crate::ui::window_manager::{Event as UiEvent, Repaint as UiRepaintEvent};
@@ -1544,6 +1543,7 @@ impl ConnectingWindowsRunner {
         }
         let input = slot.shell.input.take_egui_input(&window);
         let shell = &mut slot.shell;
+        crate::ui::theme::sync_egui(&shell.context);
         let stage = &mut slot.stage;
         let title = slot.title.clone();
         let output = shell.context.run_ui(input, |ui| {
@@ -1770,6 +1770,7 @@ impl ConnectingWindowsRunner {
             }
         }
         let input = shell.input.take_egui_input(&window);
+        crate::ui::theme::sync_egui(&shell.context);
         let stage = &mut self.stage;
         let audio = &mut self.audio;
         let output = shell.context.run_ui(input, |ui| {
@@ -3599,7 +3600,7 @@ impl Player {
         const METRICS_WIDTH: f32 = 184.0;
         const MINIMUM: f32 = 60.0;
         // 刷新按钮在标签区右端占的固定宽度（不跟着标签滚动）。
-        const REFRESH_WIDTH: f32 = crate::ui::theme::COMPACT_HEIGHT + 3.0;
+        const REFRESH_WIDTH: f32 = crate::ui::theme::VIEWER_CAPTION_BUTTON + 4.0;
         if rect.width() < MINIMUM {
             return;
         }
@@ -3696,11 +3697,10 @@ impl Player {
                     .layout(egui::Layout::left_to_right(egui::Align::Center)),
             );
             refresh.set_clip_rect(refresh_rect);
-            if crate::ui::controls::files::icon(
+            if crate::ui::controls::viewer_refresh_button(
                 &mut refresh,
-                Icon::Refresh,
-                "刷新远端屏幕/窗口列表；窗口源以模拟屏上报，点击后重新枚举新增、关闭或改名的窗口",
                 snapshot.text_channel_open && snapshot.pb_connected,
+                "刷新远端屏幕/窗口列表；窗口源以模拟屏上报，点击后重新枚举新增、关闭或改名的窗口",
             )
             .clicked()
                 && let Err(error) = control.request_screen_refresh()

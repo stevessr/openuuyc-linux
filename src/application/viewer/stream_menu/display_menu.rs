@@ -5,6 +5,12 @@ use crate::features::stream_control::{
 };
 use crate::ui::{controls, theme};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DisplaySubmenu {
+    Resolution,
+    Dpi,
+}
+
 #[derive(Default)]
 pub(super) struct DisplayMenu {
     screen: Option<i32>,
@@ -108,6 +114,216 @@ impl DisplayMenu {
             self.request.dpi = None;
         }
     }
+    /// Renders the Level-1 Display panel inside the cascading stream menu and
+    /// reports any hovered/clicked Level-2 submenu trigger (`Resolution` or `Dpi`)
+    /// along with its row rectangle.
+    pub fn draw_cascading(
+        &mut self,
+        ui: &mut egui::Ui,
+        handle: &StreamControlHandle,
+        snapshot: &StreamControlSnapshot,
+        screen_id: i32,
+        local_size: Option<(u32, u32)>,
+        active_sub: Option<DisplaySubmenu>,
+    ) -> (Option<(DisplaySubmenu, egui::Rect, bool)>, bool) {
+        let p = theme::live();
+        let Some(screen) = snapshot.screens.iter().find(|s| s.id == screen_id) else {
+            ui.label(RichText::new("显示器已断开").color(p.muted));
+            return (None, false);
+        };
+        let info = &screen.display;
+        let status = snapshot.display_changes.get(&screen_id);
+        let resolution_base = Self::resolution_baseline(info, status, local_size);
+        let dpi_base = Self::dpi_baseline(info, status);
+        self.reconcile(resolution_base, dpi_base);
+        let resolution_pending =
+            status.is_some_and(|s| s.pending && s.requested_resolution.is_some());
+        let dpi_pending = status.is_some_and(|s| s.pending && s.requested_dpi.is_some());
+        let name = screen.label(&snapshot.screens);
+        ui.horizontal(|ui| {
+            ui.add_space(10.0);
+            ui.label(RichText::new(name).size(theme::SMALL).color(p.muted));
+        });
+        ui.add_space(theme::MENU_GROUP_GAP);
+
+        let mut trigger: Option<(DisplaySubmenu, egui::Rect, bool)> = None;
+        let mut hovered_other = false;
+
+        ui.add_enabled_ui(
+            snapshot.ready && snapshot.display_settings_supported,
+            |ui| {
+                let selected = self.request.resolution.unwrap_or(resolution_base);
+                let (response, apply_resolution, cancel_resolution) = controls::setting_row(
+                    ui,
+                    "分辨率",
+                    &Self::resolution_label(selected, info),
+                    self.request.resolution.is_some(),
+                    resolution_pending,
+                );
+                if response.clicked() || response.hovered() {
+                    trigger = Some((
+                        DisplaySubmenu::Resolution,
+                        response.rect,
+                        response.clicked(),
+                    ));
+                }
+                if self.request.resolution.is_some() {
+                    if cancel_resolution {
+                        self.request.resolution = None;
+                        self.error = None;
+                    } else if apply_resolution {
+                        self.apply(
+                            ui,
+                            handle,
+                            screen_id,
+                            DisplayChangeRequest {
+                                resolution: self.request.resolution,
+                                dpi: None,
+                            },
+                        );
+                    }
+                } else if cancel_resolution {
+                    handle.cancel_display_change(screen_id);
+                }
+                ui.add_space(theme::MENU_GROUP_GAP);
+                ui.add_enabled_ui(
+                    snapshot.dpi_settings_supported && !info.dpis.is_empty(),
+                    |ui| {
+                        let selected = self.request.dpi.or(dpi_base);
+                        let label = selected.map_or_else(|| "未提供".into(), |d| format!("{d}%"));
+                        let (response, apply_dpi, cancel_dpi) = controls::setting_row(
+                            ui,
+                            "DPI 缩放",
+                            &label,
+                            self.request.dpi.is_some(),
+                            dpi_pending,
+                        );
+                        if response.clicked() || response.hovered() {
+                            trigger = Some((DisplaySubmenu::Dpi, response.rect, response.clicked()));
+                        }
+                        if self.request.dpi.is_some() {
+                            if cancel_dpi {
+                                self.request.dpi = None;
+                                self.error = None;
+                            } else if apply_dpi {
+                                self.apply(
+                                    ui,
+                                    handle,
+                                    screen_id,
+                                    DisplayChangeRequest {
+                                        resolution: None,
+                                        dpi: self.request.dpi,
+                                    },
+                                );
+                            }
+                        } else if cancel_dpi {
+                            handle.cancel_display_change(screen_id);
+                        }
+                    },
+                );
+            },
+        );
+        if let Some(status) = status {
+            crate::ui::controls::observe_notice(
+                ui.ctx(),
+                ("display-settings-remote", screen_id),
+                "显示设置未确认",
+                crate::ui::controls::DialogIcon::Error,
+                status.error.then_some(status.message.as_str()),
+            );
+            if dpi_pending {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(100));
+            }
+        }
+        let topo_clicked = super::topology_menu::entries(ui, handle, screen_id, local_size);
+        if topo_clicked {
+            hovered_other = true;
+        }
+        crate::ui::controls::observe_notice(
+            ui.ctx(),
+            "display-settings-local",
+            "显示设置失败",
+            crate::ui::controls::DialogIcon::Error,
+            self.error.as_deref(),
+        );
+        let _ = active_sub;
+        (trigger, hovered_other)
+    }
+
+    pub fn draw_resolution_submenu(
+        &mut self,
+        ui: &mut egui::Ui,
+        snapshot: &StreamControlSnapshot,
+        screen_id: i32,
+        local_size: Option<(u32, u32)>,
+    ) -> bool {
+        let Some(screen) = snapshot.screens.iter().find(|s| s.id == screen_id) else {
+            ui.label(RichText::new("显示器已断开").color(theme::live().muted));
+            return false;
+        };
+        let info = &screen.display;
+        let status = snapshot.display_changes.get(&screen_id);
+        let resolution_base = Self::resolution_baseline(info, status, local_size);
+        let selected = self.request.resolution.unwrap_or(resolution_base);
+        if let Some(choice) = resolution_options(
+            ui,
+            info,
+            local_size,
+            selected,
+            snapshot.topology_support.resolution_conversion,
+        ) {
+            self.request.resolution = (choice != resolution_base).then_some(choice);
+            self.error = None;
+            return true;
+        }
+        false
+    }
+
+    pub fn draw_dpi_submenu(
+        &mut self,
+        ui: &mut egui::Ui,
+        snapshot: &StreamControlSnapshot,
+        screen_id: i32,
+    ) -> bool {
+        let Some(screen) = snapshot.screens.iter().find(|s| s.id == screen_id) else {
+            ui.label(RichText::new("显示器已断开").color(theme::live().muted));
+            return false;
+        };
+        let info = &screen.display;
+        let status = snapshot.display_changes.get(&screen_id);
+        let dpi_base = Self::dpi_baseline(info, status);
+        let selected = self.request.dpi.or(dpi_base);
+        let mut chosen = false;
+        egui::ScrollArea::vertical()
+            .id_salt("cascading-dpi-options")
+            .max_height(260.0)
+            .show(ui, |ui| {
+                for dpi in &info.dpis {
+                    if menu_row(
+                        ui,
+                        &format!("{dpi}%"),
+                        if *dpi == info.recommended_dpi {
+                            "推荐"
+                        } else {
+                            ""
+                        },
+                        Some(selected == Some(*dpi)),
+                        true,
+                        false,
+                    )
+                    .clicked()
+                    {
+                        self.request.dpi = (Some(*dpi) != dpi_base).then_some(*dpi);
+                        self.error = None;
+                        chosen = true;
+                    }
+                }
+            });
+        chosen
+    }
+
+    #[allow(dead_code)]
     pub fn draw(
         &mut self,
         ui: &mut egui::Ui,

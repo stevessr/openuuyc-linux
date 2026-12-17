@@ -27,9 +27,10 @@ pub(crate) fn metric_pair_colored(
 }
 
 pub(crate) fn performance_frame() -> egui::Frame {
+    let p = theme::live();
     egui::Frame::new()
-        .fill(theme::BG)
-        .stroke(Stroke::new(1.0, LINE))
+        .fill(p.surface_high)
+        .stroke(Stroke::new(1.0, p.line))
         .corner_radius(theme::PANEL_RADIUS)
         .inner_margin(14)
 }

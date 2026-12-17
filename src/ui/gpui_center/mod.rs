@@ -215,6 +215,7 @@ pub(crate) fn run(background: bool) -> Result<()> {
                 .0
                 .scheme(initial_mode, Contrast::Standard);
             theme::init_component_theme(scheme, 1.0, cx);
+            publish_live_egui_palette(scheme);
 
             let tracker = Rc::new(RefCell::new(WindowTracker {
                 handle: None,
@@ -530,6 +531,7 @@ impl ControlCenter {
         let scheme = PALETTES[self.palette_idx]
             .0
             .scheme(self.theme_mode, Contrast::Standard);
+        publish_live_egui_palette(scheme);
         if !cx.reduce_motion() {
             let accent = theme::rgba(scheme.get(ColorRole::PRIMARY));
             let tint = theme::rgba(scheme.get(if is_mode_switch {
@@ -1219,6 +1221,56 @@ fn render_theme_transition_overlay(fx: ThemeTransitionFx) -> AnyElement {
             .size_full(),
         )
         .into_any_element()
+}
+
+fn publish_live_egui_palette(scheme: gpui_kit_material::color::Scheme) {
+    let to_c32 = |role: ColorRole| -> egui::Color32 {
+        let c = scheme.get(role);
+        egui::Color32::from_rgba_unmultiplied(
+            (c.r.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (c.g.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (c.b.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (c.a.clamp(0.0, 1.0) * 255.0).round() as u8,
+        )
+    };
+    let dark = scheme.is_dark();
+    let surface_high = to_c32(ColorRole::SURFACE_CONTAINER_HIGH);
+    let surface_highest = to_c32(ColorRole::SURFACE_CONTAINER_HIGHEST);
+    let text = to_c32(ColorRole::ON_SURFACE);
+    let muted = to_c32(ColorRole::ON_SURFACE_VARIANT);
+    let primary = to_c32(ColorRole::PRIMARY);
+    let selected = to_c32(ColorRole::SECONDARY_CONTAINER);
+    let blend = |a: egui::Color32, b: egui::Color32, t: f32| -> egui::Color32 {
+        let m = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * t).round() as u8;
+        egui::Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
+    };
+    crate::ui::theme::set_live(crate::ui::theme::LivePalette {
+        dark,
+        bg: to_c32(ColorRole::SURFACE),
+        sidebar: to_c32(ColorRole::SURFACE_CONTAINER_LOW),
+        surface: to_c32(ColorRole::SURFACE_CONTAINER),
+        surface_high,
+        surface_highest,
+        line: to_c32(ColorRole::OUTLINE_VARIANT),
+        outline: to_c32(ColorRole::OUTLINE),
+        text,
+        muted,
+        disabled: blend(muted, surface_high, 0.52),
+        accent: primary,
+        on_primary: to_c32(ColorRole::ON_PRIMARY),
+        hover: blend(surface_highest, text, if dark { 0.08 } else { 0.06 }),
+        selected,
+        on_selected: to_c32(ColorRole::ON_SECONDARY_CONTAINER),
+        selection: blend(surface_high, primary, 0.28),
+        active: blend(selected, text, if dark { 0.10 } else { 0.08 }),
+        danger_fill: to_c32(ColorRole::ERROR_CONTAINER),
+        on_danger: to_c32(ColorRole::ON_ERROR_CONTAINER),
+        scrim: if dark {
+            egui::Color32::from_rgba_premultiplied(12, 14, 18, 232)
+        } else {
+            egui::Color32::from_rgba_premultiplied(242, 244, 248, 236)
+        },
+    });
 }
 
 fn encode_qr_png(content: &str) -> Option<gpui_kit::Image> {

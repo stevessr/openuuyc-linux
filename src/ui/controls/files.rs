@@ -20,6 +20,7 @@ pub(crate) enum Icon {
 // Fixed slots deliberately do not advance the parent's cursor. A breadcrumb's
 // child layout must never move the adjacent search/refresh buttons.
 pub(crate) fn icon_at(ui: &mut Ui, rect: Rect, icon: Icon, label: &str, enabled: bool) -> Response {
+    let p = theme::live();
     let response = ui.interact(
         rect,
         ui.id().with(label),
@@ -36,18 +37,18 @@ pub(crate) fn icon_at(ui: &mut Ui, rect: Rect, icon: Icon, label: &str, enabled:
     };
     if enabled && response.hovered() {
         ui.painter()
-            .rect_filled(rect, theme::CONTROL_RADIUS, theme::HOVER);
+            .rect_filled(rect, rect.height().min(rect.width()) / 2.0, p.hover);
     }
     paint_icon(
         ui.painter(),
         rect,
         icon,
         if !enabled {
-            theme::DISABLED
+            p.disabled
         } else if response.hovered() {
-            theme::TEXT
+            p.text
         } else {
-            theme::MUTED
+            p.muted
         },
     );
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
@@ -146,25 +147,38 @@ pub(crate) fn button_at(
 }
 
 pub(crate) fn icon(ui: &mut Ui, icon: Icon, label: &str, enabled: bool) -> Response {
-    ui.add_enabled_ui(enabled, |ui| {
-        let (rect, response) = super::icon_button_area(ui, theme::COMPACT_HEIGHT);
-        paint_icon(
-            ui.painter(),
-            rect,
-            icon,
-            if !enabled {
-                theme::DISABLED
-            } else if response.hovered() {
-                theme::TEXT
-            } else {
-                theme::MUTED
-            },
-        );
+    let p = theme::live();
+    let (rect, response) = ui.allocate_exact_size(
+        vec2(theme::COMPACT_HEIGHT, theme::COMPACT_HEIGHT),
+        if enabled {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
+    );
+    if enabled && (response.hovered() || response.is_pointer_button_down_on()) {
+        ui.painter()
+            .rect_filled(rect, rect.height() / 2.0, p.hover);
+    }
+    paint_icon(
+        ui.painter(),
+        rect,
+        icon,
+        if !enabled {
+            p.disabled
+        } else if response.hovered() {
+            p.text
+        } else {
+            p.muted
+        },
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    let response = if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
         response
-            .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
-        response.on_hover_text(label).on_disabled_hover_text(label)
-    })
-    .inner
+    };
+    response.on_hover_text(label).on_disabled_hover_text(label)
 }
 
 pub(crate) fn paint_icon(p: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -189,17 +203,7 @@ pub(crate) fn paint_icon(p: &egui::Painter, rect: Rect, icon: Icon, color: Color
             p.circle_stroke(c - vec2(2., 2.), 5., s);
             line(vec2(2., 2.), vec2(7., 7.));
         }
-        Icon::Refresh => {
-            let points = (0..25)
-                .map(|i| {
-                    let a = 0.4 + i as f32 * std::f32::consts::TAU * 0.85 / 24.;
-                    c + vec2(a.cos(), a.sin()) * 7.
-                })
-                .collect();
-            p.add(egui::Shape::line(points, s));
-            line(vec2(6.5, 2.8), vec2(7., -3.));
-            line(vec2(6.5, 2.8), vec2(1., 2.));
-        }
+        Icon::Refresh => paint_refresh_glyph(p, c, 6.2, 0.0, color),
         Icon::Pause => {
             line(vec2(-3., -6.), vec2(-3., 6.));
             line(vec2(3., -6.), vec2(3., 6.));
@@ -231,6 +235,38 @@ pub(crate) fn paint_icon(p: &egui::Painter, rect: Rect, icon: Icon, color: Color
             line(vec2(-5., 8.), vec2(5., 8.));
         }
     }
+}
+
+/// Geometrically accurate Material-style clockwise refresh arc + chevron head,
+/// supporting an optional `rotation` angle (radians) for click-spin feedback.
+pub(crate) fn paint_refresh_glyph(
+    p: &egui::Painter,
+    center: egui::Pos2,
+    radius: f32,
+    rotation: f32,
+    color: Color32,
+) {
+    let stroke = Stroke::new(1.5, color);
+    // Clockwise in screen coords (y-down): start at +35 deg, sweep 280 deg to -45 deg (top-right).
+    let start = 0.62_f32 + rotation;
+    let sweep = std::f32::consts::TAU * 0.77;
+    let steps = 28;
+    let points: Vec<egui::Pos2> = (0..=steps)
+        .map(|i| {
+            let a = start + sweep * (i as f32 / steps as f32);
+            center + vec2(a.cos(), a.sin()) * radius
+        })
+        .collect();
+    let tip = *points.last().unwrap();
+    let end_angle = start + sweep;
+    // Outward tangent direction at arc end (clockwise in y-down coords)
+    let tangent = vec2(-end_angle.sin(), end_angle.cos());
+    let radial = vec2(end_angle.cos(), end_angle.sin());
+    let head = radius * 0.62;
+    let wing_in = tip - tangent * head - radial * (head * 0.78);
+    let wing_out = tip - tangent * (head * 0.92) + radial * (head * 0.58);
+    p.add(egui::Shape::line(points, stroke));
+    p.add(egui::Shape::line(vec![wing_in, tip, wing_out], stroke));
 }
 
 pub(crate) fn text(ui: &Ui, rect: Rect, value: &str, color: Color32, right: bool) -> bool {

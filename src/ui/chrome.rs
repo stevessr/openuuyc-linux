@@ -26,12 +26,13 @@ pub(crate) struct TitleBarAlert {
 }
 
 fn title_bar_frame() -> egui::Frame {
+    let p = crate::ui::theme::live();
     egui::Frame::new()
-        .fill(crate::ui::theme::SIDEBAR)
+        .fill(p.sidebar)
         .inner_margin(crate::ui::theme::WINDOW_TITLE_MARGIN)
         .stroke(egui::Stroke::new(
             crate::ui::theme::WINDOW_TITLE_STROKE,
-            crate::ui::theme::LINE,
+            p.line,
         ))
 }
 

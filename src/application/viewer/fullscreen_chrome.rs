@@ -154,6 +154,7 @@ impl FullscreenChrome {
         ctx: &egui::Context,
         caption: impl FnOnce(&mut egui::Ui) -> R,
     ) -> R {
+        let p = theme::live();
         let screen = ctx.content_rect();
         let size = 44.0;
         let ball = egui::Area::new(egui::Id::new("viewer-fullscreen-ball"))
@@ -166,17 +167,25 @@ impl FullscreenChrome {
             .show(ctx, |ui| {
                 let (rect, response) =
                     ui.allocate_exact_size(egui::Vec2::splat(size), egui::Sense::click());
-                let fill = if response.hovered() || self.expanded {
-                    theme::HOVER
+                let fill = if self.expanded {
+                    p.selected
+                } else if response.hovered() {
+                    p.hover
                 } else {
-                    theme::VIEWER_SCRIM
+                    p.surface_high.gamma_multiply(0.94)
                 };
                 ui.painter().circle_filled(rect.center(), size / 2.0, fill);
+                ui.painter().circle_stroke(
+                    rect.center(),
+                    size / 2.0,
+                    egui::Stroke::new(1.0, if self.expanded { p.accent } else { p.line }),
+                );
+                let glyph = if self.expanded { p.on_selected } else { p.text };
                 for y in [-5.0, 0.0, 5.0] {
                     let center = rect.center() + egui::vec2(0.0, y);
                     ui.painter().line_segment(
                         [center - egui::vec2(8.0, 0.0), center + egui::vec2(8.0, 0.0)],
-                        egui::Stroke::new(1.5, theme::TEXT),
+                        egui::Stroke::new(1.5, glyph),
                     );
                 }
                 response.widget_info(|| {
@@ -216,11 +225,12 @@ impl FullscreenChrome {
             .movable(false)
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style())
-                    .fill(theme::BG)
+                    .fill(p.surface_high)
+                    .stroke(egui::Stroke::new(1.0, p.line))
                     .corner_radius(theme::PANEL_RADIUS)
-                    .inner_margin(egui::Margin::symmetric(8, 4))
+                    .inner_margin(egui::Margin::symmetric(10, 5))
                     .show(ui, |ui| {
-                        ui.set_width(width - 16.0);
+                        ui.set_width(width - 20.0);
                         action = caption(ui);
                     });
             });
@@ -289,13 +299,15 @@ impl FullscreenChrome {
             ))
             .movable(false)
             .show(ctx, |ui| {
+                let p = theme::live();
                 if self.expanded {
                     egui::Frame::popup(ui.style())
-                        .fill(theme::BG)
+                        .fill(p.surface_high)
+                        .stroke(egui::Stroke::new(1.0, p.line))
                         .corner_radius(theme::PANEL_RADIUS)
-                        .inner_margin(egui::Margin::symmetric(8, 4))
+                        .inner_margin(egui::Margin::symmetric(10, 5))
                         .show(ui, |ui| {
-                            ui.set_width(width - 16.0);
+                            ui.set_width(width - 20.0);
                             if let Some(caption) = caption.take() {
                                 action = caption(ui);
                             }

@@ -1,6 +1,98 @@
 //! Shared visual language for every native UI surface (Material Design 3 dark tokens).
 //! Layout is page-specific; palette, typography and control density live here.
 use egui::{Color32, FontId, Stroke};
+use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Runtime Material Design 3 color tokens shared between the GPUI control center
+/// and egui-based viewer/overlay windows so switching palettes or light/dark mode
+/// updates remote-control UI live.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LivePalette {
+    pub dark: bool,
+    pub bg: Color32,
+    pub sidebar: Color32,
+    pub surface: Color32,
+    pub surface_high: Color32,
+    pub surface_highest: Color32,
+    pub line: Color32,
+    pub outline: Color32,
+    pub text: Color32,
+    pub muted: Color32,
+    pub disabled: Color32,
+    pub accent: Color32,
+    pub on_primary: Color32,
+    pub hover: Color32,
+    pub selected: Color32,
+    pub on_selected: Color32,
+    pub selection: Color32,
+    pub active: Color32,
+    pub danger_fill: Color32,
+    pub on_danger: Color32,
+    pub scrim: Color32,
+}
+
+impl Default for LivePalette {
+    fn default() -> Self {
+        Self {
+            dark: true,
+            bg: BG,
+            sidebar: SIDEBAR,
+            surface: SURFACE,
+            surface_high: SURFACE_HIGH,
+            surface_highest: SURFACE_HIGHEST,
+            line: LINE,
+            outline: OUTLINE,
+            text: TEXT,
+            muted: MUTED,
+            disabled: DISABLED,
+            accent: ACCENT,
+            on_primary: ON_PRIMARY,
+            hover: HOVER,
+            selected: SELECTED,
+            on_selected: ON_SELECTED,
+            selection: SELECTION,
+            active: ACTIVE,
+            danger_fill: DANGER_FILL,
+            on_danger: ON_DANGER,
+            scrim: VIEWER_SCRIM,
+        }
+    }
+}
+
+static LIVE_PALETTE: RwLock<Option<LivePalette>> = RwLock::new(None);
+static LIVE_VERSION: AtomicU64 = AtomicU64::new(1);
+
+pub fn live() -> LivePalette {
+    LIVE_PALETTE
+        .read()
+        .ok()
+        .and_then(|g| *g)
+        .unwrap_or_default()
+}
+
+#[cfg(target_os = "linux")]
+pub fn set_live(palette: LivePalette) {
+    if let Ok(mut guard) = LIVE_PALETTE.write() {
+        if guard.as_ref() == Some(&palette) {
+            return;
+        }
+        *guard = Some(palette);
+        LIVE_VERSION.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// Apply the current live MD3 palette to an `egui::Context` when its version changes.
+pub fn sync_egui(ctx: &egui::Context) {
+    let version = LIVE_VERSION.load(Ordering::Acquire);
+    let key = egui::Id::new("openuuyc-live-theme-version");
+    let applied = ctx.data(|d| d.get_temp::<u64>(key)).unwrap_or(0);
+    if applied == version {
+        return;
+    }
+    ctx.data_mut(|d| d.insert_temp(key, version));
+    apply_palette_to_ctx(ctx, live());
+}
 
 // Material Design 3 dark tonal surface hierarchy
 pub const BG: Color32 = Color32::from_rgb(17, 19, 24);
@@ -226,38 +318,50 @@ pub fn typography(style: &mut egui::Style, height: f32) {
 }
 
 pub fn configure(ctx: &egui::Context) {
-    ctx.set_theme(egui::ThemePreference::Dark);
-    let mut style = (*ctx.style_of(egui::Theme::Dark)).clone();
-    style.visuals = egui::Visuals::dark();
-    style.visuals.panel_fill = BG;
-    style.visuals.window_fill = SURFACE_HIGH;
-    style.visuals.window_stroke = Stroke::new(1.0, LINE);
-    style.visuals.extreme_bg_color = SURFACE_HIGH;
-    style.visuals.override_text_color = Some(TEXT);
-    style.visuals.weak_text_color = Some(MUTED);
+    let version = LIVE_VERSION.load(Ordering::Acquire);
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("openuuyc-live-theme-version"), version));
+    apply_palette_to_ctx(ctx, live());
+}
+
+fn apply_palette_to_ctx(ctx: &egui::Context, p: LivePalette) {
+    let (pref, theme_key, base_visuals) = if p.dark {
+        (egui::ThemePreference::Dark, egui::Theme::Dark, egui::Visuals::dark())
+    } else {
+        (egui::ThemePreference::Light, egui::Theme::Light, egui::Visuals::light())
+    };
+    ctx.set_theme(pref);
+    let mut style = (*ctx.style_of(theme_key)).clone();
+    style.visuals = base_visuals;
+    style.visuals.panel_fill = p.bg;
+    style.visuals.window_fill = p.surface_high;
+    style.visuals.window_stroke = Stroke::new(1.0, p.line);
+    style.visuals.extreme_bg_color = p.surface_high;
+    style.visuals.override_text_color = Some(p.text);
+    style.visuals.weak_text_color = Some(p.muted);
     style.visuals.error_fg_color = RED;
     style.visuals.warn_fg_color = AMBER;
-    style.visuals.selection.bg_fill = SELECTION;
-    style.visuals.selection.stroke = Stroke::new(1.5, ACCENT);
+    style.visuals.selection.bg_fill = p.selection;
+    style.visuals.selection.stroke = Stroke::new(1.5, p.accent);
     style.visuals.window_corner_radius = PANEL_RADIUS.into();
     style.visuals.menu_corner_radius = CONTROL_RADIUS.into();
+    let shadow_alpha = if p.dark { 96 } else { 36 };
     style.visuals.popup_shadow = egui::epaint::Shadow {
         offset: [0, 6],
         blur: 18,
         spread: 0,
-        color: Color32::from_black_alpha(96),
+        color: Color32::from_black_alpha(shadow_alpha),
     };
     style.visuals.window_shadow = egui::epaint::Shadow {
         offset: [0, 8],
         blur: 24,
         spread: 0,
-        color: Color32::from_black_alpha(110),
+        color: Color32::from_black_alpha(if p.dark { 110 } else { 42 }),
     };
     style.visuals.interact_cursor = Some(egui::CursorIcon::PointingHand);
     super::controls::configure(&mut style, CONTROL_HEIGHT);
     style.spacing.item_spacing = egui::vec2(8.0, 8.0);
     style.interaction.selectable_labels = false;
-    ctx.set_style_of(egui::Theme::Dark, style);
+    ctx.set_style_of(theme_key, style);
 }
 
 /// Graph colors communicate different node/port meanings within the same theme.

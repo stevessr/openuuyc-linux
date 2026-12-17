@@ -2,6 +2,7 @@
 use crate::ui::theme;
 
 pub(crate) fn viewer_fullscreen_handle(ui: &mut egui::Ui) -> (egui::Response, egui::Rect) {
+    let p = theme::live();
     let (hit_rect, response) = ui.allocate_exact_size(
         theme::VIEWER_FULLSCREEN_HANDLE_HIT_SIZE,
         egui::Sense::click(),
@@ -14,19 +15,19 @@ pub(crate) fn viewer_fullscreen_handle(ui: &mut egui::Ui) -> (egui::Response, eg
         theme::VIEWER_FULLSCREEN_HANDLE_SIZE,
     );
     let hovered = response.hovered()
-        && ui.input(|i| i.pointer.hover_pos().is_some_and(|p| hit_rect.contains(p)));
+        && ui.input(|i| i.pointer.hover_pos().is_some_and(|pt| hit_rect.contains(pt)));
     // A dark outline keeps the small handle legible over bright desktop content.
     ui.painter().rect(
         line,
         theme::CONTROL_RADIUS,
-        if hovered { theme::TEXT } else { theme::MUTED },
-        egui::Stroke::new(1.0, theme::VIEWER_SCRIM),
+        if hovered { p.accent } else { p.muted },
+        egui::Stroke::new(1.0, p.scrim),
         egui::StrokeKind::Outside,
     );
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "展开全屏操作栏")
     });
-    (response, hit_rect)
+    (response.on_hover_cursor(egui::CursorIcon::PointingHand), hit_rect)
 }
 
 #[derive(Clone, Copy)]
@@ -78,6 +79,7 @@ pub(crate) fn viewer_caption_button_state(
     state: ViewerCaptionState,
     tooltip: &str,
 ) -> egui::Response {
+    let p = theme::live();
     let (rect, response) = ui.allocate_exact_size(
         egui::Vec2::splat(theme::VIEWER_CAPTION_BUTTON),
         egui::Sense::click(),
@@ -85,45 +87,54 @@ pub(crate) fn viewer_caption_button_state(
     let fill = if !ui.is_enabled() {
         egui::Color32::TRANSPARENT
     } else if matches!(icon, ViewerCaptionIcon::Close) && response.hovered() {
-        crate::ui::theme::DANGER_FILL
+        p.danger_fill
     } else if matches!(state, ViewerCaptionState::Active) {
-        crate::ui::theme::SELECTED
+        if response.hovered() {
+            p.active
+        } else {
+            p.selected
+        }
     } else if response.hovered() {
-        theme::HOVER
+        p.hover
     } else {
         egui::Color32::TRANSPARENT
     };
-    ui.painter().rect_filled(rect, rect.height().min(rect.width()) / 2.0, fill);
-    if ui.is_enabled()
-        && let ViewerCaptionState::Standby { warning } = state
-    {
-        ui.painter().rect_stroke(
-            rect.shrink(0.5),
-            theme::CONTROL_RADIUS,
-            egui::Stroke::new(
-                1.0,
-                if warning {
-                    theme::AMBER
-                } else {
-                    theme::BORDER_FOCUS
-                },
-            ),
-            egui::StrokeKind::Inside,
-        );
+    let radius = rect.height().min(rect.width()) / 2.0;
+    ui.painter().rect_filled(rect, radius, fill);
+    if ui.is_enabled() {
+        match state {
+            ViewerCaptionState::Active if !matches!(icon, ViewerCaptionIcon::Close) => {
+                ui.painter().rect_stroke(
+                    rect,
+                    radius,
+                    egui::Stroke::new(1.0, p.accent.gamma_multiply(0.45)),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            ViewerCaptionState::Standby { warning } => {
+                ui.painter().rect_stroke(
+                    rect.shrink(0.5),
+                    radius,
+                    egui::Stroke::new(1.0, if warning { theme::AMBER } else { p.accent }),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            _ => {}
+        }
     }
     let color = if !ui.is_enabled() {
-        theme::DISABLED
+        p.disabled
     } else if matches!(icon, ViewerCaptionIcon::Close) && response.hovered() {
-        theme::ON_DANGER
+        p.on_danger
     } else if matches!(state, ViewerCaptionState::Active) {
-        crate::ui::theme::ACCENT
+        p.on_selected
     } else if matches!(state, ViewerCaptionState::Standby { warning: true }) {
         theme::AMBER
     } else if matches!(state, ViewerCaptionState::Standby { warning: false }) || response.hovered()
     {
-        theme::TEXT
+        p.text
     } else {
-        crate::ui::theme::MUTED
+        p.muted
     };
     paint_caption_icon(ui.painter(), rect, icon, color);
     if ui.is_enabled()
@@ -132,7 +143,7 @@ pub(crate) fn viewer_caption_button_state(
         ui.painter().circle_filled(
             rect.right_top() + egui::vec2(-5.0, 5.0),
             2.0,
-            if warning { theme::AMBER } else { theme::ACCENT },
+            if warning { theme::AMBER } else { p.accent },
         );
     }
     let response = if ui.is_enabled() {
@@ -161,6 +172,94 @@ pub(crate) fn viewer_caption_button_state(
     } else {
         response.on_hover_text(tooltip)
     }
+}
+
+/// Material Design 3 circular tonal refresh button for viewer captions, aligned
+/// with screen tabs and featuring a smooth 360-degree spin animation on click.
+pub(crate) fn viewer_refresh_button(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    tooltip: &str,
+) -> egui::Response {
+    let p = theme::live();
+    let size = egui::Vec2::splat(theme::VIEWER_CAPTION_BUTTON);
+    let (rect, response) = ui.allocate_exact_size(
+        size,
+        if enabled {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        },
+    );
+    let spin_key = response.id.with("refresh-spin-started");
+    let now = ui.input(|i| i.time);
+    if enabled && response.clicked() {
+        ui.ctx().data_mut(|d| d.insert_temp(spin_key, now));
+    }
+    let started: Option<f64> = ui.ctx().data(|d| d.get_temp(spin_key));
+    let (rotation, spinning) = if let Some(t0) = started {
+        let elapsed = (now - t0) as f32;
+        let duration = 0.48_f32;
+        if elapsed >= 0.0 && elapsed < duration {
+            let u = (elapsed / duration).clamp(0.0, 1.0);
+            let eased = 1.0 - (1.0 - u).powi(3);
+            ui.ctx().request_repaint();
+            (eased * std::f32::consts::TAU, true)
+        } else {
+            ui.ctx().data_mut(|d| d.remove::<f64>(spin_key));
+            (0.0, false)
+        }
+    } else {
+        (0.0, false)
+    };
+
+    let radius = rect.height() / 2.0;
+    let fill = if !enabled {
+        egui::Color32::TRANSPARENT
+    } else if spinning {
+        p.selected
+    } else if response.is_pointer_button_down_on() {
+        p.active
+    } else if response.hovered() {
+        p.hover
+    } else {
+        p.surface
+    };
+    ui.painter().rect_filled(rect, radius, fill);
+    if enabled {
+        ui.painter().rect_stroke(
+            rect,
+            radius,
+            egui::Stroke::new(
+                1.0,
+                if spinning {
+                    p.accent.gamma_multiply(0.55)
+                } else if response.hovered() {
+                    p.outline.gamma_multiply(0.6)
+                } else {
+                    p.line.gamma_multiply(0.75)
+                },
+            ),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let color = if !enabled {
+        p.disabled
+    } else if spinning {
+        p.on_selected
+    } else if response.hovered() {
+        p.text
+    } else {
+        p.muted
+    };
+    super::files::paint_refresh_glyph(ui.painter(), rect.center(), 6.3, rotation, color);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, tooltip));
+    let response = if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    };
+    response.on_hover_text(tooltip)
 }
 
 fn paint_caption_icon(
