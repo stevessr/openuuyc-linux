@@ -1344,10 +1344,37 @@ impl ControlCenter {
             .iter()
             .enumerate()
             .map(|(idx, (k, v))| {
+                let (icon_name, tint) = if k.contains("设备名称") || k.contains("主机") {
+                    ("computer", Tint::Teal)
+                } else if k.contains("操作系统") || k.contains("系统") {
+                    ("desktop_windows", Tint::Blue)
+                } else if k.contains("处理器") || k.contains("CPU") {
+                    ("memory", Tint::Blue)
+                } else if k.contains("主板") {
+                    ("dns", Tint::Orange)
+                } else if k.contains("内存") {
+                    ("memory_alt", Tint::Green)
+                } else if k.contains("显卡") || k.contains("GPU") || k.contains("渲染") || k.contains("编码") || k.contains("解码") {
+                    ("developer_board", Tint::Purple)
+                } else if k.contains("显示") || k.contains("屏幕") || k.contains("会话") || k.contains("Wayland") {
+                    ("monitor", Tint::Teal)
+                } else if k.contains("提示") || k.contains("告警") || k.contains("错误") {
+                    ("warning", Tint::Amber)
+                } else {
+                    ("monitor_heart", Tint::Pink)
+                };
+                let copy_val = v.clone();
+                let copy_label = format!("已复制{k}");
                 ListItem::new(("diag-row", idx), k.clone())
                     .supporting(v.clone())
-                    .leading(ListLeading::Icon(sym("monitor_heart")))
-                    .density(ListDensity::Compact)
+                    .leading(ListLeading::Tinted(sym(icon_name), tint, 36.0))
+                    .trailing(ListTrailing::Icon(sym("content_copy")))
+                    .container(ColorRole::SURFACE_CONTAINER)
+                    .expressive(true)
+                    .density(ListDensity::Minus3)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.copy_with_toast(copy_val.clone(), copy_label.clone(), cx);
+                    }))
             })
             .collect();
 

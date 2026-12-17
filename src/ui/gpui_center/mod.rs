@@ -664,18 +664,19 @@ impl ControlCenter {
     pub(super) fn copy_with_toast(
         &mut self,
         text: String,
-        toast: &'static str,
+        toast: impl Into<String>,
         cx: &mut Context<Self>,
     ) {
+        let toast = toast.into();
         cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.copy_toast = Some(toast.into());
+        self.copy_toast = Some(toast.clone());
         cx.notify();
         cx.spawn(async move |weak, cx| {
             cx.background_executor()
                 .timer(Duration::from_secs(2))
                 .await;
             let _ = weak.update(cx, |this, cx| {
-                if this.copy_toast.as_deref() == Some(toast) {
+                if this.copy_toast.as_deref() == Some(toast.as_str()) {
                     this.copy_toast = None;
                     cx.notify();
                 }

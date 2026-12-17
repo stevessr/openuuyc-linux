@@ -2,6 +2,133 @@
 use super::*;
 use crate::application::app::gpui_bridge::DeviceGroup;
 
+struct HwTile {
+    label: String,
+    primary: String,
+    subtitle: Option<String>,
+    badge: Option<String>,
+    chips: Vec<String>,
+    icon: &'static str,
+    tint: Tint,
+    copy_value: String,
+}
+
+fn is_oem_placeholder(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    lower.is_empty()
+        || lower.contains("to be filled")
+        || matches!(
+            lower.as_str(),
+            "default string"
+                | "not specified"
+                | "none"
+                | "n/a"
+                | "unknown"
+                | "system product name"
+                | "system manufacturer"
+                | "o.e.m."
+                | "oem"
+        )
+}
+
+fn format_cpu_spec(raw: &str) -> (String, Option<String>) {
+    let trimmed = raw.trim();
+    if let Some((model, freq)) = trimmed.split_once(" @ ") {
+        let model = model.trim();
+        let freq = freq.trim();
+        if !model.is_empty() && !freq.is_empty() {
+            return (model.to_owned(), Some(freq.to_owned()));
+        }
+    }
+    (trimmed.to_owned(), None)
+}
+
+fn format_memory_spec(raw: &str) -> (String, Option<String>) {
+    let trimmed = raw.trim();
+    let mut parts = trimmed.split_whitespace();
+    if let (Some(num_str), Some(unit)) = (parts.next(), parts.next())
+        && parts.next().is_none()
+        && let Ok(val) = num_str.parse::<f64>()
+    {
+        let unit_upper = unit.to_ascii_uppercase();
+        if matches!(unit_upper.as_str(), "MB" | "MIB") && val >= 1024.0 {
+            let gb = val / 1024.0;
+            let primary = if (gb - gb.round()).abs() < 0.05 {
+                format!("{:.0} GB", gb.round())
+            } else {
+                format!("{gb:.1} GB")
+            };
+            return (primary, Some(trimmed.to_owned()));
+        }
+    }
+    (trimmed.to_owned(), None)
+}
+
+fn format_motherboard_spec(raw: &str) -> (String, Option<String>, Option<String>) {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let m_key = "manufacturer:";
+    let p_key = "product:";
+    if let Some(m_pos) = lower.find(m_key) {
+        let after_m = &trimmed[m_pos + m_key.len()..];
+        let (vendor, product) = if let Some(rel_p) = lower[m_pos + m_key.len()..].find(p_key) {
+            let v = after_m[..rel_p].trim();
+            let p = after_m[rel_p + p_key.len()..].trim();
+            (v, p)
+        } else {
+            (after_m.trim(), "")
+        };
+        let vendor_clean = (!is_oem_placeholder(vendor)).then_some(vendor);
+        let product_clean = (!is_oem_placeholder(product)).then_some(product);
+        return match (vendor_clean, product_clean) {
+            (Some(v), Some(p)) => (p.to_owned(), Some(v.to_owned()), None),
+            (Some(v), None) => (v.to_owned(), None, Some("主板厂商".to_owned())),
+            (None, Some(p)) => (p.to_owned(), None, None),
+            (None, None) => (trimmed.to_owned(), None, None),
+        };
+    }
+    (trimmed.to_owned(), None, None)
+}
+
+fn split_gpu_spec(raw: &str) -> (String, Option<String>, Vec<String>) {
+    let mut gpus: Vec<String> = raw
+        .split('|')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    if gpus.is_empty() {
+        return ("未提供".to_owned(), None, Vec::new());
+    }
+    let primary = gpus.remove(0);
+    let badge = (!gpus.is_empty()).then(|| format!("{} 项", gpus.len() + 1));
+    (primary, badge, gpus)
+}
+
+fn extra_hw_icon_and_tint(key: &str) -> (&'static str, Tint) {
+    if key.contains("屏幕") || key.contains("显示") || key.contains("分辨率") {
+        ("monitor", Tint::Teal)
+    } else if key.contains("磁盘") || key.contains("硬盘") || key.contains("存储") {
+        ("hard_drive", Tint::Amber)
+    } else if key.contains("网卡") || key.contains("MAC") || key.contains("网络") {
+        ("settings_ethernet", Tint::Orange)
+    } else if key.contains("IP") || key.contains("地址") {
+        ("router", Tint::Blue)
+    } else if key.contains("名称") || key.contains("主机") {
+        ("computer", Tint::Teal)
+    } else if key.contains("内存") {
+        ("memory_alt", Tint::Green)
+    } else if key.contains("处理器") || key.contains("CPU") {
+        ("memory", Tint::Blue)
+    } else if key.contains("显卡") || key.contains("GPU") {
+        ("developer_board", Tint::Purple)
+    } else if key.contains("主板") {
+        ("dns", Tint::Orange)
+    } else {
+        ("tune", Tint::Pink)
+    }
+}
+
 impl ControlCenter {
     pub(super) fn render_devices_page(
         &self,
@@ -553,51 +680,303 @@ impl ControlCenter {
             device.power_wake_issue.clone()
         };
 
-        let mut specs: Vec<ListItem> = vec![
+        let mut core_tiles: Vec<(u8, HwTile)> = Vec::new();
+        let mut hostname_val: Option<String> = None;
+        let mut nic_val: Option<String> = None;
+        let mut extra_rows: Vec<(String, String)> = Vec::new();
+
+        for (k, raw_v) in &device.hardware {
+            let key = k.trim();
+            if matches!(key, "系统版本" | "系统") {
+                continue;
+            }
+            let val = raw_v.trim();
+            let display_val = if val.is_empty() { "未提供" } else { val };
+            match key {
+                "处理器" | "CPU" => {
+                    let (primary, freq) = format_cpu_spec(display_val);
+                    core_tiles.push((
+                        0,
+                        HwTile {
+                            label: "处理器".to_owned(),
+                            primary,
+                            subtitle: None,
+                            badge: freq,
+                            chips: Vec::new(),
+                            icon: "memory",
+                            tint: Tint::Blue,
+                            copy_value: display_val.to_owned(),
+                        },
+                    ));
+                }
+                "总内存" | "内存" | "物理内存" => {
+                    let (primary, raw_mb) = format_memory_spec(display_val);
+                    core_tiles.push((
+                        1,
+                        HwTile {
+                            label: "内存".to_owned(),
+                            primary,
+                            subtitle: None,
+                            badge: raw_mb,
+                            chips: Vec::new(),
+                            icon: "memory_alt",
+                            tint: Tint::Green,
+                            copy_value: display_val.to_owned(),
+                        },
+                    ));
+                }
+                "显卡" | "GPU" => {
+                    let (primary, badge, chips) = split_gpu_spec(display_val);
+                    core_tiles.push((
+                        2,
+                        HwTile {
+                            label: "显卡".to_owned(),
+                            primary,
+                            subtitle: None,
+                            badge,
+                            chips,
+                            icon: "developer_board",
+                            tint: Tint::Purple,
+                            copy_value: display_val.to_owned(),
+                        },
+                    ));
+                }
+                "主板" => {
+                    let (primary, subtitle, badge) = format_motherboard_spec(display_val);
+                    core_tiles.push((
+                        3,
+                        HwTile {
+                            label: "主板".to_owned(),
+                            primary,
+                            subtitle,
+                            badge,
+                            chips: Vec::new(),
+                            icon: "dns",
+                            tint: Tint::Orange,
+                            copy_value: display_val.to_owned(),
+                        },
+                    ));
+                }
+                "名称" | "主机名" | "主机名称" => {
+                    hostname_val = Some(display_val.to_owned());
+                }
+                "网卡" | "MAC" => {
+                    nic_val = Some(display_val.to_owned());
+                }
+                _ => {
+                    extra_rows.push((key.to_owned(), display_val.to_owned()));
+                }
+            }
+        }
+        core_tiles.sort_by_key(|(order, _)| *order);
+        let core_tiles: Vec<HwTile> = core_tiles.into_iter().map(|(_, t)| t).collect();
+
+        let mut sys_specs: Vec<ListItem> = vec![
             ListItem::new("spec-os", "操作系统")
                 .supporting(device.os.clone())
-                .leading(ListLeading::Icon(os_icons::os_icon(
-                    device.platform_code,
-                    &device.os,
-                )))
-                .density(ListDensity::Compact),
+                .leading(ListLeading::Tinted(
+                    os_icons::os_icon(device.platform_code, &device.os),
+                    Tint::Blue,
+                    36.0,
+                ))
+                .container(ColorRole::SURFACE_CONTAINER)
+                .expressive(true)
+                .density(ListDensity::Minus3),
             ListItem::new("spec-id", "设备 ID")
                 .supporting(device.id.clone())
-                .leading(ListLeading::Icon(sym("fingerprint")))
-                .density(ListDensity::Compact)
+                .leading(ListLeading::Tinted(sym("fingerprint"), Tint::Purple, 36.0))
+                .trailing(ListTrailing::Icon(sym("content_copy")))
+                .container(ColorRole::SURFACE_CONTAINER)
+                .expressive(true)
+                .density(ListDensity::Minus3)
                 .on_click({
                     let id_copy = id.clone();
                     cx.listener(move |this, _, _, cx| {
                         this.copy_with_toast(id_copy.clone(), "已复制设备 ID", cx);
                     })
                 }),
-            ListItem::new("spec-version", "客户端版本")
-                .supporting(device.version.clone())
-                .leading(ListLeading::Icon(sym("info")))
-                .density(ListDensity::Compact),
         ];
-        for (idx, (k, v)) in device.hardware.iter().enumerate() {
-            if matches!(k.as_str(), "系统版本" | "系统") {
-                continue;
-            }
-            let icon_name = match k.as_str() {
-                "处理器" => "memory",
-                "显卡" => "developer_board",
-                "内存" => "storage",
-                "主板" => "dns",
-                _ => "info",
-            };
-            specs.push(
-                ListItem::new(("spec-hw", idx), k.clone())
-                    .supporting(if v.trim().is_empty() {
-                        "未提供".to_owned()
-                    } else {
-                        v.clone()
-                    })
-                    .leading(ListLeading::Icon(sym(icon_name)))
-                    .density(ListDensity::Compact),
+
+        if let Some(host_name) = hostname_val {
+            let copy_host = host_name.clone();
+            sys_specs.push(
+                ListItem::new("spec-hostname", "主机名称")
+                    .supporting(host_name)
+                    .leading(ListLeading::Tinted(sym("computer"), Tint::Teal, 36.0))
+                    .trailing(ListTrailing::Icon(sym("content_copy")))
+                    .container(ColorRole::SURFACE_CONTAINER)
+                    .expressive(true)
+                    .density(ListDensity::Minus3)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.copy_with_toast(copy_host.clone(), "已复制主机名称", cx);
+                    })),
             );
         }
+
+        sys_specs.push(
+            ListItem::new("spec-version", "客户端版本")
+                .supporting(device.version.clone())
+                .leading(ListLeading::Tinted(sym("deployed_code"), Tint::Green, 36.0))
+                .container(ColorRole::SURFACE_CONTAINER)
+                .expressive(true)
+                .density(ListDensity::Minus3),
+        );
+
+        if let Some(nic) = nic_val {
+            let copy_nic = nic.clone();
+            sys_specs.push(
+                ListItem::new("spec-nic", "网卡 MAC")
+                    .supporting(nic)
+                    .leading(ListLeading::Tinted(
+                        sym("settings_ethernet"),
+                        Tint::Orange,
+                        36.0,
+                    ))
+                    .trailing(ListTrailing::Icon(sym("content_copy")))
+                    .container(ColorRole::SURFACE_CONTAINER)
+                    .expressive(true)
+                    .density(ListDensity::Minus3)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.copy_with_toast(copy_nic.clone(), "已复制网卡地址", cx);
+                    })),
+            );
+        }
+
+        for (idx, (k, v)) in extra_rows.into_iter().enumerate() {
+            let (icon_name, tint) = extra_hw_icon_and_tint(&k);
+            sys_specs.push(
+                ListItem::new(("spec-hw-extra", idx), k)
+                    .supporting(v)
+                    .leading(ListLeading::Tinted(sym(icon_name), tint, 36.0))
+                    .container(ColorRole::SURFACE_CONTAINER)
+                    .expressive(true)
+                    .density(ListDensity::Minus3),
+            );
+        }
+
+        let core_bento = if core_tiles.is_empty() {
+            None
+        } else {
+            let rows: Vec<&[HwTile]> = core_tiles.chunks(2).collect();
+            let row_count = rows.len();
+            let mut grid = div().flex().flex_col().gap(px(4.0)).w_full();
+            for (r_idx, chunk) in rows.into_iter().enumerate() {
+                let col_count = chunk.len();
+                let mut row_el = div().flex().gap(px(4.0)).w_full();
+                for (c_idx, tile) in chunk.iter().enumerate() {
+                    let corners: OuterCorners = [
+                        r_idx == 0 && c_idx == 0,
+                        r_idx == 0 && c_idx + 1 == col_count,
+                        r_idx + 1 == row_count && c_idx + 1 == col_count,
+                        r_idx + 1 == row_count && c_idx == 0,
+                    ];
+                    let copy_val = tile.copy_value.clone();
+                    let toast_msg = format!("已复制{}", tile.label);
+                    let card_el = tile_corners(
+                        div()
+                            .id(("hw-bento-tile", r_idx * 2 + c_idx))
+                            .flex_1()
+                            .min_w_0()
+                            .bg(color(ColorRole::SURFACE_CONTAINER))
+                            .hover(|s| s.bg(color(ColorRole::SURFACE_CONTAINER_HIGH)))
+                            .cursor_pointer()
+                            .px(px(18.0))
+                            .py(px(16.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(12.0))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.copy_with_toast(copy_val.clone(), toast_msg.clone(), cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(10.0))
+                                            .child(tinted_icon(sym(tile.icon), tile.tint, px(36.0)))
+                                            .child(
+                                                div()
+                                                    .text_size(TEXT_BODY)
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(color(
+                                                        ColorRole::ON_SURFACE_VARIANT,
+                                                    ))
+                                                    .child(tile.label.clone()),
+                                            ),
+                                    )
+                                    .when_some(tile.badge.clone(), |el, badge| {
+                                        el.child(
+                                            div()
+                                                .px(px(9.0))
+                                                .py(px(3.0))
+                                                .rounded(RADIUS_PILL)
+                                                .bg(color(ColorRole::SURFACE_CONTAINER_HIGHEST))
+                                                .text_size(TEXT_AUX)
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                                                .child(badge),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(rem(15.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(color(ColorRole::ON_SURFACE))
+                                            .child(tile.primary.clone()),
+                                    )
+                                    .when_some(tile.subtitle.clone(), |el, sub| {
+                                        el.child(
+                                            div()
+                                                .text_size(TEXT_AUX)
+                                                .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                                                .child(sub),
+                                        )
+                                    })
+                                    .when(!tile.chips.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .gap(px(6.0))
+                                                .pt(px(2.0))
+                                                .children(tile.chips.iter().map(|chip| {
+                                                    div()
+                                                        .px(px(8.0))
+                                                        .py(px(3.0))
+                                                        .rounded(RADIUS_SMALL)
+                                                        .bg(color(
+                                                            ColorRole::SURFACE_CONTAINER_HIGHEST,
+                                                        ))
+                                                        .text_size(TEXT_AUX)
+                                                        .text_color(color(
+                                                            ColorRole::ON_SURFACE_VARIANT,
+                                                        ))
+                                                        .child(chip.clone())
+                                                })),
+                                        )
+                                    }),
+                            ),
+                        corners,
+                    );
+                    row_el = row_el.child(card_el);
+                }
+                grid = grid.child(row_el);
+            }
+            Some(grid)
+        };
 
         div()
             .flex()
@@ -873,14 +1252,37 @@ impl ControlCenter {
                     format!("硬件信息读取失败：{err}"),
                 ))
             })
-            // Hardware specifications segmented list
+            // Core hardware Expressive Bento grid
+            .when_some(core_bento, |el, grid| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(section_title("detail-hw-heading", "核心硬件规格"))
+                                .child(
+                                    div()
+                                        .text_size(TEXT_AUX)
+                                        .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                                        .child("点击卡片可复制规格"),
+                                ),
+                        )
+                        .child(grid),
+                )
+            })
+            // System & network Expressive segmented list
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
-                    .child(section_title("detail-spec-heading", "硬件与系统规格（点击设备 ID 可复制）"))
-                    .child(segmented_list(specs)),
+                    .gap(px(10.0))
+                    .child(section_title("detail-spec-heading", "系统与网络信息"))
+                    .child(segmented_list(sys_specs)),
             )
             .into_any_element()
     }
