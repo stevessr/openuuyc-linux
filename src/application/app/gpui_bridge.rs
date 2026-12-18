@@ -475,7 +475,7 @@ impl DeviceCenterApp {
             .unwrap_or_default();
         let had_actions = !actions.is_empty();
         for action in actions {
-            self.apply_gpui_action(action);
+            self.apply_gpui_action(action, ctx);
         }
 
         // Auto-start QR login on first idle login screen, matching egui behavior.
@@ -490,7 +490,7 @@ impl DeviceCenterApp {
             && self.login_qr.is_none()
             && self.login_error.is_none()
         {
-            self.begin_login();
+            self.begin_login(ctx);
         }
 
         let next = self.build_gpui_snapshot();
@@ -503,7 +503,7 @@ impl DeviceCenterApp {
         had_actions
     }
 
-    fn apply_gpui_action(&mut self, action: Action) {
+    fn apply_gpui_action(&mut self, action: Action, ctx: &egui::Context) {
         match action {
             Action::Refresh => {
                 if !self.refresh_pending && !self.logout_pending {
@@ -514,7 +514,7 @@ impl DeviceCenterApp {
                 self.request_assist_refresh();
             }
             Action::LoginQr => {
-                self.begin_login();
+                self.begin_login(ctx);
             }
             Action::CancelQr => {
                 self.cancel_qr_login();
@@ -1290,7 +1290,10 @@ impl DeviceCenterApp {
             updates::State::Ahead => "当前为开发/测试领先版本".into(),
             updates::State::NoRelease => "暂无公开版本".into(),
             updates::State::Failed(_) => "更新检查失败".into(),
-            updates::State::Available { version, .. } => format!("发现新版本 v{version}"),
+            updates::State::Available { info, .. } => format!("发现新版本 v{}", info.version),
+            updates::State::Downloading { .. } => "正在下载更新…".into(),
+            updates::State::ReadyToInstall { .. } => "更新已下载".into(),
+            updates::State::Applying { .. } => "正在安装更新…".into(),
         };
 
         Snapshot {

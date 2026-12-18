@@ -39,7 +39,10 @@ Linux/macOS 的交互式入口使用系统 TTY 原始模式，支持 ANSI 输出
 
 **状态限制：** 已在真实官方 Windows 4.46 被控端上验证：`--list` 能读到主机分配的会话（例如 `session1`/`session2`，编号带高位、非 0）、新建 Shell 得到 PowerShell、命令回显、`exit` 返回退出码、以及 `--attach <id>` 接回已有会话并重放当前屏幕。尚未验证 macOS 被控端、断线后的会话恢复、以及图形界面点击后在系统终端里打开这一步的实机效果；不同 UU 客户端版本对 OPEN_RESP、会话编号及 TERM 的行为可能不同，不能把本地单测当作官方互通测试。命令行入口 `remote-terminal <设备> --pick` 在 Linux 系统终端或 Windows 独立控制台中运行（Windows 终端交互暂为行输入模式），接回时传 `--attach <id>`，新建时不带该参数；远端不回应清单请求时（部分主机未实现 `ListSessionsReq`）界面会提示可以直接新建，不会一直等到超时。设备详情页的「终端」入口由另一套主控端终端服务提供（见下文「主控终端」），与 `remote-terminal` 命令行路径共用同一条 `kind=8` / TERM v1 协议。
 
-## 上游同步（2026-12-07）
+## 上游同步（2026-12-18）
+本次纳入 DoyoDia/linux-port 的 v1.0.2-beta.20 代码；现有 fork 终端仍需显式授权，且本机会话授权独立。Linux 运行时验证请以本 fork 的测试结果为准。
+
+### 上次同步（2026-12-07）
 
 本分支同步 [DoyoDia/openuuyc-linux](https://github.com/DoyoDia/openuuyc-linux) 的 `15c5d18`（协议基线 `4.50.0.6652` / SDK `V4.16.1`），保留本 fork 的 PICO、OpenXR、窗口级采集、远程终端及 Linux 性能扩展。
 
@@ -172,6 +175,9 @@ niri 原生窗口（`NIRI_SOCKET`）。该功能经现有已授权会话的私�
 | 凭据存储 | ✅ 凭据管理器 | ✅ 装服务后由服务保管 | ✅ Secret Service，无明文回退 | ✅ 同左 | ✅ 同左 |
 | 安装服务 / 驱动 | ✅ | ✅ 服务、输入与显示驱动 | ❌ 用 deb / AUR 包 | ❌ | ❌ |
 | 更新 | ✅ 提醒、更新并打开、命令行 | ✅ 同左 | ⚠️ 仅提醒，查本 fork 的 Linux Release | ⚠️ 同左 | ⚠️ 同左 |
+| 敏感窗口保护 | ✅ 原生兼容（被控端生效） | ✅ 零注入 GPU 遮罩、输入/剪贴板拦截与悬停提示（默认仅远程协助，可选全连接） | ✅ 原生兼容（被控端生效） | ❌ 暂仅支持 Windows 被控 | ❌ 暂仅支持 Windows 被控 |
+| 隐私屏保与关闭显示屏 | ✅ 顶栏切换模式及管理云端屏保 | ✅ 隐私屏保（需后台服务 `TokenUIAccess` 及 Win10 2004+）；关闭显示屏（需虚拟显示驱动，屏蔽本机物理键鼠并保留 `Ctrl+Alt+Shift+P` 紧急退出锁屏） | ✅ 同左（自定义屏保选图需 `zenity` / `kdialog`） | ⚠️ 纯黑防窥（RandR CRTC 全零伽马 + XInput2 屏蔽本机物理键鼠 + `Ctrl+Alt+Shift+P` 退出锁屏 + 崩溃恢复看门狗）；无屏保图与关闭物理屏 | ❌ 无捕获排除遮罩与物理屏隔离 |
+| 远端静音与断连自动锁屏 | ✅ 顶栏隐私面板快捷开关 | ✅ WASAPI 会话静音恢复与断连自动锁屏 | ✅ 同左 | ⚠️ 静音需 `pactl` / `wpctl`；断连锁屏经 logind | ⚠️ 同左 |
 
 ## 摄像头与体感辅助通路（实验性）
 
@@ -553,6 +559,21 @@ sudo apt install ./target/debian/openuuyc_*.deb
 ## 反馈与许可
 
 问题和建议请提交到 [Issues](https://github.com/djkcyl/openuuyc/issues)。报告问题时附上双方版本、操作步骤、大致发生时间及导出的诊断包，分享前检查是否含私人信息。
+
+- **运行环境**：登录态存系统密钥环（Secret Service，无明文回退）；托盘使用 StatusNotifierItem（GNOME 需 AppIndicator 扩展，无托盘时关窗即退出）；粘贴远端文件需 `fuse3`，拖出预览图需 `gio` 与 `rsvg-convert`；Wayland 被控需 XWayland（缩放桌面需 XWayland ≥ 23.1 且具备 `WAYLAND_DISPLAY`）。
+- **开机自启**：桌面接入 `graphical-session.target` 时使用 systemd 用户单元 `app-openuuyc.service`（日志见 `journalctl --user -u app-openuuyc`），否则写 `~/.config/autostart/openuuyc.desktop`；无管理的合成器请自行启动 `OpenUUYC gui --background`。
+- **登录界面被控**：在「设置 → 启动」经 pkexec 安装后台服务 `openuuyc-host.service`（仅支持 deb / AUR 包与 GDM 的 X11 登录界面；若为 Wayland 需在 `/etc/gdm3/custom.conf` 或 `/etc/gdm/custom.conf` 的 `[daemon]` 设 `WaylandEnable=false` 并重启）。服务以非 root 的 `openuuyc` 用户运行，登录界面仅开放画面与键鼠（没有桌面声音），日志见 `journalctl -u openuuyc-host`。登录后连接要交给桌面里的控制中心，原连接会断开：被控端先发出「系统会话变化」通知，OpenUUYC 主控会等设备重新上线（约 10 秒）后自动重连，官方主控需手动重连。
+- **远程终端（主控 / 被控）**：
+  - 主控端使用与 Windows 相同的内置多标签页终端模拟器（`alacritty_terminal`），可从设备详情页直接打开，支持 512 KiB 历史回滚、多 Shell 自动发现与 SGR/X10 鼠标透传。
+  - 被控端在桌面用户进程内经 POSIX pty 运行（默认开启、可在访问权限中关闭，root 与登录界面服务不可用），暂不支持 Windows 的独立守护进程（更新不断连）与锁屏密码远程解锁。
+- **休眠、电源与隐私控制**：经 systemd-logind 监听休眠，恢复后自动作废跨休眠会话；界面跑在 NVIDIA 显卡上时，控制中心唤醒后自动重启一次（NVIDIA 驱动睡眠后会让原进程的绘制变得极慢，表现为只剩一两帧），原来开着的窗口会重新打开；远程关机/重启受 polkit 约束；WoL 需手动执行 `sudo ethtool -s <网卡> wol g`；被控端远端静音依赖 `pactl` 或 `wpctl`，断连自动锁屏经 `systemd-logind` 触发；Xorg 被控端「隐私屏保」通过 RandR CRTC 全零伽马实现纯黑防窥、经 XInput2 仅抓取物理键鼠（不影响 XTest 远控注入），并以独立看门狗进程 `OpenUUYC privacy-recovery` 保证崩溃后自动还原屏幕，按本机 `Ctrl+Alt+Shift+P` 可随时退出并锁屏；主控端隐私面板上传自定义屏保图片需系统安装 `zenity` 或 `kdialog`。
+- **邀请链接与更新**：安装包通过 `openuuyc.desktop` 注册 `uuremote://`（可用 `xdg-mime default` 更改）；「关于」页检查本 fork Release，仅提醒并打开发布页，不自动安装。
+- **Gamescope 与手柄**：SteamOS 游戏模式将原生程序添加为非 Steam 游戏即可，无需兼容层；Linux 主控通过系统 SDL2（`sdl2-compat` / `libsdl2-2.0-0`，≥ 2.0.6，震动 ≥ 2.0.9）转发标准手柄，焦点位于播放窗口并开启远控输入后生效。
+- **环境变量与探测**：`OPENUUYC_CAPTURE` 指定采集顺序（如 `nvfbc`、`wlr`、`x11,portal`）；`OPENUUYC_BACKEND=gl|vulkan` 指定界面后端；`OPENUUYC_ZEROCOPY=1` 开启 VA-API dmabuf 零拷贝（仅 Intel 验证）；`OPENUUYC_CAPTURE_DMABUF=1` 与 `OPENUUYC_GPU_CONVERT=1` 为门户采集实验开关。零拷贝与 GPU 转换探测工具见 [`devtools/probes/`](devtools/probes/README.md)。
+
+## 反馈与许可
+
+问题与建议请提交至 [Issues](https://github.com/djkcyl/farwing/issues)，反馈故障时建议附上双方版本、复现步骤、发生时间及检查后的脱敏诊断包。
 
 OpenUUYC 非网易官方项目。源码公开，但项目整体未采用开源许可证，使用与分发条件见 [LICENSE](LICENSE)。第三方及派生代码保留各自的许可，详见 [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES)。
 

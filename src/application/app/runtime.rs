@@ -22,7 +22,7 @@ pub(super) struct GuiWorker {
 }
 
 impl GuiWorker {
-    pub(super) fn spawn() -> Self {
+    pub(super) fn spawn(resume_resident: bool) -> Self {
         let (commands, command_receiver) = mpsc::unbounded_channel();
         let (focus, foreground) = watch::channel(false);
         let (event_sender, events) = std::sync::mpsc::channel();
@@ -35,7 +35,12 @@ impl GuiWorker {
                     return;
                 }
             };
-            runtime.block_on(gui_worker_loop(command_receiver, event_sender, foreground));
+            runtime.block_on(gui_worker_loop(
+                command_receiver,
+                event_sender,
+                foreground,
+                resume_resident,
+            ));
         });
         Self {
             commands,
@@ -110,8 +115,9 @@ pub(super) async fn gui_worker_loop(
     mut commands: mpsc::UnboundedReceiver<GuiCommand>,
     events: Sender<GuiEvent>,
     mut foreground: watch::Receiver<bool>,
+    resume_resident: bool,
 ) {
-    if crate::platform::host_service::resident::managed() {
+    if resume_resident && crate::platform::host_service::resident::managed() {
         if let Err(error) = crate::platform::host_service::resident::request(
             crate::platform::host_service::resident::Request::Resume,
         )
@@ -311,6 +317,31 @@ pub(super) async fn gui_worker_loop(
                         }
                     }
                 }
+                GuiCommand::LegacyTerminal { generation, device } => {
+                    if generation == catalog_generation && logout_task.is_none()
+                        && let Some(client) = &client {
+                        crate::features::terminal::relay::ensure(Arc::clone(client));
+                        crate::features::terminal::service::start(Arc::clone(client), device);
+                    }
+                }
+                GuiCommand::Terminal {
+                    generation,
+                    device,
+                    options,
+                } => {
+                    if generation == catalog_generation
+                        && logout_task.is_none()
+                        && let Some(client) = &client
+                    {
+                        if let Err(error) = crate::features::terminal::controller::ui::open(
+                            Arc::clone(client),
+                            device,
+                            options,
+                        ) {
+                            let _ = events.send(GuiEvent::Error(error.to_string()));
+                        }
+                    }
+                }
                 GuiCommand::Diagnostics {
                     generation,
                     device,
@@ -325,15 +356,6 @@ pub(super) async fn gui_worker_loop(
                             device,
                             options,
                         );
-                    }
-                }
-                GuiCommand::Terminal { generation, device } => {
-                    if generation == catalog_generation
-                        && logout_task.is_none()
-                        && let Some(client) = &client
-                    {
-                        crate::features::terminal::relay::ensure(Arc::clone(client));
-                        crate::features::terminal::service::start(Arc::clone(client), device);
                     }
                 }
                 GuiCommand::RefreshAssist => {
@@ -885,7 +907,6 @@ pub(super) async fn gui_worker_loop(
                         device_sync.change(change, &events, catalog_generation, &name);
                     }
                     PresenceEvent::DevicesResync => device_sync.resynchronize(),
-                    PresenceEvent::AccountEnded => {}
                 }
             }
         }
@@ -993,7 +1014,6 @@ pub(super) async fn gui_worker_loop(
             if logout_task.is_some() {
                 continue;
             }
-            crate::features::terminal::relay::ensure(Arc::clone(active_client));
             if media_ready != Some(catalog_generation) {
                 if startup_media.is_none() {
                     let host = active_client.host.clone();

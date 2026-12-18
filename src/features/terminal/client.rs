@@ -4,107 +4,21 @@
 //! TERM 帧处理器，所以这里也直接接管同一条数据通道：会话列表、开 shell、
 //! 标准输入输出都在这条通道上排队。
 
-use super::protocol::{Frame, FrameType, MAGIC};
+use super::legacy_protocol::{Frame, FrameType};
 use crate::account::api::DeviceInfo;
 use crate::account::client::AuthenticatedClient;
 use crate::media::ConnectionMediaOptions;
 use crate::session::controller::ControllerConnection;
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
-use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
-use tokio::sync::{broadcast, mpsc};
+use std::sync::Arc;
+use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
-use webrtc::data_channel::RTCDataChannel;
-use webrtc::data_channel::data_channel_state::RTCDataChannelState;
 
-fn lock<T>(value: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    value.lock().unwrap_or_else(|error| error.into_inner())
-}
-
-/// 终端连接的数据通道与帧队列。
-///
-/// `NativePeer` 在创建本地数据通道时把 BINARY 交过来；这里只接收以 `TERM`
-/// 开头的消息，其他 protobuf 回复（例如环境检查）与本功能无关。
-#[derive(Default)]
-pub(crate) struct Transport {
-    channel: Mutex<Option<Weak<RTCDataChannel>>>,
-    sender: Arc<Mutex<Option<mpsc::UnboundedSender<Frame>>>>,
-    receiver: Mutex<Option<mpsc::UnboundedReceiver<Frame>>>,
-}
-
-impl Transport {
-    /// Binds the BINARY data channel. `raw` also receives every complete TERM
-    /// frame byte-for-byte, so the fork's older raw-frame terminal client can
-    /// share the same channel and the same `on_message` handler.
-    pub(crate) fn bind(
-        self: &Arc<Self>,
-        channel: &Arc<RTCDataChannel>,
-        raw: broadcast::Sender<Vec<u8>>,
-    ) {
-        *lock(&self.channel) = Some(Arc::downgrade(channel));
-        let (sender, receiver) = mpsc::unbounded_channel();
-        *lock(&self.sender) = Some(sender.clone());
-        *lock(&self.receiver) = Some(receiver);
-        let sender = Arc::clone(&self.sender);
-        channel.on_message(Box::new(move |message| {
-            if message.data.starts_with(MAGIC) {
-                // The raw copy must be sent before parsing: the fork's
-                // `remote-terminal` client owns its own decoder and expects the
-                // original bytes (magic included).
-                let _ = raw.send(message.data.to_vec());
-                if let Some(frame) = Frame::parse(&message.data) {
-                    let _ = lock(&sender).as_ref().map(|sender| sender.send(frame));
-                } else {
-                    tracing::warn!(bytes = message.data.len(), "terminal frame unparsed");
-                }
-            }
-            Box::pin(async {})
-        }));
-        let sender = Arc::clone(&self.sender);
-        channel.on_close(Box::new(move || {
-            // 丢掉发送端让接收方看到 None，服务据此结束，而不是一直等。
-            *lock(&sender) = None;
-            Box::pin(async {})
-        }));
-    }
-
-    fn take_frames(&self) -> Option<mpsc::UnboundedReceiver<Frame>> {
-        lock(&self.receiver).take()
-    }
-
-    fn channel(&self) -> Option<Arc<RTCDataChannel>> {
-        lock(&self.channel).as_ref().and_then(Weak::upgrade)
-    }
-
-    pub(crate) fn close(&self) {
-        *lock(&self.sender) = None;
-    }
-
-    async fn wait_open(&self, cancel: &CancellationToken) -> Result<Arc<RTCDataChannel>> {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-        loop {
-            if let Some(channel) = self.channel()
-                && channel.ready_state() == RTCDataChannelState::Open
-            {
-                return Ok(channel);
-            }
-            if cancel.is_cancelled() {
-                bail!("终端连接已取消");
-            }
-            if tokio::time::Instant::now() >= deadline {
-                bail!("终端数据通道未建立");
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    }
-}
-
-/// 一条已经握手完成的终端连接。
 pub(crate) struct Connection {
     inner: ControllerConnection,
-    transport: Arc<Transport>,
-    frames: mpsc::UnboundedReceiver<Frame>,
+    transport: Arc<super::Transport>,
+    frames: broadcast::Receiver<Vec<u8>>,
 }
 
 impl Connection {
@@ -124,10 +38,11 @@ impl Connection {
         )
         .await?;
         let transport = inner.terminal_transport();
-        let frames = transport
-            .take_frames()
-            .context("终端通道已经绑定过另一条连接")?;
-        transport.wait_open(cancel).await?;
+        let (_, frames) = inner.binary_terminal_transport()?;
+        tokio::select! {
+            _ = cancel.cancelled() => bail!("终端连接已取消"),
+            result = transport.wait_ready() => result?,
+        };
         Ok(Self {
             inner,
             transport,
@@ -136,20 +51,14 @@ impl Connection {
     }
 
     pub(crate) async fn send(&self, kind: FrameType, session: u32, payload: &[u8]) -> Result<()> {
-        let channel = self.transport.channel().context("终端连接已断开")?;
-        ensure!(
-            channel.ready_state() == RTCDataChannelState::Open,
-            "终端数据通道已关闭"
-        );
-        let bytes = Bytes::from(Frame::encode(kind, session, payload));
-        tokio::time::timeout(Duration::from_secs(10), channel.send(&bytes))
-            .await
-            .context("发送终端消息超时")??;
-        Ok(())
+        self.transport.send_raw(Bytes::from(Frame::encode(kind, session, payload))).await
     }
 
     pub(crate) async fn next_frame(&mut self) -> Option<Frame> {
-        self.frames.recv().await
+        loop {
+            let bytes = self.frames.recv().await.ok()?;
+            if let Some(frame) = Frame::parse(&bytes) { return Some(frame); }
+        }
     }
 
     pub(crate) async fn close(self) -> Result<()> {

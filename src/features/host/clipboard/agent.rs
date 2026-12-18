@@ -24,6 +24,8 @@ struct Policy {
     settings: Settings,
     drag: HostPolicy,
     official_drop: bool,
+    #[serde(default)]
+    window_protection: Option<crate::features::host::assist::WindowProtection>,
 }
 impl Default for Policy {
     fn default() -> Self {
@@ -36,6 +38,7 @@ impl Default for Policy {
                 enabled: false,
                 files: false,
             },
+            window_protection: None,
         }
     }
 }
@@ -94,8 +97,8 @@ impl Backend {
     pub async fn new(platform: PeerPlatform, stop: CancellationToken) -> Result<Self> {
         let policy = Arc::new(Mutex::new(Policy::default()));
         let status = Arc::new(Mutex::new(Status::default()));
-        let (input, incoming) = mpsc::sync_channel(32);
-        let (outgoing, output) = tokio::sync::mpsc::channel(32);
+        let (input, incoming) = mpsc::sync_channel(256);
+        let (outgoing, output) = tokio::sync::mpsc::channel(256);
         let settings = policy.clone();
         let wake = Arc::new(Wake::new()?);
         let worker_wake = wake.clone();
@@ -136,18 +139,21 @@ impl Backend {
         drag: HostPolicy,
         official_drop: bool,
         file_rate: crate::features::transfer_rate::Rate,
+        window_protection: Option<crate::features::host::assist::WindowProtection>,
     ) {
         let mut p = super::super::lock(&self.policy);
         let changed = p.drag != drag
             || p.settings != settings
             || p.official_drop != official_drop
-            || p.file_rate != file_rate;
+            || p.file_rate != file_rate
+            || p.window_protection != window_protection;
         p.file_rate = file_rate;
         p.drag = drag;
-        if p.settings != settings || p.official_drop != official_drop {
+        p.window_protection = window_protection;
+        p.official_drop = official_drop;
+        if p.settings != settings {
             p.revision = p.revision.wrapping_add(1);
             p.settings = settings;
-            p.official_drop = official_drop;
         }
         if changed {
             self.wake.notify();
@@ -192,7 +198,8 @@ impl Backend {
 
 struct Drag {
     endpoint: Endpoint,
-    output: tokio::sync::mpsc::Receiver<crate::features::drag_drop::Outgoing>,
+    control_output: tokio::sync::mpsc::Receiver<crate::features::drag_drop::Outgoing>,
+    bulk_output: tokio::sync::mpsc::Receiver<crate::features::drag_drop::Outgoing>,
 }
 struct Local {
     wake: Arc<Wake>,
@@ -202,22 +209,32 @@ struct Local {
     send: std::cell::RefCell<Option<super::send::Sender>>,
     send_failed: std::cell::Cell<bool>,
     policy: Arc<Mutex<Policy>>,
-    output: mpsc::Receiver<(u64, u64, Vec<u8>)>,
+    output: std::cell::RefCell<tokio::sync::mpsc::Receiver<(u64, u64, Vec<u8>)>>,
     _runtime: tokio::runtime::Runtime,
     sender: tokio::task::JoinHandle<()>,
     checked: std::cell::Cell<Option<std::time::Instant>>,
 }
+fn clipboard_source_blocked(policy: &Arc<Mutex<Policy>>) -> bool {
+    let protection = super::super::lock(policy).window_protection.clone();
+    protection
+        .as_ref()
+        .is_some_and(|p| crate::platform::window_mask::is_clipboard_source_protected(p))
+}
+
 impl Local {
     fn new(platform: PeerPlatform, wake: Arc<Wake>) -> Result<Self> {
-        Self::with_clipboard(
-            platform,
-            wake,
-            Clipboard::guarded(Some(Arc::new(desktop_available))),
-        )
+        let policy = Arc::new(Mutex::new(Policy::default()));
+        let guard_policy = policy.clone();
+        let clipboard = Clipboard::guarded(Some(Arc::new(desktop_available)));
+        clipboard.set_outbound_blocked(Some(Arc::new(move || {
+            clipboard_source_blocked(&guard_policy)
+        })));
+        Self::with_clipboard(platform, wake, policy, clipboard)
     }
     fn with_clipboard(
         platform: PeerPlatform,
         wake: Arc<Wake>,
+        policy: Arc<Mutex<Policy>>,
         clipboard: Clipboard,
     ) -> Result<Self> {
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -231,21 +248,24 @@ impl Local {
             PeerPlatform::Linux => 0,
             other => other.account_code().unwrap_or(0),
         });
-        let policy = Arc::new(Mutex::new(Policy::default()));
         let state = policy.clone();
         let rates = policy.clone();
         clipboard.set_file_limiter(crate::features::transfer_rate::Limiter::new(move || {
             super::super::lock(&rates).file_rate
         }));
-        let (send, output) = mpsc::sync_channel(32);
+        let (send, output) = tokio::sync::mpsc::channel(256);
         let sent = wake.clone();
         let future = clipboard.sender(move |epoch, packet| {
             let revision = super::super::lock(&state).revision;
-            let result = send
-                .try_send((revision, epoch, packet))
-                .map_err(|_| anyhow::anyhow!("剪贴板发送队列已满或关闭"));
-            sent.notify();
-            async move { result }
+            let send = send.clone();
+            let sent = sent.clone();
+            async move {
+                send.send((revision, epoch, packet))
+                    .await
+                    .map_err(|_| anyhow::anyhow!("剪贴板发送队列已关闭"))?;
+                sent.notify();
+                Ok(())
+            }
         });
         let sender = runtime.spawn(future);
         Ok(Self {
@@ -256,7 +276,7 @@ impl Local {
             send: Default::default(),
             send_failed: std::cell::Cell::new(false),
             policy,
-            output,
+            output: std::cell::RefCell::new(output),
             _runtime: runtime,
             sender,
             checked: std::cell::Cell::new(None),
@@ -264,14 +284,13 @@ impl Local {
     }
     fn update(&self, policy: Policy) -> Result<()> {
         let old = super::super::lock(&self.policy).clone();
-        let changed = old.revision != policy.revision
-            || old.settings != policy.settings
-            || (old.official_drop && !policy.official_drop);
+        let changed = old.revision != policy.revision || old.settings != policy.settings;
         let drag_changed = old.drag != policy.drag;
         if !changed
             && !drag_changed
             && old.file_rate == policy.file_rate
             && old.official_drop == policy.official_drop
+            && old.window_protection == policy.window_protection
             && self
                 .checked
                 .get()
@@ -292,13 +311,17 @@ impl Local {
         let desktop = desktop_available();
         if policy.drag.token != 0 && self.drag.borrow().is_none() {
             let _runtime = self._runtime.enter();
-            let (endpoint, output) = Endpoint::new(Role::Host);
+            let (endpoint, control_output, bulk_output) = Endpoint::new(Role::Host);
             if let Some(rate) = self.clipboard.file_limiter() {
                 endpoint.set_file_limiter(rate);
             }
             let wake = self.wake.clone();
             endpoint.on_output(Arc::new(move || wake.notify()));
-            *self.drag.borrow_mut() = Some(Drag { endpoint, output });
+            *self.drag.borrow_mut() = Some(Drag {
+                endpoint,
+                control_output,
+                bulk_output,
+            });
         }
         if let Some(drag) = self.drag.borrow().as_ref() {
             drag.endpoint.host_policy(
@@ -355,7 +378,18 @@ impl Local {
         let native = || {
             let mut drag = self.drag.borrow_mut();
             let drag = drag.as_mut()?;
-            while let Ok(packet) = drag.output.try_recv() {
+            while let Ok(packet) = drag.control_output.try_recv() {
+                let packet = Outbound {
+                    revision: packet.token,
+                    native: true,
+                    bulk: packet.bulk,
+                    data: packet.data,
+                };
+                if current(&policy, &packet) {
+                    return Some(packet);
+                }
+            }
+            while let Ok(packet) = drag.bulk_output.try_recv() {
                 let packet = Outbound {
                     revision: packet.token,
                     native: true,
@@ -369,7 +403,8 @@ impl Local {
             None
         };
         let normal = || {
-            while let Ok((revision, epoch, data)) = self.output.try_recv() {
+            let mut output = self.output.borrow_mut();
+            while let Ok((revision, epoch, data)) = output.try_recv() {
                 if revision == policy.revision && self.clipboard.delivery_allowed(epoch, &data) {
                     return Some(Outbound {
                         revision,
@@ -587,7 +622,7 @@ impl Remote {
     fn exchange(&mut self, request: Request, _stop: &CancellationToken) -> Result<Reply> {
         let permitted = || self.agent.alive();
         super::frame::send(&self.pipe, request, permitted)?;
-        let reply: Reply = super::frame::receive(&self.pipe, Duration::from_secs(2), permitted)?;
+        let reply: Reply = super::frame::receive(&self.pipe, Duration::from_secs(10), permitted)?;
         if self.wake.is_none()
             && let Some(name) = &reply.wake
         {
@@ -634,7 +669,8 @@ pub(crate) fn run(name: &str, parent: u32) -> Result<()> {
     };
     let result = (|| -> Result<()> {
         while permitted() {
-            let request: Request = super::frame::receive(&pipe, Duration::from_secs(3), permitted)?;
+            let request: Request =
+                super::frame::receive(&pipe, Duration::from_secs(35), permitted)?;
             if request.close {
                 break;
             }

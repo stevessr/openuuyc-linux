@@ -10,7 +10,9 @@ pub(crate) enum KeyboardKey {
 impl KeyboardKey {
     pub(crate) fn from_windows_vk(platform: i32, key: u16) -> Option<Self> {
         match platform {
-            1 if (1..=254).contains(&key) => Some(Self::Windows(key)),
+            // Official 4.51 GameViewer.exe (`sub_1413051D0`) sends Windows VKs
+            // for both Windows (1) and Linux (8); only macOS (4) translates.
+            1 | 8 if (1..=254).contains(&key) => Some(Self::Windows(key)),
             4 => mac_key_code(key).map(Self::Mac),
             _ => None,
         }

@@ -26,6 +26,10 @@ pub const ON_DANGER: Color32 = Color32::from_rgb(255, 218, 214);
 pub const CONTROLLED_TITLE_BG: Color32 = Color32::from_rgb(94, 27, 36);
 pub const CONTROLLED_TITLE_LINE: Color32 = Color32::from_rgb(147, 45, 59);
 pub const CONTROLLED_TITLE_TEXT: Color32 = Color32::from_rgb(255, 218, 214);
+pub const ACCENT_HOVER: Color32 = Color32::from_rgb(95, 152, 242);
+pub const ACCENT_ACTIVE: Color32 = Color32::from_rgb(61, 118, 212);
+pub const DANGER_HOVER: Color32 = Color32::from_rgb(184, 67, 79);
+pub const DANGER_ACTIVE: Color32 = Color32::from_rgb(138, 46, 56);
 pub const CONTROLLED_TITLE_BRAND_MAX: f32 = 210.0;
 pub const CONTROLLED_TITLE_GAP: f32 = 12.0;
 
@@ -64,7 +68,7 @@ pub const VIEWER_CAPTION_BUTTON: f32 = 30.0;
 /// 全屏按钮宽 VIEWER_FULLSCREEN_BUTTON_WIDTH，两头各留 4px。这是抢标题和屏标签
 /// 地方换来的，加减按钮时要跟着改，不然排在最左边（最后添加）的按钮会被裁掉。
 #[cfg_attr(not(windows), allow(dead_code))]
-pub const VIEWER_ACTIONS_WIDTH: f32 = 248.0 + VIEWER_FULLSCREEN_BUTTON_WIDTH + 4.0;
+pub const VIEWER_ACTIONS_WIDTH: f32 = 282.0 + VIEWER_FULLSCREEN_BUTTON_WIDTH + 4.0;
 /// 全屏按钮比其他按钮宽，触屏上好点。
 pub const VIEWER_FULLSCREEN_BUTTON_WIDTH: f32 = 44.0;
 pub const VIEWER_FLOATING_WIDTH: f32 = 1100.0;
@@ -83,7 +87,7 @@ pub const NOTIFICATION_WIDTH: f32 = 380.0;
 pub const NOTIFICATION_MARGIN: f32 = 16.0;
 pub const NOTIFICATION_PADDING: egui::Margin = egui::Margin::symmetric(12, 10);
 pub const NOTIFICATION_GAP: f32 = 4.0;
-pub const NOTIFICATION_HEADER_HEIGHT: f32 = 20.0;
+pub const NOTIFICATION_HEADER_HEIGHT: f32 = 24.0;
 pub const NOTIFICATION_ACTION_HEIGHT: f32 = 26.0;
 pub const NOTIFICATION_ACTION_GAP: f32 = 8.0;
 pub const NOTIFICATION_PROGRESS_HEIGHT: f32 = 4.0;
@@ -93,8 +97,7 @@ pub const MICRO: f32 = 10.0;
 pub const SECTION: f32 = 16.0;
 pub const DIALOG_TITLE: f32 = 21.0;
 pub const UPDATE_DIALOG_WIDTH: f32 = 520.0;
-#[cfg_attr(not(windows), allow(dead_code))]
-pub const MAINTENANCE_WINDOW_SIZE: [f32; 2] = [580.0, 340.0];
+pub const MAINTENANCE_WINDOW_SIZE: [f32; 2] = [580.0, 420.0];
 pub const TAKEOVER_DIALOG_WIDTH: f32 = 440.0;
 pub const DEVICE_STATUS_SIZE: [f32; 2] = [106.0, 26.0];
 pub const REMOTE_UPGRADE_WIDTH: f32 = 408.0;
@@ -148,7 +151,6 @@ pub const DIAGNOSTICS_GAP: f32 = 10.0;
 pub const DIAGNOSTICS_ACTION_WIDTH: f32 = 112.0;
 pub const MENU_HEIGHT: f32 = 28.0;
 pub const MENU_GROUP_GAP: f32 = 8.0;
-pub const AUDIO_MENU_WIDTH: f32 = 320.0;
 pub const AUDIO_WINDOW_SIZE: [f32; 2] = [480.0, 464.0];
 pub const AUDIO_COMPACT_SIZE: [f32; 2] = [420.0, 140.0];
 pub const SHORTCUT_ROW_HEIGHT: f32 = 56.0;
@@ -251,6 +253,7 @@ pub fn configure(ctx: &egui::Context) {
         spread: 0,
         color: Color32::from_black_alpha(110),
     };
+    style.visuals.interact_cursor = Some(egui::CursorIcon::PointingHand);
     super::controls::configure(&mut style, CONTROL_HEIGHT);
     style.spacing.item_spacing = egui::vec2(8.0, 8.0);
     style.interaction.selectable_labels = false;

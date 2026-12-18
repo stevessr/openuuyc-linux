@@ -95,9 +95,15 @@ unsafe extern "system" fn main(_argc: u32, _argv: *mut PWSTR) {
     }
 }
 fn serve() -> Result<()> {
+    super::process::cleanup_update_staging();
     std::thread::scope(|scope| {
-        let users =
-            scope.spawn(|| super::user_backend::supervise(|| !STOP.load(Ordering::Acquire)));
+        let users = scope.spawn(|| {
+            let result = super::user_backend::supervise(|| !STOP.load(Ordering::Acquire));
+            if result.is_err() {
+                STOP.store(true, Ordering::Release);
+            }
+            result
+        });
         let residents = scope.spawn(|| {
             let result = super::resident::supervise(|| !STOP.load(Ordering::Acquire));
             if result.is_err() {

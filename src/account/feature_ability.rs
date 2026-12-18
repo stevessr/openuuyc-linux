@@ -28,6 +28,16 @@ pub(crate) enum Feature {
     FpsSuperScreen,
     Shutdown,
     Reboot,
+    RemoteMute,
+    DisconnectLock,
+    PadTouch,
+    DeviceLock,
+    DeviceTaskManager,
+    PrivacyScreen,
+    PrivacyScreenEnhanced,
+    PrivacyWallpaper,
+    RemoteTerminal,
+    RemoteTerminalV2,
 }
 impl Feature {
     fn name(self) -> &'static str {
@@ -47,6 +57,16 @@ impl Feature {
             Self::FpsSuperScreen => "fps_super_screen",
             Self::Shutdown => "device_shutdown",
             Self::Reboot => "device_reboot",
+            Self::RemoteMute => "remote_mute",
+            Self::DisconnectLock => "disconnect_lock",
+            Self::PadTouch => "pad_touch",
+            Self::DeviceLock => "device_lock",
+            Self::DeviceTaskManager => "device_task_manager",
+            Self::PrivacyScreen => "screen_privacy",
+            Self::PrivacyScreenEnhanced => "screen_privacy_enhanced",
+            Self::PrivacyWallpaper => "privacy_wallpaper",
+            Self::RemoteTerminal => "remote_connection_cli",
+            Self::RemoteTerminalV2 => "remote_connection_cli_v2",
         }
     }
 }
@@ -77,7 +97,7 @@ fn feature_version(text: &str) -> Version {
     }
 }
 
-fn parse_map(value: &serde_json::Value, controlling: bool) -> Map {
+fn parse_map(value: &serde_json::Value) -> Map {
     let mut result = Map::new();
     for row in value.as_array().into_iter().flatten() {
         let Some(platform) = row
@@ -90,9 +110,6 @@ fn parse_map(value: &serde_json::Value, controlling: bool) -> Map {
         let Some(abilities) = row.get("abilitys").and_then(|v| v.as_array()) else {
             continue;
         };
-        if !controlling && !matches!(platform, 1 | 2 | 4) {
-            continue;
-        }
         let mut entries = Map::new();
         for item in abilities {
             let Some(name) = item.get("feature").and_then(|v| v.as_str()) else {
@@ -132,7 +149,6 @@ fn embedded(controlling: bool) -> Map {
             include_str!("official_features.json")
         })
         .expect("embedded feature data"),
-        controlling,
     )
 }
 
@@ -224,7 +240,7 @@ impl FeatureCatalog {
             let elapsed = SystemTime::now()
                 .duration_since(state.loaded_at)
                 .unwrap_or_else(|e| e.duration());
-            if state.requested && (!session_create || state.online || elapsed < RELOAD_AFTER) {
+            if state.requested && elapsed < RELOAD_AFTER && (!session_create || state.online) {
                 return;
             }
             state.requested = true;
@@ -234,7 +250,7 @@ impl FeatureCatalog {
         let stop = self.stop.clone();
         let controlling = self.controlling;
         let config = if controlling {
-            "controlling_ability_map"
+            "controller_ability_map"
         } else {
             CONFIG
         };
@@ -270,16 +286,18 @@ impl FeatureCatalog {
                 }
             };
             if let Some(value) = content {
-                state.map = parse_map(&value, controlling);
+                let mut merged = embedded(controlling);
+                merged.extend(parse_map(&value));
                 // Linux USB-over-TCP forwarding is a local capability. It is
                 // not advertised by the upstream product catalog, so preserve
                 // our platform-2 entry across online refreshes.
                 if !controlling {
-                    state.map.insert(
+                    merged.insert(
                         (2, Feature::PortMapping.name().to_owned()),
                         (feature_version("1.0.0"), [255; 4]),
                     );
                 }
+                state.map = merged;
                 state.online = true;
                 state.loaded_at = SystemTime::now();
                 tracing::debug!("official runtime feature configuration applied");
@@ -317,6 +335,10 @@ impl FeaturePolicy {
         self.platform == 4
     }
 
+    pub(crate) fn platform(&self) -> i32 {
+        self.platform
+    }
+
     pub(crate) fn supports(&self, feature: Feature) -> bool {
         if matches!(feature, Feature::PortMapping) && self.platform == 2 {
             // Built-in Linux usbip/TCP implementation is shipped locally.
@@ -327,11 +349,6 @@ impl FeaturePolicy {
         let Some(version) = parse_version(&self.version) else {
             return false;
         };
-        if matches!(feature, Feature::MultiScreen) && self.platform == 1 {
-            // The Windows multi-screen entry uses this explicit minimum;
-            // other supported platforms use the runtime feature table.
-            return version >= [4, 0, 0, 0];
-        }
         let state = self.catalog.state.lock().unwrap_or_else(|e| e.into_inner());
         state
             .map

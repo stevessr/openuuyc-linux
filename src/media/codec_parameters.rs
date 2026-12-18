@@ -171,11 +171,16 @@ impl ParameterTracker {
         let mut prefix_pair = None;
         for nalu in nalus.iter() {
             match nalu.kind {
-                7 => {
-                    self.h264_sps.entry(nalu.sps).or_default().format = nalu.format;
+                7 if nalu.sps >= 0 => {
+                    let entry = self.h264_sps.entry(nalu.sps).or_default();
+                    entry.format = nalu.format;
+                    // In-band SPS supersedes any earlier SDP sprop-parameter-sets entry.
+                    entry.out_of_band = None;
                 }
-                8 => {
-                    self.h264_pps.entry(nalu.pps).or_default().sps = nalu.sps;
+                8 if nalu.pps >= 0 && nalu.sps >= 0 => {
+                    let entry = self.h264_pps.entry(nalu.pps).or_default();
+                    entry.sps = nalu.sps;
+                    entry.out_of_band = None;
                 }
                 5 if first => {
                     if nalu.pps == -1 {
@@ -202,17 +207,16 @@ impl ParameterTracker {
                 _ => {}
             }
         }
-        if let Some((sps_id, pps_id)) = prefix_pair {
-            let sps = self.h264_sps[&sps_id]
-                .in_band
-                .as_ref()
-                .or(self.h264_sps[&sps_id].out_of_band.as_ref())
-                .expect("checked stored SPS");
-            let pps = self.h264_pps[&pps_id]
-                .in_band
-                .as_ref()
-                .or(self.h264_pps[&pps_id].out_of_band.as_ref())
-                .expect("checked stored PPS");
+        if let Some((sps_id, pps_id)) = prefix_pair
+            && let (Some(sps), Some(pps)) = (
+                self.h264_sps
+                    .get(&sps_id)
+                    .and_then(|entry| entry.in_band.as_ref().or(entry.out_of_band.as_ref())),
+                self.h264_pps
+                    .get(&pps_id)
+                    .and_then(|entry| entry.in_band.as_ref().or(entry.out_of_band.as_ref())),
+            )
+        {
             let mut output = Vec::with_capacity(sps.len() + pps.len() + payload.len() + 8);
             output.extend_from_slice(&[0, 0, 0, 1]);
             output.extend_from_slice(sps);
@@ -241,15 +245,15 @@ impl ParameterTracker {
         let mut format = None;
         for nalu in nalus {
             match nalu.kind {
-                32 => {
+                32 if nalu.vps >= 0 => {
                     self.h265_vps.insert(nalu.vps);
                 }
-                33 => {
+                33 if nalu.sps >= 0 && nalu.vps >= 0 => {
                     let sps = self.h265_sps.entry(nalu.sps).or_default();
                     sps.parent = nalu.vps;
                     sps.format = nalu.format;
                 }
-                34 => {
+                34 if nalu.pps >= 0 && nalu.sps >= 0 => {
                     self.h265_pps.entry(nalu.pps).or_default().sps = nalu.sps;
                 }
                 19..=21 if first => {
@@ -461,8 +465,26 @@ fn h265_sps_ids(unit: &[u8]) -> Option<(i32, i32)> {
 }
 
 fn slice_pps(ebsp: &[u8], hevc: bool, kind: u8) -> Option<i32> {
-    let rbsp = remove_emulation_prevention(ebsp);
-    let mut reader = BitReader::new(&rbsp);
+    // Only the leading Exp-Golomb fields (first_mb/slice_type/pps_id or
+    // first_slice_flag/no_output/pps_id) are needed; strip at most 32 RBSP
+    // bytes on the stack instead of heap-allocating and scanning the entire
+    // ~1.3 KB RTP packet payload on every frame.
+    let mut rbsp = [0u8; 32];
+    let mut len = 0usize;
+    let mut zeros = 0usize;
+    for &byte in ebsp {
+        if zeros >= 2 && byte == 3 {
+            zeros = 0;
+            continue;
+        }
+        rbsp[len] = byte;
+        len += 1;
+        if len == rbsp.len() {
+            break;
+        }
+        zeros = if byte == 0 { zeros + 1 } else { 0 };
+    }
+    let mut reader = BitReader::new(&rbsp[..len]);
     if hevc {
         reader.read_bit()?;
         if (16..=23).contains(&kind) {
@@ -685,7 +707,15 @@ pub(crate) fn rewrite_h264_sps(unit: &[u8]) -> Option<Vec<u8>> {
         bits.extend(replacement);
         consumed = end;
     }
+    let tail_start = bits.len();
     copy_bits(&sps.rbsp, consumed, sps.rbsp.len() * 8, &mut bits);
+    // Strip old rbsp_alignment_zero_bit padding so byte-packing never appends
+    // an illegal trailing 0x00 byte after rbsp_stop_one_bit (H.264 §7.3.2.11).
+    if bits[tail_start..].contains(&true) {
+        while bits.last() == Some(&false) {
+            bits.pop();
+        }
+    }
     let mut rbsp = vec![0_u8; bits.len().div_ceil(8)];
     for (i, bit) in bits.into_iter().enumerate() {
         if bit {

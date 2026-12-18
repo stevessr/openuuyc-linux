@@ -1,9 +1,27 @@
 //! Shared repair reservations, congestion recovery and FEC suppression.
-//! Evidence: docs/official-4412-host-sender.md; all rates below are bits/second.
+//! Aligned with official 4.51 `StreamProtectionBudgetController` (`0x18038D2FC`);
+//! all rates below are bits/second.
 use std::{
     collections::{HashMap, VecDeque},
     time::{Duration, Instant},
 };
+
+const QUEUE_WARNING_THRESHOLD: Duration = Duration::from_millis(30);
+const QUEUE_ENTER_THRESHOLD: Duration = Duration::from_millis(200);
+const QUEUE_ENTER_HOLD: Duration = Duration::from_millis(100);
+const QUEUE_IMMEDIATE_ENTER_THRESHOLD: Duration = Duration::from_millis(300);
+const QUEUE_EXIT_THRESHOLD: Duration = Duration::from_millis(10);
+const RECOVERY_QUEUE_PAUSE_HOLD: Duration = Duration::from_millis(250);
+const FEC_SUPPRESS_HOLD: Duration = Duration::from_secs(5);
+const FEC_RESUME_HOLD: Duration = Duration::from_secs(5);
+const FEC_SUPPRESS_LOSS_RATIO: f64 = 0.05;
+const FEC_SAFETY_MARGIN_RATIO: f64 = 0.03;
+const FEC_RECOVERY_INITIAL_RATIO: f64 = 0.02;
+const FEC_RECOVERY_STEP_RATIO: f64 = 0.02;
+const FEC_RECOVERY_RAMP_INTERVAL: Duration = Duration::from_secs(1);
+const FEC_RECOVERY_BACKOFF_INITIAL: Duration = Duration::from_secs(2);
+const FEC_RECOVERY_BACKOFF_MAX: Duration = Duration::from_secs(10);
+const FEC_RECOVERY_COMPLETE_RATIO: f64 = 0.35;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Kind {
@@ -42,12 +60,18 @@ pub(crate) struct Budget {
     baseline: Option<(Instant, [u64; 3])>,
     sampled: Option<Instant>,
     queue_enter: Option<Instant>,
+    recovery_queue_warn: Option<Instant>,
     nack: Option<Instant>,
     evidence: bool,
     recovery_cap: f64,
     recovery_tick: Instant,
     recovery_safe: Option<Instant>,
     suppressed: bool,
+    fec_recovery: bool,
+    fec_recovery_ratio: f64,
+    fec_recovery_tick: Instant,
+    fec_recovery_backoff: Duration,
+    fec_recovery_pause_until: Option<Instant>,
     overuse: VecDeque<(Duration, f64, f64, f64)>,
     safe: Option<Instant>,
     window: Instant,
@@ -78,12 +102,18 @@ impl Default for Budget {
             baseline: None,
             sampled: None,
             queue_enter: None,
+            recovery_queue_warn: None,
             nack: None,
             evidence: false,
             recovery_cap: 0.0,
             recovery_tick: now,
             recovery_safe: None,
             suppressed: false,
+            fec_recovery: false,
+            fec_recovery_ratio: FEC_RECOVERY_INITIAL_RATIO,
+            fec_recovery_tick: now,
+            fec_recovery_backoff: FEC_RECOVERY_BACKOFF_INITIAL,
+            fec_recovery_pause_until: None,
             overuse: VecDeque::new(),
             safe: None,
             window: now,
@@ -157,13 +187,23 @@ impl Budget {
         }
     }
     pub fn update(&mut self, bwe: u32, loss: f64, delay: bool, pressure: bool, queue: Duration) {
-        let now = Instant::now();
+        self.update_at(Instant::now(), bwe, loss, delay, pressure, queue);
+    }
+    pub(crate) fn update_at(
+        &mut self,
+        now: Instant,
+        bwe: u32,
+        loss: f64,
+        delay: bool,
+        pressure: bool,
+        queue: Duration,
+    ) {
         self.roll(now);
         self.bwe = f64::from(bwe);
-        let elapsed = now.duration_since(self.last_tick);
+        let elapsed = now.saturating_duration_since(self.last_tick);
         self.last_tick = now;
         if let Some((at, counts)) = self.baseline {
-            let span = now.duration_since(at);
+            let span = now.saturating_duration_since(at);
             let delta = [
                 self.totals[0].saturating_sub(counts[0]),
                 self.totals[1].saturating_sub(counts[1]),
@@ -186,11 +226,17 @@ impl Budget {
                 ));
                 while self.overuse.len() > 1
                     && self.overuse.iter().skip(1).map(|s| s.0).sum::<Duration>()
-                        >= Duration::from_secs(2)
+                        >= FEC_SUPPRESS_HOLD
                 {
                     self.overuse.pop_front();
                 }
             } else if span >= Duration::from_millis(300) {
+                let scale = 8.0 / span.as_secs_f64();
+                self.rates = Rates {
+                    media: delta[0] as f64 * scale,
+                    rtx: delta[1] as f64 * scale,
+                    fec: delta[2] as f64 * scale,
+                };
                 self.sampled = None;
                 self.baseline = Some((now, self.totals));
             }
@@ -199,53 +245,75 @@ impl Budget {
         }
         if self
             .sampled
-            .is_some_and(|at| now.duration_since(at) > Duration::from_millis(300))
+            .is_some_and(|at| now.saturating_duration_since(at) > Duration::from_millis(300))
         {
             self.sampled = None;
         }
-        if queue >= Duration::from_millis(50) {
+        if queue >= QUEUE_ENTER_THRESHOLD {
             self.queue_enter.get_or_insert(now);
         } else {
             self.queue_enter = None;
         }
-        let queue_pressure = queue >= Duration::from_millis(100)
+        if queue >= QUEUE_WARNING_THRESHOLD {
+            self.recovery_queue_warn.get_or_insert(now);
+        } else {
+            self.recovery_queue_warn = None;
+        }
+        let queue_pressure = queue >= QUEUE_IMMEDIATE_ENTER_THRESHOLD
             || self
                 .queue_enter
-                .is_some_and(|at| now.duration_since(at) >= Duration::from_millis(50));
+                .is_some_and(|at| now.saturating_duration_since(at) >= QUEUE_ENTER_HOLD);
+        let recovery_queue_paused = self
+            .recovery_queue_warn
+            .is_some_and(|at| now.saturating_duration_since(at) >= RECOVERY_QUEUE_PAUSE_HOLD);
         let congested = delay || pressure || queue_pressure;
-        let quiet = !delay && !pressure && queue <= Duration::from_millis(10);
+        let quiet = !delay && !pressure && queue <= QUEUE_EXIT_THRESHOLD;
         if congested && self.state != 1 {
             self.state = 1;
             self.recovery_safe = None;
             self.recovery_cap = 0.0;
-            self.evidence = loss > 0.0
+            self.evidence = loss >= FEC_SUPPRESS_LOSS_RATIO
                 || self
                     .nack
-                    .is_some_and(|at| now.duration_since(at) <= Duration::from_secs(1));
+                    .is_some_and(|at| now.saturating_duration_since(at) <= Duration::from_secs(1));
         } else if self.state == 1 && quiet {
             self.state = 2;
             self.recovery_cap = self.floor();
             self.recovery_tick = now;
             self.recovery_safe = None;
         }
-        if self.state != 0 && loss > 0.0 {
+        if self.state != 0 && loss >= FEC_SUPPRESS_LOSS_RATIO {
             self.evidence = true;
         }
+        if loss == 0.0 {
+            self.demand = 0.0;
+        } else if self.suppressed {
+            // While FEC is suppressed, fec_source stops updating self.demand;
+            // keep demand proportional to current BWE/loss so a BWE drop does not
+            // permanently lock suppressed = true against stale high-BWE demand.
+            self.demand = self
+                .demand
+                .min((self.bwe * loss.clamp(0.05, 0.35)).max(0.0));
+        }
         if self.state == 2 {
-            if !quiet {
+            if delay || pressure || recovery_queue_paused {
                 self.recovery_safe = None;
-            } else if now.duration_since(self.recovery_tick) >= Duration::from_millis(500) {
+            } else if now.saturating_duration_since(self.recovery_tick)
+                >= Duration::from_millis(500)
+            {
                 self.recovery_tick = now;
                 let demand = self.demand.max(self.rates.rtx + self.rates.fec);
-                if self.rates.media + demand <= self.bwe {
+                if self.sampled.is_none() || self.rates.media + demand <= self.bwe {
                     self.recovery_cap =
                         (self.recovery_cap + (self.bwe * 0.1).min(500_000.0)).min(self.bwe);
                     if demand <= self.recovery_cap {
                         let at = *self.recovery_safe.get_or_insert(now);
-                        if now.duration_since(at) >= Duration::from_secs(5) {
+                        if now.saturating_duration_since(at) >= Duration::from_secs(5) {
                             self.state = 0;
                             self.evidence = false;
                         }
+                    } else {
+                        self.recovery_safe = None;
                     }
                 } else {
                     self.recovery_safe = None;
@@ -255,6 +323,8 @@ impl Budget {
         if !self.network || self.bwe == 0.0 {
             self.overuse.clear();
             self.safe = None;
+            self.fec_recovery = false;
+            self.fec_recovery_pause_until = None;
         } else if self.suppressed {
             let safe = self.state == 0
                 && quiet
@@ -262,10 +332,17 @@ impl Budget {
                 && self.rates.media + self.demand.max(self.rates.rtx) <= self.bwe * 0.9;
             if safe {
                 let at = *self.safe.get_or_insert(now);
-                if now.duration_since(at) >= Duration::from_secs(5) {
+                if now.saturating_duration_since(at) >= FEC_RESUME_HOLD {
                     self.suppressed = false;
                     self.safe = None;
                     self.overuse.clear();
+                    // Official 4.51 `StreamProtectionBudgetController` (`0x18038D2FC`, `0x180391940`):
+                    // resume FEC through a graduated cap ramp instead of unlocking 100% immediately.
+                    self.fec_recovery = true;
+                    self.fec_recovery_ratio = FEC_RECOVERY_INITIAL_RATIO;
+                    self.fec_recovery_tick = now;
+                    self.fec_recovery_backoff = FEC_RECOVERY_BACKOFF_INITIAL;
+                    self.fec_recovery_pause_until = None;
                 }
             } else {
                 self.safe = None;
@@ -277,7 +354,7 @@ impl Budget {
                 .iter()
                 .map(|s| s.3 * s.0.as_secs_f64())
                 .sum::<f64>();
-            if duration >= Duration::from_secs(2)
+            if duration >= FEC_SUPPRESS_HOLD
                 && baseline > 0.0
                 && self
                     .overuse
@@ -293,10 +370,48 @@ impl Budget {
                     >= baseline * 1.05
             {
                 self.suppressed = true;
+                self.fec_recovery = false;
+                self.fec_recovery_pause_until = None;
                 self.overuse.clear();
             }
         } else {
             self.overuse.clear();
+        }
+        if self.fec_recovery {
+            if !self.network || self.bwe == 0.0 || self.suppressed || self.strategy {
+                self.fec_recovery = false;
+                self.fec_recovery_pause_until = None;
+            } else if self.state != 0 || delay || pressure || recovery_queue_paused {
+                let already_paused = self
+                    .fec_recovery_pause_until
+                    .is_some_and(|until| now < until);
+                if !already_paused {
+                    self.fec_recovery_pause_until = Some(now + self.fec_recovery_backoff);
+                    self.fec_recovery_backoff =
+                        (self.fec_recovery_backoff * 2).min(FEC_RECOVERY_BACKOFF_MAX);
+                }
+                self.fec_recovery_tick = now;
+            } else if self
+                .fec_recovery_pause_until
+                .is_none_or(|until| now >= until)
+            {
+                self.fec_recovery_pause_until = None;
+                if now.saturating_duration_since(self.fec_recovery_tick)
+                    >= FEC_RECOVERY_RAMP_INTERVAL
+                {
+                    self.fec_recovery_tick = now;
+                    let safe_total = self.bwe * (1.0 - FEC_SAFETY_MARGIN_RATIO);
+                    let total_rate = self.rates.media + self.rates.rtx + self.rates.fec;
+                    if self.sampled.is_none() || total_rate <= safe_total {
+                        self.fec_recovery_ratio =
+                            (self.fec_recovery_ratio + FEC_RECOVERY_STEP_RATIO).min(1.0);
+                        self.fec_recovery_backoff = FEC_RECOVERY_BACKOFF_INITIAL;
+                        if self.fec_recovery_ratio >= FEC_RECOVERY_COMPLETE_RATIO {
+                            self.fec_recovery = false;
+                        }
+                    }
+                }
+            }
         }
         // CongestionStrategy uses detector pressure, not a lone jitter sample.
         if self
@@ -414,8 +529,12 @@ impl Budget {
         if !self.network || self.suppressed || self.strategy || size == 0 {
             return (0, 0);
         }
-        let limit = self.allowance();
-        let count = if self.state == 0 {
+        let mut limit = self.allowance();
+        if self.fec_recovery {
+            let recovery_limit = ((self.bwe * self.fec_recovery_ratio).max(0.0) / 16.0) as usize;
+            limit = limit.min(recovery_limit);
+        }
+        let count = if self.state == 0 && !self.fec_recovery {
             count
         } else {
             count.min(limit.saturating_sub(self.used + self.reserved) / size)
@@ -425,7 +544,7 @@ impl Budget {
         }
         (count, self.reserve(count * size, limit, false))
     }
-    pub fn reserve_rtx(&mut self, bytes: usize, previous: u32) -> Option<u64> {
+    pub fn reserve_rtx(&mut self, bytes: usize, previous: u32, keyframe: bool) -> Option<u64> {
         self.roll(Instant::now());
         if !self.network {
             return None;
@@ -435,7 +554,27 @@ impl Budget {
         if self.state == 0 && !self.suppressed || enough {
             return Some(self.reserve(bytes, limit, false));
         }
-        if previous < 2 {
+        let eligible = if keyframe {
+            previous < 2
+        } else {
+            previous == 0 || (!self.suppressed && previous < 2)
+        };
+        if !eligible {
+            return None;
+        }
+        // Bound emergency RTX so heavy congestion / QoS policing cannot trigger
+        // an unbounded 2x-3x retransmission amplification storm.
+        let emergency_cap = if keyframe {
+            limit.saturating_mul(3).max(32_000)
+        } else {
+            limit.saturating_mul(2).max(12_000)
+        };
+        if self
+            .used
+            .saturating_add(self.reserved)
+            .saturating_add(bytes)
+            <= emergency_cap
+        {
             Some(self.reserve(bytes, limit, true))
         } else {
             None

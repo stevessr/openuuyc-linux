@@ -107,10 +107,10 @@ pub(crate) mod local {
     }
 }
 
-pub(crate) use crate::features::terminal::protocol::{Frame, FrameType};
-use crate::features::terminal::protocol::MAGIC;
+pub(crate) use crate::features::terminal::legacy_protocol::{Frame, FrameType};
+use crate::features::terminal::legacy_protocol::MAGIC;
 #[cfg(test)]
-use crate::features::terminal::protocol::{HEADER, VERSION};
+use crate::features::terminal::legacy_protocol::{HEADER, VERSION};
 /// Shells one login may hold.
 const MAX_SESSIONS: usize = 16;
 /// The client rejects a name longer than this and shows its own length hint;
@@ -196,7 +196,7 @@ struct Session {
     /// cut: byte N of a terminal stream has no meaning on its own, and a
     /// full-screen program that never emits a newline has no safe cut at all —
     /// the byte cap left a `top` replay truncated in the middle of one.
-    screen: vt100::Parser,
+    screen: vt100_legacy::Parser,
     /// Input the pty would not take yet. A paste or a slow shell fills the
     /// pty buffer; dropping the rest would lose keystrokes silently.
     pending: Vec<u8>,
@@ -540,7 +540,7 @@ impl Sessions {
                 state: SessionState::Running,
                 created_ms: stamp,
                 last_active_ms: stamp,
-                screen: vt100::Parser::new(rows, cols, 0),
+                screen: vt100_legacy::Parser::new(rows, cols, 0),
                 pending: Vec::new(),
                 output: BTreeMap::from([(Consumer::Remote(connection), Vec::new())]),
                 remote_size: Some((cols, rows)),
@@ -595,7 +595,7 @@ impl Sessions {
                 state: SessionState::Detached,
                 created_ms: stamp,
                 last_active_ms: stamp,
-                screen: vt100::Parser::new(24, 80, 0),
+                screen: vt100_legacy::Parser::new(24, 80, 0),
                 pending: Vec::new(),
                 output: BTreeMap::new(),
                 remote_size: None,
@@ -2584,7 +2584,7 @@ mod tests {
             .expect("reattach");
         // Draw the replay the way the controller would, at its width; the line
         // wraps onto a second row there, and none of it may be missing.
-        let mut client = vt100::Parser::new(24, 40, 0);
+        let mut client = vt100_legacy::Parser::new(24, 40, 0);
         client.process(&replay);
         let drawn: String = client
             .screen()

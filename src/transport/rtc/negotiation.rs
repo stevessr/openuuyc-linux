@@ -23,8 +23,8 @@ pub(crate) const VIDEO_IS_NEW_FRAME_URI: &str =
 pub(super) const VIDEO_TIMING_URI: &str =
     "http://www.webrtc.org/experiments/rtp-hdrext/video-timing";
 
-pub(super) const VIDEO_FRAME_SENDING_DELAY_URI: &str =
-    "http://www.webrtc.org/experiments/rtp-hdrext/video-frame-sending-delay";
+pub(crate) const VIDEO_CAPTURE_STALL_MS_URI: &str =
+    "http://www.webrtc.org/experiments/rtp-hdrext/video-capture-stall-ms";
 
 pub(super) const RTP_STREAM_ID_URI: &str = "urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id";
 
@@ -72,14 +72,26 @@ pub(super) fn uu_transport_feedback_interval(send_bitrate_bps: u64) -> Duration 
     Duration::from_micros(micros)
 }
 
+pub(crate) fn parse_remote_max_message_size(sdp: &str) -> Option<u32> {
+    sdp.lines()
+        .find_map(|line| line.strip_prefix("a=max-message-size:"))
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .filter(|&size| size > 0)
+}
+
 pub(crate) fn apply_uu_application_attributes_for_role(
     sdp: &mut String,
     streams: &str,
     mixed_kcp: Option<u8>,
+    remote_max_message_size: Option<u32>,
 ) -> Result<()> {
     const EXTMAP_ALLOW_MIXED: &str = "a=extmap-allow-mixed";
     let msid_semantic = format!("a=msid-semantic: WMS {streams}");
-    let max_message_size = format!("a=max-message-size:{MAX_DATA_CHANNEL_MESSAGE_SIZE}");
+    let effective_max_size = remote_max_message_size
+        .map_or(MAX_DATA_CHANNEL_MESSAGE_SIZE, |remote| {
+            remote.min(MAX_DATA_CHANNEL_MESSAGE_SIZE)
+        });
+    let max_message_size = format!("a=max-message-size:{effective_max_size}");
 
     let uses_crlf = sdp.contains("\r\n");
     let mut lines = sdp.lines().map(str::to_owned).collect::<Vec<_>>();
@@ -109,11 +121,9 @@ pub(crate) fn apply_uu_application_attributes_for_role(
     for index in (application + 1..end)
         .filter(|index| {
             lines[*index] == "a=sendrecv"
-                || lines[*index].starts_with("a=x-uuremote-mix-kcp:")
-                // Replace the peer library's default instead of leaving two
-                // competing max-message-size attributes in the application
-                // section. Repeated normalization stays byte-stable.
                 || lines[*index].starts_with("a=max-message-size:")
+                || lines[*index].starts_with("a=x-uuremote-mix-kcp:")
+                || lines[*index].starts_with("a=x-transport-mix-kcp:")
         })
         .collect::<Vec<_>>()
         .into_iter()
@@ -129,9 +139,11 @@ pub(crate) fn apply_uu_application_attributes_for_role(
         .iter()
         .position(|line| line.starts_with("a=sctp-port:"))
         .map_or(end, |offset| application + 2 + offset);
-    let mixed_kcp = mixed_kcp.map(|version| format!("a=x-uuremote-mix-kcp:{version}"));
+    let legacy_kcp = mixed_kcp.map(|version| format!("a=x-uuremote-mix-kcp:{version}"));
+    let transport_kcp = mixed_kcp.map(|version| format!("a=x-transport-mix-kcp:{version}"));
     for value in std::iter::once(max_message_size.as_str())
-        .chain(mixed_kcp.as_deref())
+        .chain(legacy_kcp.as_deref())
+        .chain(transport_kcp.as_deref())
         .rev()
     {
         if !lines[application + 1..end].iter().any(|line| line == value) {
@@ -146,21 +158,38 @@ pub(crate) fn apply_uu_application_attributes_for_role(
 }
 
 pub(crate) fn negotiated_mixed_kcp_version(sdp: &str) -> Result<Option<u8>> {
-    let Some(value) = sdp
+    let app_lines: Vec<&str> = sdp
         .lines()
-        .find_map(|line| line.strip_prefix("a=x-uuremote-mix-kcp:"))
-    else {
+        .skip_while(|line| !line.starts_with("m=application "))
+        .skip(1)
+        .take_while(|line| !line.starts_with("m="))
+        .collect();
+    let parse_attr = |prefix: &str| -> Result<Option<u8>> {
+        let Some(value) = app_lines
+            .iter()
+            .find_map(|line| line.strip_prefix(prefix))
+            .or_else(|| sdp.lines().find_map(|line| line.strip_prefix(prefix)))
+        else {
+            return Ok(None);
+        };
+        let version = value
+            .trim()
+            .parse::<u8>()
+            .with_context(|| format!("invalid mixed-KCP version in {prefix}"))?;
+        Ok(Some(version))
+    };
+    let legacy = parse_attr("a=x-uuremote-mix-kcp:")?.map(|v| v.min(2));
+    let transport = parse_attr("a=x-transport-mix-kcp:")?.map(|v| v.min(2));
+    if let (Some(a), Some(b)) = (legacy, transport) {
+        ensure!(a == b, "conflicting mixed-KCP versions in SDP ({a} vs {b})");
+    }
+    let Some(version) = transport.or(legacy) else {
         return Ok(None);
     };
-    let version = value
-        .trim()
-        .parse::<u8>()
-        .context("invalid mixed-KCP version")?;
     if version == 0 {
         return Ok(None);
     }
-    ensure!(version >= 2, "unsupported mixed-KCP version {version}");
-    Ok(Some(2))
+    Ok(Some(version))
 }
 
 pub(super) fn register_uu_codecs(media_engine: &mut MediaEngine) -> Result<()> {
@@ -271,12 +300,35 @@ pub(super) fn register_uu_codecs(media_engine: &mut MediaEngine) -> Result<()> {
             }],
         ),
         ("video/ulpfec", 102, "", Vec::new()),
-        ("video/flexfec-03", 35, "repair-window=10000000", Vec::new()),
+        (
+            "video/flexfec-03",
+            35,
+            "repair-window=10000000",
+            vec![
+                RTCPFeedback {
+                    typ: "goog-remb".to_owned(),
+                    parameter: String::new(),
+                },
+                RTCPFeedback {
+                    typ: "transport-cc".to_owned(),
+                    parameter: String::new(),
+                },
+            ],
+        ),
         (
             "video/rs-fec-cm256",
             36,
             "max-k=109;repair-window=10000000;rtx-as-source=1",
-            Vec::new(),
+            vec![
+                RTCPFeedback {
+                    typ: "goog-remb".to_owned(),
+                    parameter: String::new(),
+                },
+                RTCPFeedback {
+                    typ: "transport-cc".to_owned(),
+                    parameter: String::new(),
+                },
+            ],
         ),
     ] {
         media_engine
@@ -321,8 +373,8 @@ pub(super) fn register_uu_header_extensions(media_engine: &mut MediaEngine) -> R
         "urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id",
         "http://www.webrtc.org/experiments/rtp-hdrext/video-capture-index",
         "urn:ietf:params:rtp-hdrext:sdes:repaired-rtp-stream-id",
-        "http://www.webrtc.org/experiments/rtp-hdrext/video-frame-sending-delay",
         VIDEO_IS_NEW_FRAME_URI,
+        VIDEO_CAPTURE_STALL_MS_URI,
     ];
     for (kind, uris) in [
         (RTPCodecType::Audio, AUDIO_EXTENSIONS.as_slice()),
@@ -370,7 +422,7 @@ mod tests {
         ]
         .join("\r\n")
             + "\r\n";
-        apply_uu_application_attributes_for_role(&mut sdp, "*", Some(2)).unwrap();
+        apply_uu_application_attributes_for_role(&mut sdp, "*", Some(2), None).unwrap();
         assert!(sdp.contains("a=msid-semantic: WMS *"));
         assert!(sdp.contains("a=max-message-size:524288"));
         assert!(sdp.contains("a=x-uuremote-mix-kcp:2"));

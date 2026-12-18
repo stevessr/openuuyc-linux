@@ -6,7 +6,7 @@ use crate::platform::display::recovery as native;
 #[error("显示恢复尚未完成：{0}")]
 struct Incomplete(String);
 
-fn incomplete(error: impl std::fmt::Display) -> anyhow::Error {
+pub(super) fn incomplete(error: impl std::fmt::Display) -> anyhow::Error {
     Incomplete(error.to_string()).into()
 }
 
@@ -690,10 +690,12 @@ fn recover(path: &std::path::Path, generation: u64) -> Result<bool> {
         preference_path: None,
         driver: None,
         #[cfg(windows)]
-        fallback_pin: fallback::pin()?,
+        fallback_pin: fallback::pin().ok().flatten(),
         #[cfg(not(windows))]
         fallback_pin: None,
         render_adapter: None,
+        direct_display: None,
+        privacy_bitmaps: Default::default(),
         dirty: true,
         restoring: true,
         // 恢复是另一个进程在做 X11 拓扑的回滚，和本进程的虚拟屏租约无关；
@@ -800,6 +802,10 @@ mod tests {
             owned: Vec::new(),
             super_baseline: None,
             super_dpi: Vec::new(),
+            enhanced_privacy_active: false,
+            privacy_baseline: None,
+            privacy_dpi: Vec::new(),
+            specialized_targets: Vec::new(),
             applied: None,
             desired: Some(after.clone()),
             applied_dpi: Vec::new(),

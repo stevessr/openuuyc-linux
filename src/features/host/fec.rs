@@ -1,8 +1,14 @@
 //! UU RS-FEC sender, using the already validated systematic CM256 implementation.
-use crate::transport::rsfec::{RsFecConfig, cm256_encode_repairs, zero_mutable_extensions};
-use anyhow::{Context, Result, ensure};
+use crate::transport::rsfec::{
+    RsFecConfig, cm256_encode_repairs, zero_mutable_extensions_in_place,
+};
+use anyhow::{Result, ensure};
 use std::collections::HashMap;
-use webrtc::{interceptor::stream_info::StreamInfo, rtp::packet::Packet, util::marshal::Marshal};
+use webrtc::{
+    interceptor::stream_info::StreamInfo,
+    rtp::packet::Packet,
+    util::marshal::{Marshal, MarshalSize},
+};
 
 // T542CF4 tables in the current V4.7.3 SDK. Only reachable low-RTT rows are kept.
 const HIGH: &[u8; 109 * 256] = include_bytes!("fec-high-rtt.bin");
@@ -33,8 +39,7 @@ impl Sender {
                 let preserve = match e.uri.as_str() {
                     "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01"
                     | "http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time"
-                    | "urn:ietf:params:rtp-hdrext:toffset"
-                    | "http://www.webrtc.org/experiments/rtp-hdrext/video-frame-sending-delay" => 0,
+                    | "urn:ietf:params:rtp-hdrext:toffset" => 0,
                     "http://www.webrtc.org/experiments/rtp-hdrext/video-timing" => 7,
                     _ => return None,
                 };
@@ -63,18 +68,21 @@ impl Sender {
         rtt_ms: u64,
         fps: u32,
     ) -> Result<Option<Block>> {
-        let raw = packet.marshal()?;
-        ensure!(raw.len() + 2 <= 1500, "RSFEC source exceeds shard capacity");
-        let raw = zero_mutable_extensions(&raw, &self.mutable)
-            .context("RSFEC source extensions invalid")?;
+        let raw_len = packet.marshal_size();
+        ensure!(raw_len + 2 <= 1500, "RSFEC source exceeds shard capacity");
+        let mut shard = vec![0u8; raw_len + 2];
+        let written = packet.marshal_to(&mut shard[2..])?;
+        shard.truncate(written + 2);
+        shard[..2].copy_from_slice(&(written as u16).to_be_bytes());
+        ensure!(
+            zero_mutable_extensions_in_place(&mut shard[2..], &self.mutable),
+            "RSFEC source extensions invalid"
+        );
         if self.sources.first().is_some_and(|(base, _)| {
             packet.header.sequence_number.wrapping_sub(*base) as usize >= self.max_k
         }) {
             self.clear();
         }
-        let mut shard = Vec::with_capacity(raw.len() + 2);
-        shard.extend_from_slice(&(raw.len() as u16).to_be_bytes());
-        shard.extend_from_slice(&raw);
         self.sources.push((packet.header.sequence_number, shard));
         self.keyframe |= keyframe;
         self.frames += u32::from(packet.header.marker);
@@ -102,17 +110,16 @@ impl Sender {
         if clean_low_rtt {
             desired = 0;
         }
-        // On a fresh low-RTT link with no loss, desired is explicitly zero.
-        // Do not resurrect FEC with the generic minimum: it was still sending
-        // repair packets on the exact path the policy marked clean, consuming
-        // a material part of a 300 kbps media budget and adding pacer work.
-        // All lossy/high-RTT/keyframe groups retain the bounded minimum.
-        if desired != 0 {
-            // Thresholds are quantized to /256 by T1EAD1A before T542CF4.
-            let floor = ((k * 12 + 128) >> 8).max(1);
-            let ceiling = ((k * 89 + 128) >> 8).max(1);
-            desired = desired.clamp(floor, ceiling).min(k).min(256 - k);
+        // Keep clean low-RTT links repair-free without constructing an empty FEC block.
+        if desired == 0 {
+            self.frames = 0;
+            self.keyframe = false;
+            return Ok(None);
         }
+        // Thresholds are quantized to /256 by T1EAD1A before T542CF4.
+        let floor = ((k * 12 + 128) >> 8).max(1);
+        let ceiling = ((k * 89 + 128) >> 8).max(1);
+        desired = desired.clamp(floor, ceiling).min(k).min(256 - k);
         let block = Block {
             id: self.block,
             sources,
@@ -176,9 +183,10 @@ impl Block {
             .into_iter()
             .enumerate()
             .map(|(i, repair)| {
-                let mut payload = header.clone();
+                let mut payload = Vec::with_capacity(header.len() + repair.len());
+                payload.extend_from_slice(&header);
                 payload[4] = (k + i) as u8;
-                payload.extend(repair);
+                payload.extend_from_slice(&repair);
                 payload
             })
             .collect())

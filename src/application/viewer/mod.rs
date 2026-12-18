@@ -10,6 +10,9 @@ use anyhow::{Context, Result, anyhow, bail};
 use connection_tabs::ConnectionTabs;
 use decode_pipeline::{DecodeActivity, DecoderConfig, decoder_manager};
 pub(super) use hud::{PerformancePanelMode, show_performance_overlay};
+#[cfg(windows)]
+use privacy_panel::{PrivacyPanelUi, show_privacy_panel_window};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc as std_mpsc};
 use std::thread::JoinHandle;
@@ -21,6 +24,7 @@ mod audio_view;
 pub(crate) mod device_switch;
 mod performance_alerts;
 mod performance_panel;
+mod privacy_panel;
 pub(crate) use audio_view::AudioView;
 mod screens;
 mod stream_menu;
@@ -280,17 +284,33 @@ struct DecodedVideoFrame {
 
 const OFFICIAL_DECODER_INFLIGHT_LIMIT: usize = 100;
 
-// Presentation owns at most one pending decoded picture. Replacing that
-// picture releases its display lease; the decoder retains its own references.
-type FrameQueue = Arc<Mutex<Option<DecodedVideoFrame>>>;
+/// Bounded 2-slot presentation FIFO (matching official 4.51's Asio render strand
+/// for 2-frame arrival bursts while capping worst-case stall latency to 1 frame).
+pub(super) const PRESENTATION_QUEUE_CAPACITY: usize = 2;
+type FrameQueue = Arc<Mutex<VecDeque<DecodedVideoFrame>>>;
+
+/// Enqueue a decoded picture without blocking the decoder. Returns an evicted
+/// oldest picture only when more than `PRESENTATION_QUEUE_CAPACITY` frames back up.
+fn push_decoded_frame(
+    queue: &mut VecDeque<DecodedVideoFrame>,
+    frame: DecodedVideoFrame,
+    performance: &PerformanceMonitor,
+) -> Option<DecodedVideoFrame> {
+    let evicted = (queue.len() >= PRESENTATION_QUEUE_CAPACITY)
+        .then(|| queue.pop_front())
+        .flatten();
+    queue.push_back(frame);
+    performance.set_presentation_queue_frames(queue.len());
+    evicted
+}
 
 /// The presentation clock must not throttle decoding of reference pictures.
 fn take_next_frame(
-    queue: &mut Option<DecodedVideoFrame>,
+    queue: &mut VecDeque<DecodedVideoFrame>,
     performance: &PerformanceMonitor,
 ) -> Option<DecodedVideoFrame> {
-    let frame = queue.take();
-    performance.set_presentation_queue_frames(0);
+    let frame = queue.pop_front();
+    performance.set_presentation_queue_frames(queue.len());
     frame
 }
 
@@ -330,6 +350,41 @@ impl FrameWake {
     }
 }
 
+struct TimerResolutionGuard {
+    #[cfg(windows)]
+    active: bool,
+}
+
+impl TimerResolutionGuard {
+    fn acquire_1ms() -> Self {
+        #[cfg(windows)]
+        {
+            unsafe extern "system" {
+                fn timeBeginPeriod(period: u32) -> u32;
+            }
+            Self {
+                active: unsafe { timeBeginPeriod(1) } == 0,
+            }
+        }
+        #[cfg(not(windows))]
+        Self {}
+    }
+}
+
+impl Drop for TimerResolutionGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        if self.active {
+            unsafe extern "system" {
+                fn timeEndPeriod(period: u32) -> u32;
+            }
+            unsafe {
+                timeEndPeriod(1);
+            }
+        }
+    }
+}
+
 pub struct NativeViewerSession {
     // A negotiated track may be reassigned after a display topology change.
     screen_binding: std::sync::atomic::AtomicU64,
@@ -347,6 +402,7 @@ pub struct NativeViewerSession {
     manager_wake: std::thread::Thread,
     fatal_error: Arc<Mutex<Option<String>>>,
     decode_activity: Box<DecodeActivity>,
+    _timer_resolution: TimerResolutionGuard,
 }
 
 #[derive(Clone)]
@@ -398,7 +454,9 @@ impl NativeViewerSession {
             display,
         } = config;
         let (video_sink, video_source) = mpsc::unbounded_channel();
-        let frame_queue = Arc::new(Mutex::new(None));
+        let frame_queue = Arc::new(Mutex::new(VecDeque::with_capacity(
+            PRESENTATION_QUEUE_CAPACITY,
+        )));
         let frame_wake = FrameWake::default();
         let shutdown = Arc::new(AtomicBool::new(false));
         let fatal_error = Arc::new(Mutex::new(None));
@@ -415,31 +473,41 @@ impl NativeViewerSession {
         let manager_performance = performance.clone();
         let manager_frame_queue = Arc::clone(&frame_queue);
         let manager_frame_wake = frame_wake.clone();
-        let manager_thread = std::thread::spawn(move || {
-            decoder_manager(
-                DecoderConfig {
-                    codec,
-                    width: initial_width,
-                    height: initial_height,
-                    frame_rate,
-                    decoder,
-                    software_decode: manager_software,
-                    decode_enabled: manager_enabled,
-                    decode_idle: decode_idle_sender,
-                    pause_epoch: manager_pause_epoch,
+        let manager_thread = std::thread::Builder::new()
+            .name("Video Decode".to_owned())
+            .spawn(move || {
+                #[cfg(windows)]
+                unsafe {
+                    use windows::Win32::System::Threading::{
+                        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+                    };
+                    let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+                }
+                decoder_manager(
+                    DecoderConfig {
+                        codec,
+                        width: initial_width,
+                        height: initial_height,
+                        frame_rate,
+                        decoder,
+                        software_decode: manager_software,
+                        decode_enabled: manager_enabled,
+                        decode_idle: decode_idle_sender,
+                        pause_epoch: manager_pause_epoch,
 
-                    surface_writer: display.surface_writer,
-                },
-                video_source,
-                manager_frame_queue,
-                manager_frame_wake,
-                manager_performance,
-                manager_shutdown,
-                manager_fatal_error,
-                receiver_feedback,
-                Some(startup_sender),
-            );
-        });
+                        surface_writer: display.surface_writer,
+                    },
+                    video_source,
+                    manager_frame_queue,
+                    manager_frame_wake,
+                    manager_performance,
+                    manager_shutdown,
+                    manager_fatal_error,
+                    receiver_feedback,
+                    Some(startup_sender),
+                );
+            })
+            .expect("spawn Video Decode thread");
         let manager_wake = manager_thread.thread().clone();
         // Establish the owner before awaiting initialization. Dropping this
         // future (close/account cancellation) must also stop and join its worker.
@@ -464,6 +532,7 @@ impl NativeViewerSession {
                 pause_epoch,
                 idle: decode_idle,
             }),
+            _timer_resolution: TimerResolutionGuard::acquire_1ms(),
         };
         #[cfg(target_os = "linux")]
         pico_bridge::attach(&session);
@@ -572,7 +641,8 @@ impl NativeViewerSession {
         #[cfg(target_os = "linux")]
         pico_bridge::select_screen(screen.id);
         if changed {
-            mutex_lock(&self.frame_queue).take();
+            mutex_lock(&self.frame_queue).clear();
+            self.performance.set_presentation_queue_frames(0);
             self.manager_wake.unpark();
         }
         changed
@@ -657,7 +727,7 @@ impl Drop for NativeViewerSession {
         self.frame_wake.notify();
         // Return queued GPU samples before joining: the closing window will
         // no longer consume them. Never hold the queue mutex across join.
-        mutex_lock(&self.frame_queue).take();
+        mutex_lock(&self.frame_queue).clear();
         if let Some(thread) = self.manager_thread.take() {
             let started = Instant::now();
             if thread.join().is_err() {
@@ -670,7 +740,7 @@ impl Drop for NativeViewerSession {
         }
         // A poll already in progress when shutdown was set can publish its last
         // completed output. The joined worker cannot add any further surfaces.
-        mutex_lock(&self.frame_queue).take();
+        mutex_lock(&self.frame_queue).clear();
     }
 }
 

@@ -4,6 +4,10 @@
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum VideoDecodeResult {
     Decoded,
+    /// Official WebRTC `WEBRTC_VIDEO_CODEC_OK_REQUEST_KEYFRAME (4)`: the frame
+    /// was accepted/decoded, and the decoder asks the sender for a keyframe.
+    DecodedRequestKeyframe,
+    /// The frame was NOT decoded and the decoder requires a keyframe to resume.
     RequestKeyframe,
     Error,
     InvalidInput,
@@ -13,12 +17,14 @@ pub(crate) enum VideoDecodeResult {
 
 impl VideoDecodeResult {
     pub(crate) const fn accepted(self) -> bool {
-        matches!(self, Self::Decoded | Self::RequestKeyframe)
+        matches!(self, Self::Decoded | Self::DecodedRequestKeyframe)
     }
 
     pub(crate) const fn counts_towards_fallback(self, keyframe: bool) -> bool {
-        !matches!(self, Self::Decoded | Self::Fallback)
-            && (keyframe || matches!(self, Self::Error | Self::Uninitialized))
+        !matches!(
+            self,
+            Self::Decoded | Self::DecodedRequestKeyframe | Self::Fallback
+        ) && (keyframe || matches!(self, Self::Error | Self::Uninitialized))
     }
 
     pub(crate) fn from_error(error: &anyhow::Error) -> Self {

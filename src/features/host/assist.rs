@@ -72,6 +72,148 @@ impl Passwords {
     }
 }
 
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum MaskStyle {
+    #[default]
+    DarkPrivacy,
+    Mosaic,
+    SolidBlack,
+}
+impl MaskStyle {
+    pub const ALL: [Self; 3] = [Self::DarkPrivacy, Self::Mosaic, Self::SolidBlack];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DarkPrivacy => "深色隐私块",
+            Self::Mosaic => "马赛克",
+            Self::SolidBlack => "纯黑遮罩",
+        }
+    }
+    pub fn code(self) -> u32 {
+        match self {
+            Self::DarkPrivacy => 0,
+            Self::Mosaic => 1,
+            Self::SolidBlack => 2,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ProtectedProcess {
+    pub process_name: String,
+    #[serde(default)]
+    pub label: String,
+}
+impl ProtectedProcess {
+    pub fn normalized(process_name: &str, label: &str) -> Option<Self> {
+        let trimmed = process_name.trim().trim_matches('"').trim();
+        let basename = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed).trim();
+        if basename.is_empty() || basename.len() > 260 || basename.chars().any(|c| c.is_control()) {
+            return None;
+        }
+        let mut lower = basename.to_ascii_lowercase();
+        if !lower.contains('.') && lower.len() + 4 <= 260 {
+            lower.push_str(".exe");
+        }
+        let clean_label = label.trim();
+        let display = if clean_label.len() > 80 {
+            clean_label.chars().take(80).collect()
+        } else {
+            clean_label.to_owned()
+        };
+        Some(Self {
+            process_name: lower,
+            label: display,
+        })
+    }
+}
+
+fn default_mask_system_previews() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct WindowProtection {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub apply_to_all_sessions: bool,
+    #[serde(default)]
+    pub style: MaskStyle,
+    #[serde(default = "default_mask_system_previews")]
+    pub mask_system_previews: bool,
+    #[serde(default)]
+    pub processes: Vec<ProtectedProcess>,
+}
+impl Default for WindowProtection {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            apply_to_all_sessions: false,
+            style: MaskStyle::DarkPrivacy,
+            mask_system_previews: true,
+            processes: Vec::new(),
+        }
+    }
+}
+impl WindowProtection {
+    pub const MAX_PROCESSES: usize = 64;
+    pub fn active(&self) -> bool {
+        self.enabled && !self.processes.is_empty()
+    }
+    pub fn applies_to(&self, is_assistance: bool) -> bool {
+        self.active() && (is_assistance || self.apply_to_all_sessions)
+    }
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.processes.len() <= Self::MAX_PROCESSES,
+            "受保护进程数量不能超过 64 个"
+        );
+        for item in &self.processes {
+            let trimmed = item.process_name.trim();
+            ensure!(
+                !trimmed.is_empty()
+                    && trimmed.len() <= 260
+                    && !trimmed.chars().any(|c| c.is_control()),
+                "受保护进程名称无效"
+            );
+        }
+        Ok(())
+    }
+    pub fn contains_process(&self, process_name: &str) -> bool {
+        let needle = process_name.trim().to_ascii_lowercase();
+        self.processes
+            .iter()
+            .any(|p| p.process_name.eq_ignore_ascii_case(&needle))
+    }
+    pub fn add_process(&mut self, process_name: &str, label: &str) -> bool {
+        let Some(item) = ProtectedProcess::normalized(process_name, label) else {
+            return false;
+        };
+        if self.processes.len() >= Self::MAX_PROCESSES {
+            return false;
+        }
+        if let Some(existing) = self
+            .processes
+            .iter_mut()
+            .find(|p| p.process_name == item.process_name)
+        {
+            if existing.label.is_empty() && !item.label.is_empty() {
+                existing.label = item.label;
+                return true;
+            }
+            return false;
+        }
+        self.processes.push(item);
+        true
+    }
+    pub fn remove_process(&mut self, process_name: &str) -> bool {
+        let before = self.processes.len();
+        self.processes
+            .retain(|p| !p.process_name.eq_ignore_ascii_case(process_name));
+        self.processes.len() != before
+    }
+}
+
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Settings {
     pub enabled: bool,
@@ -81,6 +223,8 @@ pub(crate) struct Settings {
     pub passwords: Passwords,
     #[serde(default)]
     pub custom_code: String,
+    #[serde(default)]
+    pub window_protection: WindowProtection,
 }
 impl Settings {
     pub fn valid_custom_code(code: &str) -> bool {
@@ -110,6 +254,7 @@ impl Settings {
                 "请先设置自定义密码"
             );
         }
+        self.window_protection.validate()?;
         Ok(())
     }
     fn verifiers(&self, salt: &str) -> (String, Option<String>) {
@@ -254,6 +399,9 @@ impl Handle {
     pub fn settings(&self) -> Settings {
         self.lock().snapshot.settings.clone()
     }
+    pub fn window_protection(&self) -> WindowProtection {
+        self.lock().snapshot.settings.window_protection.clone()
+    }
     pub fn snapshot(&self) -> Snapshot {
         self.lock().snapshot.clone()
     }
@@ -265,6 +413,15 @@ impl Handle {
         let mut state = self.lock();
         if settings == state.snapshot.settings {
             return Ok(false);
+        }
+        let only_window_protection = settings.enabled == state.snapshot.settings.enabled
+            && settings.mode == state.snapshot.settings.mode
+            && settings.code == state.snapshot.settings.code
+            && settings.passwords == state.snapshot.settings.passwords
+            && settings.custom_code == state.snapshot.settings.custom_code;
+        if only_window_protection {
+            state.snapshot.settings.window_protection = settings.window_protection;
+            return Ok(true);
         }
         state.operations.cancel();
         state.operations = CancellationToken::new();
@@ -298,6 +455,7 @@ impl Handle {
         state.pending_room = None;
         state.snapshot.attempt = None;
         state.attempt_deadline = None;
+        state.snapshot.error = None;
     }
     pub fn admission(&self) -> Result<CancellationToken> {
         let state = self.lock();
@@ -452,6 +610,7 @@ async fn run(client: HostClient, mut rx: mpsc::Receiver<Queued>, stop: Cancellat
     let mut replies = Vec::<(String, &'static str, AbortHandle)>::new();
     let mut identity_attempted = false;
     let mut identity_pending = false;
+    let mut refresh_requested = false;
     let mut requested_revision = 0;
     let mut tick = tokio::time::interval(Duration::from_millis(250));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -470,7 +629,10 @@ async fn run(client: HostClient, mut rx: mpsc::Receiver<Queued>, stop: Cancellat
                         let mut state = handle.lock();
                         if revision == state.revision {
                             match result {
-                                Some(Ok(id)) => state.snapshot.connect_id = id,
+                                Some(Ok(id)) => {
+                                    state.snapshot.connect_id = id;
+                                    state.snapshot.error = None;
+                                }
                                 Some(Err(error)) => report_failure(&mut state, &error),
                                 None => (),
                             }
@@ -533,6 +695,7 @@ async fn run(client: HostClient, mut rx: mpsc::Receiver<Queued>, stop: Cancellat
             }
             requested_revision = revision;
             identity_attempted = false;
+            refresh_requested = false;
         }
         if event.as_ref().is_some_and(|event| !event.current(revision)) {
             continue;
@@ -541,16 +704,20 @@ async fn run(client: HostClient, mut rx: mpsc::Receiver<Queued>, stop: Cancellat
             event.as_ref().map(|event| &event.event),
             Some(Push::Refresh)
         ) {
+            refresh_requested = true;
             identity_attempted = false;
             handle.lock().snapshot.error = None;
         }
+        let has_connect_id = !handle.lock().snapshot.connect_id.is_empty();
         if allowed
             && settings.enabled
-            && !identity_attempted
+            && (!identity_attempted || refresh_requested)
             && !identity_pending
             && jobs.len() < 8
-            && handle.lock().snapshot.connect_id.is_empty()
+            && (!has_connect_id || refresh_requested)
         {
+            let force_rotate = refresh_requested && has_connect_id;
+            refresh_requested = false;
             identity_attempted = true;
             identity_pending = true;
             let current = client.clone();
@@ -559,7 +726,13 @@ async fn run(client: HostClient, mut rx: mpsc::Receiver<Queued>, stop: Cancellat
                 let result = tokio::select! {
                     biased;
                     _=guard.cancelled()=>None,
-                    result=current.host_assist_identity()=>Some(result),
+                    result = async {
+                        if force_rotate {
+                            current.host_assist_refresh_identity().await
+                        } else {
+                            current.host_assist_identity().await
+                        }
+                    } => Some(result),
                 };
                 Completion::Identity { revision, result }
             });

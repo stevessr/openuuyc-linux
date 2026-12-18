@@ -22,6 +22,9 @@ pub(crate) enum Operation {
     WallpaperDownload,
     WallpaperUpload,
     WallpaperVerify,
+    ScreensaverDownload,
+    ScreensaverUpload,
+    ScreensaverReview,
 }
 
 fn credential(name: &str) -> bool {
@@ -56,6 +59,8 @@ fn credential(name: &str) -> bool {
             | "credential"
             | "icepwd"
             | "iceufrag"
+            | "mobile"
+            | "phone"
     )
 }
 
@@ -145,7 +150,7 @@ impl Redaction {
         }
         static FIELDS: LazyLock<regex::Regex> = LazyLock::new(|| {
             regex::Regex::new(
-            r#"(?i)([\"']?\b(?:password|passwd|access_token|refresh_token|token|secret|signature|sign|backup_sign|verification_code|verify_code|connect_code|auth_code|authorization|cookie|status[-_]?query[-_]?ticket|qr[-_]?code[-_]?jump[-_]?url)[\"']?\s*[:=]\s*)(?:\"(?:\\.|[^\"\\])*(?:\"|\\?$)|'(?:\\.|[^'\\])*(?:'|\\?$)|[^\s,;}]+)"#).unwrap()
+            r#"(?i)([\"']?\b(?:password|passwd|access[-_]?token|refresh[-_]?token|token|client[-_]?secret|private[-_]?key|secret|signature|backup[-_]?sign|x[-_]?param[-_]?sign|sign|verification[-_]?code|verify[-_]?code|connect[-_]?code|auth[-_]?code|sms[-_]?code|captcha|qr[-_]?code[-_]?jump[-_]?url|qr[-_]?code|status[-_]?query[-_]?ticket|credential|ice[-_]?pwd|ice[-_]?ufrag|proxy[-_]?authorization|authorization|set[-_]?cookie|cookie|mobile|phone)[\"']?\s*[:=]\s*)(?:\"(?:\\.|[^\"\\])*(?:\"|\\?$)|'(?:\\.|[^'\\])*(?:'|\\?$)|[^\s,;}]+)"#).unwrap()
         });
         FIELDS.replace_all(&text, "$1\"<redacted>\"").into_owned()
     }

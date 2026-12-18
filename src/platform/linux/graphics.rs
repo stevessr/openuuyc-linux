@@ -3,12 +3,13 @@
 //! Mirrors the D3D11 presenter: one swap chain (surface) per window, egui
 //! output deferred so a busy presentation never blocks the event loop, and a
 //! premultiplied-alpha surface where the compositor offers one.
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
+use std::time::{Duration, Instant};
 use winit::dpi::PhysicalSize;
 use winit::event_loop::ActiveEventLoop;
 use winit::window::Window;
@@ -120,6 +121,40 @@ impl Graphics {
         &self.label
     }
 }
+
+/// A device error no scope caught: logged, at most once per interval with a
+/// count of the ones in between, and the work that hit it is lost (a frame
+/// drawn without it, a texture left empty). An out-of-memory also records the
+/// GPU's state, so the log says what held the memory.
+fn uncaptured(error: wgpu::Error) {
+    const INTERVAL: Duration = Duration::from_secs(5);
+    static LAST: Mutex<Option<(Instant, u64)>> = Mutex::new(None);
+    let suppressed = {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        match &mut *last {
+            Some((at, skipped)) if at.elapsed() < INTERVAL => {
+                *skipped += 1;
+                return;
+            }
+            last => last
+                .replace((Instant::now(), 0))
+                .map_or(0, |(_, skipped)| skipped),
+        }
+    };
+    match &error {
+        wgpu::Error::OutOfMemory { .. } => {
+            tracing::error!(%error, suppressed, "GPU 内存不足，这次绘制没有完成");
+            if let Some(Ok(graphics)) = SHARED.get() {
+                super::gpu_report::report(&graphics.device, error.to_string());
+            }
+        }
+        _ => tracing::error!(%error, suppressed, "GPU 绘制出错"),
+    }
+}
+
+/// How long video uploads may keep failing for lack of memory before the
+/// viewer gives up; shorter gaps only drop frames.
+const UPLOAD_FAILURE_LIMIT: Duration = Duration::from_secs(3);
 
 /// One adapter and device for the whole process: windows open and close, but
 /// re-creating a Vulkan device per window would stall each one on startup.
@@ -245,6 +280,7 @@ fn create_graphics(event_loop: &ActiveEventLoop, window: &Window) -> Result<Grap
         callback_health.mark_lost();
         tracing::error!(?reason, %message, "Linux UI GPU device lost");
     });
+    device.on_uncaptured_error(Arc::new(uncaptured));
     let label = format!("{} · {:?}", info.name, info.backend);
     Ok(Graphics {
         instance,
@@ -274,6 +310,9 @@ pub(crate) struct UiPresenter {
     pending_output: Option<RendererOutput>,
     size: PhysicalSize<u32>,
     configured: bool,
+    presented_once: bool,
+    /// Since when every video upload has failed for lack of memory.
+    upload_failing_since: Option<Instant>,
 }
 
 impl UiPresenter {
@@ -309,13 +348,20 @@ impl UiPresenter {
             pending_output: None,
             size,
             configured: true,
+            presented_once: false,
+            upload_failing_since: None,
         })
+    }
+
+    pub(crate) fn is_attached(&self) -> bool {
+        self.surface.is_some() && self.presented_once
     }
 
     /// 窗口要销毁了（主窗口收进托盘）：放掉 surface，绘制资源留下。
     pub(crate) fn detach(&mut self) {
         self.release_surface();
         self.configured = false;
+        self.presented_once = false;
     }
 
     fn release_surface(&mut self) {
@@ -344,28 +390,85 @@ impl UiPresenter {
     }
 
     /// Replace the video frame drawn under the UI with packed RGBA8 pixels.
-    pub(crate) fn upload_video(&mut self, width: u32, height: u32, pixels: &[u8]) -> Result<()> {
+    ///
+    /// `Ok(false)`: the GPU had no memory for it and the picture is cleared;
+    /// [`UPLOAD_FAILURE_LIMIT`] of nothing but such failures is an error.
+    pub(crate) fn upload_video(&mut self, width: u32, height: u32, pixels: &[u8]) -> Result<bool> {
         let device_health = Arc::clone(&self.device_health);
         with_device_health(&device_health, || {
+        let scope = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let result = self
+            .video
+            .upload_rgba(&self.device, &self.queue, width, height, pixels);
+        let uploaded = self.settle_upload(scope, result.map(|()| true))?;
+        if uploaded {
             self.transform = None;
-            self.video
-                .upload_rgba(&self.device, &self.queue, width, height, pixels)
+        }
+        Ok(uploaded)
         })
     }
 
     /// Replace it with packed NV12, converted to RGB by the fragment shader.
+    /// Fails like [`Self::upload_video`].
     pub(crate) fn upload_video_nv12(
         &mut self,
         width: u32,
         height: u32,
         data: &[u8],
         transform: [[f32; 4]; 3],
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let device_health = Arc::clone(&self.device_health);
         with_device_health(&device_health, || {
+        let scope = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let result = self
+            .video
+            .upload_nv12(&self.device, &self.queue, width, height, data);
+        let uploaded = self.settle_upload(scope, result.map(|()| true))?;
+        if uploaded {
             self.transform = Some(transform);
-            self.video
-                .upload_nv12(&self.device, &self.queue, width, height, data)
+        }
+        Ok(uploaded)
+        })
+    }
+
+    /// Ends an upload's out-of-memory scope. Every upload allocates (a staging
+    /// copy at least), so a full GPU fails it here instead of in wgpu's
+    /// handler. The picture is dropped rather than kept: a texture whose
+    /// creation failed cannot be drawn.
+    fn settle_upload(
+        &mut self,
+        scope: wgpu::ErrorScopeGuard,
+        result: Result<bool>,
+    ) -> Result<bool> {
+        let Some(error) = pollster::block_on(scope.pop()) else {
+            if matches!(result, Ok(true)) {
+                self.upload_failing_since = None;
+            }
+            return result;
+        };
+        self.video.clear();
+        self.transform = None;
+        let since = match self.upload_failing_since {
+            Some(since) => since,
+            None => {
+                tracing::warn!(%error, "GPU 内存不足，丢弃视频帧");
+                *self.upload_failing_since.insert(Instant::now())
+            }
+        };
+        super::gpu_report::report(&self.device, error.to_string());
+        if since.elapsed() < UPLOAD_FAILURE_LIMIT {
+            return Ok(false);
+        }
+        let seconds = since.elapsed().as_secs();
+        Err(match super::gpu_report::open_files() {
+            Some(files) if files.exhausted() => anyhow!(
+                "本程序打开的文件已到上限（{}/{}），GPU 无法再分配内存，远程画面已有 {seconds} 秒无法显示",
+                files.count,
+                files.limit
+            ),
+            _ => anyhow!(
+                "GPU 显存不足，远程画面已有 {seconds} 秒无法显示。请关闭占用显存的程序后重新连接"
+            ),
         })
     }
 
@@ -384,12 +487,15 @@ impl UiPresenter {
     ) -> Result<bool> {
         let device_health = Arc::clone(&self.device_health);
         with_device_health(&device_health, || {
-            if !self.video.upload_dmabuf(&self.device, frame, width, height) {
-                crate::platform::linux::dmabuf::mark_unsupported();
-                return Ok(false);
-            }
+        let scope = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+        let imported = self.video.upload_dmabuf(&self.device, frame, width, height);
+        let uploaded = self.settle_upload(scope, Ok(imported))?;
+        if !imported {
+            crate::platform::linux::dmabuf::mark_unsupported();
+        } else if uploaded {
             self.transform = Some(transform);
-            Ok(true)
+        }
+        Ok(uploaded)
         })
     }
 
@@ -407,6 +513,7 @@ impl UiPresenter {
     pub(crate) fn clear_video(&mut self) {
         self.video.clear();
         self.placement = None;
+        self.upload_failing_since = None;
     }
 
     pub(crate) fn resize(&mut self, size: PhysicalSize<u32>) -> Result<()> {
@@ -547,6 +654,7 @@ impl UiPresenter {
         // if any is still pending.
         output.textures_delta.clear();
         self.queue.present(frame);
+        self.presented_once = true;
         // Nothing else reclaims what a finished submission held. Each frame's
         // `write_texture` takes a staging buffer from the device, and neither
         // submitting nor presenting hands it back -- only maintaining the device
@@ -711,6 +819,7 @@ fn alpha_mode(capabilities: &wgpu::SurfaceCapabilities) -> wgpu::CompositeAlphaM
         wgpu::CompositeAlphaMode::Auto
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -762,5 +871,57 @@ mod tests {
         assert!(!dropped.load(Ordering::Acquire));
         leak_surface_on_device_loss(DropFlag(&dropped), false);
         assert!(dropped.load(Ordering::Acquire));
+    }
+
+    /// A device error reaches [`uncaptured`] and is logged; wgpu's default
+    /// handler would panic here.
+    #[test]
+    fn a_device_error_does_not_panic() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+        else {
+            eprintln!("no GPU adapter; skipped");
+            return;
+        };
+        let (device, queue) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+                .expect("device");
+        device.on_uncaptured_error(Arc::new(uncaptured));
+        // Writing into a texture without COPY_DST is a validation error.
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            texture.as_image_copy(),
+            &[0; 64],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(16),
+                rows_per_image: Some(4),
+            },
+            texture.size(),
+        );
+        queue.submit(std::iter::empty());
+    }
+
+    #[test]
+    fn open_files_are_exhausted_near_the_limit() {
+        let files = |count| super::super::gpu_report::OpenFiles { count, limit: 1024 };
+        assert!(!files(900).exhausted());
+        assert!(files(922).exhausted());
+        assert!(files(1024).exhausted());
+        assert!(super::super::gpu_report::open_files().is_some_and(|f| f.count > 0));
     }
 }

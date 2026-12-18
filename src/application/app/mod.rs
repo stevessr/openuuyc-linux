@@ -38,13 +38,14 @@ mod phone;
 mod power;
 mod remote_terminal;
 mod tray_startup;
-mod updates;
+pub(crate) mod updates;
 mod view;
 
 const WORKER_TICK: Duration = Duration::from_millis(250);
 
 pub struct GuiOptions {
     pub background: bool,
+    pub resume_resident: bool,
     pub media: ConnectionMediaOptions,
     pub startup_warning: Option<String>,
     /// 系统按 `uuremote://` 协议注册拉起的协助链接，原样交给界面。
@@ -61,6 +62,15 @@ pub fn run(options: GuiOptions) -> Result<()> {
     // The installed Windows service's user-side backend and its migration
     // recovery; Linux has no installed service.
     #[cfg(windows)]
+    if !options.resume_resident
+        && matches!(
+            crate::platform::windows::host_service::resident::paused(),
+            Ok(true)
+        )
+    {
+        return Ok(());
+    }
+    #[cfg(windows)]
     let _user_backend = crate::platform::windows::host_service::user_backend::Server::start()?;
     #[cfg(windows)]
     let _migration = crate::platform::windows::components::migration::UserRecovery::start();
@@ -71,9 +81,6 @@ pub fn run(options: GuiOptions) -> Result<()> {
     crate::platform::windows::assist_link::retarget_on_start();
     let _shortcuts = crate::application::viewer_shortcuts::Watcher::new()?;
     crate::features::host::displays::fallback::start_background();
-    // 终端会话由这个进程托管。把表建起来，`gui --background` 这种连窗口都
-    // 不建的实例也要能提供本机 attach 的 socket。
-    crate::features::host::terminal::shared();
     let (local_display, display_warning) = match detect_local_display() {
         Ok(display) => (display, None),
         Err(error) => (
@@ -151,6 +158,7 @@ pub fn run(options: GuiOptions) -> Result<()> {
                     options.media,
                     viewer_window_mode,
                     display_warning,
+                    options.resume_resident,
                 );
                 if let Some(graphics) = graphics {
                     app.diagnostics.graphics.push(graphics);
@@ -291,8 +299,9 @@ impl DeviceCenterApp {
         media: ConnectionMediaOptions,
         viewer_window_mode: crate::application::viewer::ViewerWindowMode,
         display_warning: Option<String>,
+        resume_resident: bool,
     ) -> Self {
-        let worker = GuiWorker::spawn();
+        let worker = GuiWorker::spawn(resume_resident);
         let remote_terminal = remote_terminal::Picker::new(worker.commands.clone());
         Self {
             brand_texture: crate::ui::branding::load_texture(ctx),
@@ -351,7 +360,7 @@ impl DeviceCenterApp {
     }
 
     fn drain_events(&mut self, ctx: &egui::Context) {
-        self.updates.poll();
+        self.updates.poll(ctx);
         self.diagnostics.poll();
         while let Ok(event) = self.worker.events.try_recv() {
             match event {
@@ -364,6 +373,7 @@ impl DeviceCenterApp {
                         }
                         Err(error) => {
                             self.exit_requested = false;
+                            self.updates.fail_apply(format!("后台尚未退出：{error}"));
                             self.status = StatusMessage::error(format!("后台尚未退出：{error}"));
                             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                         }
@@ -557,7 +567,7 @@ impl DeviceCenterApp {
                     }
                 }
                 GuiEvent::SessionUnavailable(message) => {
-                    self.clear_catalog();
+                    self.clear_catalog(ctx, true);
                     self.devices = None;
                     self.selected_device_id = None;
                     self.refresh_pending = false;
@@ -568,7 +578,7 @@ impl DeviceCenterApp {
                     self.login_qr = None;
                 }
                 GuiEvent::SignedOut => {
-                    self.clear_catalog();
+                    self.clear_catalog(ctx, true);
                     self.devices = None;
                     self.selected_device_id = None;
                     self.refresh_pending = false;
@@ -657,6 +667,7 @@ impl DeviceCenterApp {
                             self.login_qr = None;
                             #[cfg(target_os = "linux")]
                             gpui_bridge::set_qr(None);
+                            self.center_ui.guest_assist_open = false;
                             self.phone.clear_private();
                             self.login_restoring = true;
                             self.startup_stage = StartupStage::Device;
@@ -696,15 +707,17 @@ impl DeviceCenterApp {
                     }
                 }
                 GuiEvent::AccountEnded(message) => {
+                    self.clear_catalog(ctx, true);
                     self.cancel_login();
                     self.phone.clear_private();
-                    self.clear_catalog();
-                    for session in &self.viewers.active {
+                    for session in &mut self.viewers.active {
+                        session.closing = true;
                         session.handle.request_close();
                     }
                     self.devices = None;
                     self.selected_device_id = None;
                     self.presence = PresenceState::Offline;
+                    self.login_error = Some(message.clone());
                     self.status = StatusMessage::warning(message);
                     self.refresh_pending = false;
                     self.login_status = "登录已失效".into();
@@ -712,7 +725,7 @@ impl DeviceCenterApp {
                 GuiEvent::LoggedOut(outcome) => {
                     self.qr_running = false;
                     self.phone.clear_private();
-                    self.clear_catalog();
+                    self.clear_catalog(ctx, true);
                     self.logout_pending = false;
                     self.logout_sent = false;
                     self.devices = None;
@@ -875,7 +888,7 @@ impl DeviceCenterApp {
         }
     }
 
-    fn begin_login(&mut self) {
+    fn begin_login(&mut self, ctx: &egui::Context) {
         if self.maintenance_busy()
             || self.logout_pending
             || self.has_viewers()
@@ -883,7 +896,12 @@ impl DeviceCenterApp {
         {
             return;
         }
-        self.clear_catalog();
+        let preserved_assist = (self.devices.is_none() && self.catalog.is_none())
+            .then(|| std::mem::take(&mut self.assist));
+        self.clear_catalog(ctx, preserved_assist.is_none());
+        if let Some(assist) = preserved_assist {
+            self.assist = assist;
+        }
         self.devices = None;
         self.selected_device_id = None;
         self.qr_generation = self.qr_generation.wrapping_add(1);
@@ -1006,13 +1024,27 @@ impl DeviceCenterApp {
             })
     }
 
-    fn clear_catalog(&mut self) {
+    fn clear_catalog(&mut self, ctx: &egui::Context, clear_assist: bool) {
+        for (id, progress) in &self.power_progress {
+            crate::ui::controls::clear_notice(
+                ctx,
+                ("device-power-waiting", progress.generation, id.as_str()),
+            );
+            crate::ui::controls::clear_notice(
+                ctx,
+                ("device-power-done", progress.generation, id.as_str()),
+            );
+        }
+        if clear_assist {
+            crate::ui::controls::clear_notice(ctx, ("assist-query", self.assist.query_generation));
+        }
         self.takeover_confirmation = None;
         self.takeover_waiting.clear();
         if !self.host.as_ref().is_some_and(|h| h.is_guest()) {
             self.host = None;
         }
         self.center_ui.clear_host_assist();
+        self.center_ui.guest_assist_open = false;
         self.center_ui.clear_wallpapers();
         self.assist = AssistUi::default();
         self.extra_details.clear();
@@ -1386,7 +1418,9 @@ impl crate::ui::App for DeviceCenterApp {
         #[cfg(windows)]
         self.component_dialogs(&ctx);
         self.prepare_exit();
-        if !self.exit_requested && !self.login_restoring && !self.login_running {
+        if self.updates.is_applying() {
+            self.update_applying_overlay(&ctx);
+        } else if !self.exit_requested && !self.login_restoring && !self.login_running {
             self.update_dialog(&ctx);
         }
         ui.ctx().request_repaint_after(WORKER_TICK);

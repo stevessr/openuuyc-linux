@@ -31,7 +31,6 @@ pub(crate) fn managed() -> bool {
 }
 
 pub(crate) use crate::session::resident::{Reply, Request, Snapshot};
-
 pub(crate) fn call(request: Request) -> Result<Reply> {
     static CONTROL_CONNECTION: std::sync::Mutex<Option<Pipe>> = std::sync::Mutex::new(None);
     static INITIALIZER_CONNECTION: std::sync::Mutex<Option<Pipe>> = std::sync::Mutex::new(None);
@@ -120,7 +119,7 @@ fn authorize(pipe: &Pipe) -> Result<()> {
     // privileged capture/input pipes retain their strict image verification.
     let sid = vault::sid(pid)?;
     ensure!(
-        sid == "S-1-5-18" || Some(sid) == vault::owner()?,
+        sid == "S-1-5-18" || Some(sid) == vault::owner()? || vault::is_admin(pid)?,
         "该 Windows 用户无权管理被控服务"
     );
     Ok(())
@@ -195,7 +194,7 @@ fn serve_control(
         let _cancel = channel_stop.clone().drop_guard();
         let running = &still_running;
         let mut workers = Vec::new();
-        let mut listener = Pipe::listener(CONTROL, true, 8, true)?;
+        let mut listener = Pipe::control_listener(CONTROL, 8, true)?;
         while running() {
             workers.retain(|worker: &std::thread::ScopedJoinHandle<'_, ()>| !worker.is_finished());
             if workers.len() >= 7 {
@@ -205,7 +204,7 @@ fn serve_control(
             if listener.accept(running).is_err() {
                 continue;
             }
-            let next = Pipe::listener(CONTROL, true, 8, false)?;
+            let next = Pipe::control_listener(CONTROL, 8, false)?;
             let pipe = std::mem::replace(&mut listener, next);
             workers.push(scope.spawn(move || {
                 if let Err(error) = control_connection(pipe, running, paused, child) {
@@ -223,6 +222,7 @@ fn control_connection(
     child: &AtomicU32,
 ) -> Result<()> {
     authorize(&pipe)?;
+    let caller_pid = pipe.peer_pid(true)?;
     let mut forward: Option<(u32, Pipe)> = None;
     while running() {
         // An idle management connection must not retain a previous session's
@@ -254,6 +254,17 @@ fn control_connection(
                     crate::platform::windows::components::migration::finish_machine(&target)
                         .map(Reply::Migration)
                 }
+                Request::ApplySignedUpdate {
+                    file_name,
+                    relaunch_gui,
+                } => handle_apply_signed_update(
+                    caller_pid,
+                    &file_name,
+                    relaunch_gui,
+                    paused,
+                    child,
+                    running,
+                ),
                 Request::Resume => {
                     boot_pause(Some(false))?;
                     paused.store(false, Ordering::Release);
@@ -278,6 +289,16 @@ fn control_connection(
                         let (_, target) =
                             wait_for_session(child, &AtomicBool::new(false), running)?;
                         target.send(&Request::Quiescent, running)?;
+                        target.receive_timeout(Duration::from_secs(5), running)
+                    }
+                }
+                Request::CancelUpdate => {
+                    if child.load(Ordering::Acquire) == 0 {
+                        Ok(Reply::Done)
+                    } else {
+                        let (_, target) =
+                            wait_for_session(child, &AtomicBool::new(false), running)?;
+                        target.send(&Request::CancelUpdate, running)?;
                         target.receive_timeout(Duration::from_secs(5), running)
                     }
                 }
@@ -310,6 +331,148 @@ fn control_connection(
         pipe.send(&reply, running)?;
     }
     Ok(())
+}
+
+fn handle_apply_signed_update(
+    caller_pid: u32,
+    file_name: &str,
+    relaunch_gui: bool,
+    paused: &AtomicBool,
+    child: &AtomicU32,
+    running: &impl Fn() -> bool,
+) -> Result<Reply> {
+    use crate::application::app::updates::package;
+    use crate::platform::windows::components::files::{reject_reparse, secure_directory};
+    use std::io::Read;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    ensure!(
+        vault::sid(std::process::id())? == "S-1-5-18",
+        "仅被控服务进程可执行免 UAC 更新"
+    );
+    let owner = vault::owner()?.context("未找到服务安装者记录")?;
+    ensure!(
+        vault::sid(caller_pid)? == owner,
+        "仅安装此服务的 Windows 用户可发起自动更新"
+    );
+    ensure!(
+        package::is_valid_update_filename(file_name),
+        "更新包文件名无效"
+    );
+
+    let local_appdata = process::caller_local_appdata(caller_pid)?;
+    let app_dir = local_appdata.join("OpenUUYC");
+    let updates_dir = app_dir.join("updates");
+    let source = updates_dir.join(file_name);
+    reject_reparse(&local_appdata)?;
+    reject_reparse(&app_dir)?;
+    reject_reparse(&updates_dir)?;
+    reject_reparse(&source)?;
+
+    let stage_root = process::update_staging_root()?;
+    std::fs::create_dir_all(&stage_root)?;
+    secure_directory(&stage_root)?;
+    let stage_id = uuid::Uuid::new_v4().simple().to_string();
+    let stage_dir = stage_root.join(format!("update-{stage_id}"));
+    std::fs::create_dir(&stage_dir)?;
+    secure_directory(&stage_dir)?;
+
+    struct StageRollback(Option<std::path::PathBuf>);
+    impl Drop for StageRollback {
+        fn drop(&mut self) {
+            if let Some(dir) = self.0.take() {
+                if let Ok(entries) = std::fs::read_dir(&dir) {
+                    for e in entries.flatten() {
+                        let _ = std::fs::remove_file(e.path());
+                    }
+                }
+                let _ = std::fs::remove_dir(&dir);
+            }
+        }
+    }
+    let mut rollback = StageRollback(Some(stage_dir.clone()));
+
+    let staged_pkg = stage_dir.join("package.exe");
+    {
+        let max_bytes = openuuyc_bootstrap::release::MAX_PACKAGE_BYTES + 16384;
+        let mut src = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&source)
+            .context("无法读取用户更新缓存中的安装包")?;
+        let meta = src.metadata()?;
+        ensure!(
+            meta.is_file() && meta.len() > 0 && meta.len() <= max_bytes,
+            "更新包大小无效"
+        );
+        let mut dst = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .open(&staged_pkg)?;
+        let mut limited = Read::by_ref(&mut src).take(max_bytes + 1);
+        let copied = std::io::copy(&mut limited, &mut dst)?;
+        ensure!(
+            copied <= max_bytes && copied == meta.len(),
+            "复制更新包长度异常"
+        );
+        dst.sync_all()?;
+    }
+
+    let staged_exe = stage_dir.join("OpenUUYC.exe");
+    let envelope = package::verify_and_extract_native_payload(
+        &staged_pkg,
+        &staged_exe,
+        env!("CARGO_PKG_VERSION"),
+    )?;
+    let _ = std::fs::remove_file(&staged_pkg);
+
+    let was_resumed = !paused.load(Ordering::Acquire);
+    let mut prepared = false;
+    if was_resumed && child.load(Ordering::Acquire) != 0 {
+        if let Ok((_, worker)) = wait_for_session(child, &AtomicBool::new(false), running) {
+            if worker.send(&Request::PrepareUpdate, running).is_ok()
+                && let Ok(reply) = worker.receive_timeout::<Reply>(Duration::from_secs(6), running)
+                && reply.checked().is_ok()
+            {
+                prepared = true;
+            }
+        }
+    }
+
+    let relaunch_session = if relaunch_gui {
+        process::session(caller_pid).ok()
+    } else {
+        None
+    };
+
+    if let Err(error) = process::spawn_detached_system_updater(
+        &staged_exe,
+        &owner,
+        &stage_id,
+        caller_pid,
+        was_resumed,
+        relaunch_session,
+    ) {
+        if prepared && child.load(Ordering::Acquire) != 0 {
+            if let Ok((_, worker)) = wait_for_session(child, &AtomicBool::new(false), running) {
+                let _ = worker.send(&Request::CancelUpdate, running);
+                let _ = worker.receive_timeout::<Reply>(Duration::from_secs(3), running);
+            }
+        }
+        return Err(error.context("启动后台服务更新进程失败"));
+    }
+
+    tracing::info!(
+        version = %envelope.version,
+        stage = %stage_id,
+        was_resumed,
+        ?relaunch_session,
+        "spawned verified detached SYSTEM service updater"
+    );
+    // Keep staging dir alive for the detached updater worker; cleaned on next service start.
+    rollback.0 = None;
+    Ok(Reply::Done)
 }
 fn wait_for_session(
     child: &AtomicU32,
@@ -473,6 +636,7 @@ pub(crate) fn run(parent: u32) -> Result<()> {
     let running = || unsafe { windows::Win32::System::Threading::WaitForSingleObject(windows::Win32::Foundation::HANDLE(stop_raw as *mut _), 0) == windows::Win32::Foundation::WAIT_TIMEOUT } && process::active_session() == session && unsafe { windows::Win32::System::Threading::WaitForSingleObject(windows::Win32::Foundation::HANDLE(parent_raw as *mut _), 0) == windows::Win32::Foundation::WAIT_TIMEOUT };
     OWNER.store(true, Ordering::Release);
     crate::features::host::displays::recovery::recover_abandoned()?;
+    crate::platform::windows::privacy_screen::restore_system_cursor_on_startup();
     if let Err(error) = super::super::virtual_audio::Defaults::recover_defaults() {
         // Before Windows logon there is no user's default microphone to touch.
         // A later authorized request retries recovery before selecting ours.
@@ -530,9 +694,10 @@ pub(crate) fn run(parent: u32) -> Result<()> {
                                 if tx.blocking_send((request, reply)).is_err() {
                                     break;
                                 }
-                                if let Ok(reply) = result.blocking_recv() {
-                                    pipe.send(&reply, alive)?;
-                                }
+                                let reply = result
+                                    .blocking_recv()
+                                    .unwrap_or_else(|_| Reply::Error("被控后台已暂停".into()));
+                                pipe.send(&reply, alive)?;
                             }
                             Ok(())
                         })();
@@ -588,6 +753,7 @@ async fn run_authorized_account(
     let device = DeviceRuntime::start()?;
     let store = KeyringSessionStore::new()?;
     let mut client: Option<HostClient> = None;
+    let mut last_scope: Option<String> = None;
     let mut presence: Option<ActivePresence> = None;
     let mut preparation: Option<(
         tokio_util::sync::CancellationToken,
@@ -612,8 +778,16 @@ async fn run_authorized_account(
                 break;
             }
             if let Some((request, reply)) = command {
-                if paused()? && !matches!(&request,Request::Pause|Request::Quiescent|Request::DeploymentReady) {
-                    let _=reply.send(Reply::Error("被控后台已暂停".into()));
+                if paused()?
+                    && !matches!(
+                        &request,
+                        Request::Pause
+                            | Request::Quiescent
+                            | Request::DeploymentReady
+                            | Request::CancelUpdate
+                    )
+                {
+                    let _ = reply.send(Reply::Error("被控后台已暂停".into()));
                     continue;
                 }
                 let result: Result<Reply> = match request {
@@ -623,6 +797,7 @@ async fn run_authorized_account(
                         while initializers.join_next().await.is_some() {}
                         cancel_preparation(&mut preparation).await;
                         if let Some(current)=client.take(){
+                            last_scope = Some(current.host.scope().to_owned());
                             // Maintenance suspends hosting, not the account.
                             // Retiring the identity tells ActivePresence that
                             // authentication was revoked and clears saved login.
@@ -643,10 +818,19 @@ async fn run_authorized_account(
                         else{Err(anyhow::anyhow!("后台仍有活动会话"))}
                     },
                     Request::PrepareUpdate => {
-                        if let Some(current)=&client {current.host.prepare_update().await.map(|_|Reply::Done)} else {Ok(Reply::Done)}
+                        if let Some(current)=&client {
+                            last_scope = Some(current.host.scope().to_owned());
+                            current.host.prepare_update().await.map(|_|Reply::Done)
+                        } else {Ok(Reply::Done)}
                     },
                     Request::CancelUpdate => {
-                        if let Some(current)=&client {current.host.cancel_update();}
+                        if let Some(current)=&client {
+                            current.host.cancel_update();
+                        } else if let Some(scope) = &last_scope {
+                            if let Err(error) = crate::features::host::update_resume::clear(scope) {
+                                tracing::warn!(%error, "cancelled update media handoff cleanup failed while paused");
+                            }
+                        }
                         Ok(Reply::Done)
                     },
                     Request::Initialize { force } => {
@@ -670,6 +854,26 @@ async fn run_authorized_account(
                         .set_name(expected, value)
                         .await
                         .map(|_| Reply::Done),
+                    Request::Retry { account: expected } => {
+                        if let Some(current) = &client {
+                            let account = current.generation();
+                            if expected != account {
+                                Err(anyhow::anyhow!("账号已改变"))
+                            } else {
+                                if blocked == account {
+                                    blocked.clear();
+                                }
+                                current.host.retry();
+                                Ok(Reply::Done)
+                            }
+                        } else if blocked == expected {
+                            blocked.clear();
+                            next_start = std::time::Instant::now();
+                            Ok(Reply::Done)
+                        } else {
+                            Err(anyhow::anyhow!("后台尚未恢复账号"))
+                        }
+                    }
                     request => {
                         async {
                             let current = client.as_ref().context("后台尚未恢复账号")?;
@@ -694,7 +898,7 @@ async fn run_authorized_account(
                                     clipboard: current.host.clipboard_settings(),
                                     file_transfer: current.host.file_transfer_allowed(),
                                     port_mapping: current.host.port_mapping_allowed(),
-                                    terminal: current.host.terminal_allowed(),
+                                    remote_terminal: current.host.terminal_allowed(),
                                     terminal_local: current.host.terminal_local_allowed(),
                                     remote_power: current.host.power_allowed(),
                                     wol: current.host.wol_allowed(),
@@ -729,7 +933,7 @@ async fn run_authorized_account(
                                     clipboard,
                                     file_transfer,
                                     port_mapping,
-                                    terminal,
+                                    remote_terminal,
                                     terminal_local,
                                     remote_power,
                                     wol,
@@ -750,7 +954,7 @@ async fn run_authorized_account(
                                     current.host.set_clipboard_settings(clipboard)?;
                                     current.host.set_file_transfer_allowed(file_transfer)?;
                                     current.host.set_port_mapping_allowed(port_mapping)?;
-                                    current.host.set_terminal_allowed(terminal)?;
+                                    current.host.set_terminal_allowed(remote_terminal)?;
                                     current.host.set_terminal_local_allowed(terminal_local)?;
                                     current.host.set_power_allowed(remote_power)?;
                                     current.host.set_wol_allowed(wol)?;
@@ -770,9 +974,12 @@ async fn run_authorized_account(
                                     ensure!(current.host.disconnect_session(&session), "该连接已结束或已更换");
                                     Ok(Reply::Done)
                                 }
-                                Request::Retry { account: expected } => {
+                                Request::DisablePrivacyAndLock { account: expected } => {
                                     ensure!(expected == account, "账号已改变");
-                                    current.host.retry();
+                                    ensure!(
+                                        current.host.disable_privacy_and_lock(),
+                                        "当前未启用隐私屏"
+                                    );
                                     Ok(Reply::Done)
                                 }
                                 Request::Retire { account: expected } => {
@@ -794,19 +1001,39 @@ async fn run_authorized_account(
             let desired_identity = if saved.is_empty() {
                 format!("guest:{}",device.handle().identity().client_identity()?.client_id)
             } else { saved.clone() };
+            if !blocked.is_empty() && blocked != desired_identity {
+                blocked.clear();
+            }
+            let restoration_failed = match client.as_ref() {
+                Some(c) => c.restoration_failed().await,
+                None => false,
+            };
             if client
                 .as_ref()
-                .is_some_and(|c| !c.is_active() || !c.matches_saved(&saved))
+                .is_some_and(|c| !c.is_active() || !c.matches_saved(&saved) || restoration_failed)
             {
+                let preserve_credentials = client.as_ref().is_some_and(|c| {
+                    c.is_active() && c.matches_saved(&saved) && restoration_failed
+                });
                 cancel_preparation(&mut preparation).await;
                 if let Some(current) = client.take() {
-                    current.retire();
+                    if preserve_credentials {
+                        // Transient boot/network restoration failure: retire only hosting
+                        // so ActivePresence closes cleanly without treating ended.cancelled()
+                        // as account revocation and wiping valid saved login credentials.
+                        current.host.retire();
+                    } else {
+                        current.retire();
+                    }
                     if let Some(p) = presence.take() {
                         p.close().await;
                     }
                     current.close().await;
                 }
                 online = PresenceState::Offline;
+                if restoration_failed {
+                    next_start = std::time::Instant::now() + Duration::from_secs(3);
+                }
             }
             if client.is_none()
                 && desired_identity != blocked
@@ -861,13 +1088,14 @@ async fn run_authorized_account(
                 online = PresenceState::Offline;
                 cancel_preparation(&mut preparation).await;
                 if let Some(c) = client.take() {
-                    if result
-                        .as_ref()
-                        .err()
-                        .and_then(|e| e.downcast_ref::<crate::transport::signal::SignalFailure>())
-                        .is_some_and(|e| {
-                            matches!(e, crate::transport::signal::SignalFailure::Kicked)
-                        })
+                    if !c.is_guest()
+                        && result
+                            .as_ref()
+                            .err()
+                            .and_then(|e| e.downcast_ref::<crate::transport::signal::SignalFailure>())
+                            .is_some_and(|e| {
+                                matches!(e, crate::transport::signal::SignalFailure::Kicked)
+                            })
                     {
                         blocked = c.generation();
                     }

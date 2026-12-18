@@ -761,7 +761,7 @@ impl DesktopWindow {
         retry_tray(&mut self.tray, self.wants_tray, &mut self.next_tray_attempt);
         let output = self.context.run_ui(input, |ui| {
             let ctx = ui.ctx().clone();
-            super::chrome::resize_regions(ui, &self.window, |response, direction| {
+            if !super::chrome::resize_regions(ui, &self.window, |response, direction| {
                 super::chrome::update_nonmodal_window_resize(
                     &ctx,
                     &self.window,
@@ -770,7 +770,9 @@ impl DesktopWindow {
                     &mut self.window_resize,
                     None,
                 );
-            });
+            }) {
+                self.window_resize.cancel();
+            }
             if self.notification.is_none() && !self.floating && self.window.fullscreen().is_none() {
                 super::chrome::title_bar_panel_alert(
                     ui,
@@ -1163,10 +1165,21 @@ impl ApplicationHandler<Event> for Windows {
                             Err(error) => tracing::warn!(%error, "could not create tray icon"),
                         }
                     }
-                    state.window.set_visible(true);
-                    state.window.set_minimized(false);
-                    state.window.focus_window();
-                    state.context.request_repaint();
+                    if !state.presenter.is_attached() {
+                        state.show_after_present = true;
+                        state.focus_after_present = true;
+                        state.window.set_minimized(false);
+                        state.schedule(Instant::now());
+                        state.context.request_repaint();
+                    } else {
+                        state.show_after_present = false;
+                        state.focus_after_present = false;
+                        state.window.set_visible(true);
+                        state.window.set_minimized(false);
+                        state.window.focus_window();
+                        state.schedule(Instant::now());
+                        state.context.request_repaint();
+                    }
                 } else if self.main.hidden.is_some()
                     && let Err(error) = self.main.create(event_loop)
                 {

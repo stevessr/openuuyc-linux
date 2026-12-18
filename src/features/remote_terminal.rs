@@ -75,13 +75,13 @@ impl TerminalGrid {
 
     /// 从 vt100 的屏幕模型增量更新网格；只在收到输出/改尺寸时调用。
     #[cfg(test)]
-    fn from_parser(parser: &vt100::Parser) -> Self {
+    fn from_parser(parser: &vt100_legacy::Parser) -> Self {
         let mut grid = Self::default();
         grid.update_from_parser(parser);
         grid
     }
 
-    fn update_from_parser(&mut self, parser: &vt100::Parser) {
+    fn update_from_parser(&mut self, parser: &vt100_legacy::Parser) {
         let screen = parser.screen();
         let (rows, cols) = screen.size();
         self.ensure_size(cols, rows);
@@ -182,11 +182,11 @@ impl Terminal {
     }
 }
 
-fn terminal_color(color: vt100::Color) -> TerminalColor {
+fn terminal_color(color: vt100_legacy::Color) -> TerminalColor {
     match color {
-        vt100::Color::Default => TerminalColor::Default,
-        vt100::Color::Idx(index) => TerminalColor::Indexed(index),
-        vt100::Color::Rgb(r, g, b) => TerminalColor::Rgb(r, g, b),
+        vt100_legacy::Color::Default => TerminalColor::Default,
+        vt100_legacy::Color::Idx(index) => TerminalColor::Indexed(index),
+        vt100_legacy::Color::Rgb(r, g, b) => TerminalColor::Rgb(r, g, b),
     }
 }
 
@@ -337,7 +337,7 @@ struct State {
     visible: bool,
     status: String,
     started: Option<std::time::Instant>,
-    parser: vt100::Parser,
+    parser: vt100_legacy::Parser,
     ghostty: Option<crate::features::ghostty_vt::Screen>,
     /// 终端自己的屏幕网格；输出线程更新它，UI 只读它来画。
     grid: Arc<Mutex<TerminalGrid>>,
@@ -374,7 +374,7 @@ impl Default for Terminal {
             visible: false,
             started: None,
             status: "此设备的终端通道尚未就绪".into(),
-            parser: vt100::Parser::new(24, 80, 500),
+            parser: vt100_legacy::Parser::new(24, 80, 500),
             ghostty: crate::features::ghostty_vt::Screen::new(80, 24),
             grid: Arc::new(Mutex::new(TerminalGrid::empty(80, 24))),
             pending_input: String::new(),
@@ -759,7 +759,7 @@ impl Terminal {
         s.pending = false;
         s.handle = 0;
         s.input.clear();
-        s.parser = vt100::Parser::new(s.rows, s.cols, 500);
+        s.parser = vt100_legacy::Parser::new(s.rows, s.cols, 500);
         let (cols, rows) = (s.cols, s.rows);
         if let Some(ghostty) = s.ghostty.as_mut() {
             ghostty.reset();
@@ -782,7 +782,7 @@ impl Terminal {
         s.open_sent = false;
         s.open_new = false;
         s.input.clear();
-        s.parser = vt100::Parser::new(s.rows, s.cols, 500);
+        s.parser = vt100_legacy::Parser::new(s.rows, s.cols, 500);
         let (cols, rows) = (s.cols, s.rows);
         if let Some(ghostty) = s.ghostty.as_mut() {
             ghostty.reset();
@@ -845,7 +845,7 @@ impl Terminal {
     /// 内容要丢掉，否则会接在后面重复一遍。返回是不是接回。
     fn prepare_open(s: &mut State) -> bool {
         let reattach = s.handle != 0;
-        s.parser = vt100::Parser::new(s.rows, s.cols, 500);
+        s.parser = vt100_legacy::Parser::new(s.rows, s.cols, 500);
         if let Some(ghostty) = s.ghostty.as_mut() {
             ghostty.reset();
             ghostty.resize(s.cols, s.rows);
@@ -922,7 +922,7 @@ impl Terminal {
             s.input.clear();
             s.pending_input.clear();
             let (cols, rows) = (s.cols, s.rows);
-            s.parser = vt100::Parser::new(rows, cols, 500);
+            s.parser = vt100_legacy::Parser::new(rows, cols, 500);
             if let Some(ghostty) = s.ghostty.as_mut() {
                 ghostty.reset();
                 ghostty.resize(cols, rows);
@@ -1846,7 +1846,7 @@ mod tests {
 
     #[test]
     fn the_terminal_grid_keeps_text_colors_and_cursor() {
-        let mut parser = vt100::Parser::new(4, 12, 0);
+        let mut parser = vt100_legacy::Parser::new(4, 12, 0);
         parser.process(b"hi\x1b[31m red");
         let grid = TerminalGrid::from_parser(&parser);
         assert_eq!(grid.cols, 12);
@@ -1862,7 +1862,7 @@ mod tests {
 
     #[test]
     fn a_resize_replaces_the_grid_without_stale_cells() {
-        let mut parser = vt100::Parser::new(24, 80, 0);
+        let mut parser = vt100_legacy::Parser::new(24, 80, 0);
         parser.process(b"0123456789");
         let mut grid = TerminalGrid::from_parser(&parser);
         assert_eq!(grid.cursor, (10, 0));

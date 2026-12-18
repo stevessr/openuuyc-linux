@@ -54,16 +54,16 @@ impl MediaIntent {
     }
 
     fn apply(&self, params: &mut CaptureParams, initial: &CaptureParams) -> Result<()> {
+        ensure!((1..=144).contains(&self.fps), "更新前的帧率档位无效");
         params.fps = match self.fps {
-            30 => 1,
-            60 => 2,
-            90 => 3,
-            144 => 4,
-            _ => anyhow::bail!("更新前的帧率档位无效"),
+            1..=30 => 1,
+            31..=60 => 2,
+            61..=90 => 3,
+            _ => 4,
         };
         ensure!((1..=1000).contains(&self.fps_limit), "更新前的帧率限制无效");
         ensure!((1..=6).contains(&self.quality), "更新前的画质无效");
-        ensure!((2..=4).contains(&self.auto_quality), "更新前的自动画质无效");
+        ensure!((1..=4).contains(&self.auto_quality), "更新前的自动画质无效");
         ensure!(matches!(self.chroma, 1 | 3), "更新前的颜色格式无效");
         // fpsCount belongs to the saved request, not decoder capability. The
         // official reconnect builder emits its default 60 alongside fps=0,

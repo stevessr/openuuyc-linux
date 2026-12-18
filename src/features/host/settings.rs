@@ -45,11 +45,9 @@ struct Record {
     file_transfer: bool,
     #[serde(default)]
     port_mapping: bool,
-    #[serde(default)]
-    terminal: bool,
-    /// Whether a controller with the terminal grant may also see and attach
-    /// to the shells opened on this machine (the sessions page, the command
-    /// line). Off by default and meaningless while `terminal` is off.
+    // Migrate the original fork setting without silently enabling terminal access.
+    #[serde(default, rename = "terminal", alias = "remote_terminal")]
+    remote_terminal: bool,
     #[serde(default)]
     terminal_local: bool,
     #[serde(default)]
@@ -119,7 +117,7 @@ pub(super) fn login_screen(bytes: &[u8]) -> Result<Vec<u8>> {
     };
     record.file_transfer = false;
     record.port_mapping = false;
-    record.terminal = false;
+    record.remote_terminal = false;
     record.terminal_local = false;
     record.remote_power = false;
     record.wol = false;
@@ -216,7 +214,7 @@ impl Store {
             record.clipboard,
             record.file_transfer,
             record.port_mapping,
-            record.terminal,
+            record.remote_terminal,
             record.remote_power,
             record.wol,
             record.terminal_local,
@@ -227,6 +225,7 @@ impl Store {
             record.window_min_height,
         ))
     }
+    #[allow(clippy::too_many_arguments)]
     pub fn save(
         &self,
         allowed: bool,
@@ -238,7 +237,7 @@ impl Store {
         clipboard: super::clipboard::Settings,
         file_transfer: bool,
         port_mapping: bool,
-        terminal: bool,
+        remote_terminal: bool,
         remote_power: bool,
         wol: bool,
         terminal_local: bool,
@@ -259,7 +258,7 @@ impl Store {
             clipboard,
             file_transfer,
             port_mapping,
-            terminal,
+            remote_terminal,
             terminal_local,
             remote_power,
             wol,

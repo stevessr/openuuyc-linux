@@ -256,6 +256,7 @@ impl Audio {
         let mut current = lock(&self.0.encoding);
         if *current != encoding {
             self.0.recover.store(false, Ordering::Release);
+            self.0.transmitter.reset_loss();
             self.invalidate();
             *current = encoding;
             tracing::info!(?encoding, "host desktop audio negotiated");
@@ -280,6 +281,7 @@ impl Audio {
         self.0.report_wake.notify_one();
     }
     pub fn transport_lost(&self) {
+        self.0.transmitter.reset_loss();
         self.invalidate();
     }
     pub fn transmitter(&self) -> &Transmitter {
@@ -400,7 +402,9 @@ impl Audio {
                 if !wanted {
                     endpoint = None;
                     devices = None;
-                    lock(&self.0.status).device.clear();
+                    let mut status = lock(&self.0.status);
+                    status.device.clear();
+                    status.error = None;
                 }
             }
             let result = (|| -> anyhow::Result<()> {
@@ -564,7 +568,14 @@ fn capture_timestamp(previous: Option<(Instant, u32)>, at: Instant, origin: Inst
         {
             tick.wrapping_add(BLOCK as u32)
         }
-        _ => {
+        Some((last, tick)) => {
+            // Advance across pauses from the last capture clock, not the startup
+            // clock, and never move backwards if a delayed block arrives.
+            let elapsed_samples = (at.saturating_duration_since(last).as_secs_f64()
+                * f64::from(RATE)).round() as u64;
+            tick.wrapping_add(elapsed_samples.max(BLOCK as u64) as u32)
+        }
+        None => {
             (at.saturating_duration_since(origin).as_nanos() * u128::from(RATE) / 1_000_000_000)
                 as u32
         }
@@ -615,6 +626,12 @@ impl Source for Audio {
     }
     fn send_error(&self, error: String) {
         lock(&self.0.status).error = Some(error);
+    }
+    fn clear_send_error(&self) {
+        let mut status = lock(&self.0.status);
+        if status.capturing && status.error.is_some() {
+            status.error = None;
+        }
     }
 }
 

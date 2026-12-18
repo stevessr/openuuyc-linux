@@ -172,6 +172,14 @@ pub(crate) struct WindowMoveState {
     start: Option<(POINT, PhysicalPosition<i32>)>,
 }
 
+impl WindowMoveState {
+    pub(crate) fn cancel(&mut self) {
+        if self.start.take().is_some() {
+            let _ = unsafe { ReleaseCapture() };
+        }
+    }
+}
+
 pub(crate) fn constrain_drag_position(
     position: PhysicalPosition<i32>,
     cursor: POINT,
@@ -197,7 +205,7 @@ pub(crate) fn update_nonmodal_window_move(
     state: &mut WindowMoveState,
 ) {
     if window.fullscreen().is_some() {
-        state.start = None;
+        state.cancel();
         return;
     }
     if response.double_clicked() {
@@ -216,10 +224,22 @@ pub(crate) fn update_nonmodal_window_move(
     if response.drag_started() {
         let mut cursor = POINT::default();
         if unsafe { GetCursorPos(&raw mut cursor) }.is_ok()
-            && let Ok(origin) = window.outer_position()
+            && let Ok(mut origin) = window.outer_position()
         {
             if window.is_maximized() {
+                let max_width = f64::from(window.outer_size().width.max(1));
+                let ratio = (f64::from(cursor.x - origin.x) / max_width).clamp(0.0, 1.0);
                 window.set_maximized(false);
+                let restored_width = window.outer_size().width.max(1) as i32;
+                let max_offset = (restored_width - 120).max(16);
+                let offset_x =
+                    ((ratio * f64::from(restored_width)).round() as i32).clamp(16, max_offset);
+                let caption_center = (title_bar_height_pixels(window) as i32 / 2).max(12);
+                origin = constrain_drag_position(
+                    PhysicalPosition::new(cursor.x - offset_x, cursor.y - caption_center),
+                    cursor,
+                );
+                window.set_outer_position(origin);
             }
             state.start = Some((cursor, origin));
             tracing::debug!(x = origin.x, y = origin.y, "local title drag started");
@@ -266,6 +286,14 @@ pub(crate) struct WindowResizeState {
     pub(crate) requested_render_size: Option<PhysicalSize<u32>>,
 }
 
+impl WindowResizeState {
+    pub(crate) fn cancel(&mut self) {
+        if self.start.take().is_some() {
+            let _ = unsafe { ReleaseCapture() };
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct WindowResizeStart {
     cursor: POINT,
@@ -299,7 +327,10 @@ pub(crate) fn update_nonmodal_window_resize(
         }
     }
     let primary_down = ctx.input(|input| input.pointer.primary_down());
-    if primary_down && let Some(start) = state.start {
+    if primary_down
+        && let Some(start) = state.start
+        && start.direction == direction
+    {
         let mut cursor = POINT::default();
         if unsafe { GetCursorPos(&raw mut cursor) }.is_ok() {
             state.requested_render_size = Some(apply_absolute_resize(
@@ -312,10 +343,13 @@ pub(crate) fn update_nonmodal_window_resize(
             ));
         }
     }
-    if response.drag_stopped() || !primary_down {
-        if state.start.take().is_some() {
-            let _ = unsafe { ReleaseCapture() };
-        }
+    if !primary_down
+        || (response.drag_stopped()
+            && state
+                .start
+                .is_some_and(|start| start.direction == direction))
+    {
+        state.cancel();
     }
 }
 

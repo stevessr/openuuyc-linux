@@ -6585,7 +6585,7 @@ checksum = "7c87def4c32ab89d880effc9e097653c8da5d6ef28e6b539d313baaacfbafcbe"
 
 [[package]]
 name = "openuuyc"
-version = "1.0.2-beta.12"
+version = "1.0.2-beta.20"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -6658,7 +6658,8 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
- "vt100",
+ "vt100 0.16.2",
+ "vt100 0.18.1",
  "wayland-client",
  "wayland-protocols",
  "wayland-protocols-misc",
@@ -6667,6 +6668,7 @@ dependencies = [
  "webrtc-srtp",
  "wgpu 30.0.1",
  "windows 0.62.2",
+ "windows-collections 0.3.2",
  "windows-core 0.62.2",
  "winit",
  "wl-clipboard-rs",
@@ -6708,10 +6710,12 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "dunce",
+ "ring",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "windows 0.62.2",
+ "zstd",
 ]
 
 [[package]]
@@ -10100,6 +10104,17 @@ name = "vt100"
 version = "0.16.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "054ff75fb8fa83e609e685106df4faeffdf3a735d3c74ebce97ec557d5d36fd9"
+dependencies = [
+ "itoa",
+ "unicode-width",
+ "vte",
+]
+
+[[package]]
+name = "vt100"
+version = "0.18.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eb05cdd19ae8707bf6a0a269972c07e6358103a7079faec749dec318a5b3dc23"
 dependencies = [
  "itoa",
  "unicode-width",

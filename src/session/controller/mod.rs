@@ -14,14 +14,13 @@ use crate::transport::rtc::{
 use crate::transport::signal::{NegotiationEvent, SignalFailure, SignalRole, SignalSession};
 use anyhow::{Context, Result, anyhow, bail};
 use connection::ResolvedConnection;
-pub use connection::{connect_saved_alias, connect_saved_alias_with_progress};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
+pub use viewing::run_saved_viewer_window;
 use viewing::run_viewer_window;
-pub use viewing::{run_native_viewer_session, run_saved_viewer_window};
 
 pub type ConnectionProgressReporter = Arc<dyn Fn(ConnectionProgress) + Send + Sync>;
 pub(crate) fn has_gui_connection(controller: &str, target: &str) -> bool {
@@ -88,10 +87,7 @@ async fn cancellable<T>(
 }
 
 fn retry_session_failure(error: &anyhow::Error) -> bool {
-    matches!(
-        error.downcast_ref::<SignalFailure>(),
-        Some(failure) if !matches!(failure, SignalFailure::Kicked | SignalFailure::Refused(_))
-    )
+    matches!(error.downcast_ref::<SignalFailure>(), Some(failure) if !matches!(failure, SignalFailure::Kicked))
 }
 
 fn room_released(error: &anyhow::Error) -> bool {
@@ -158,7 +154,6 @@ impl ControllerConnection {
             cancel,
             takeover,
             crate::session::negotiation::ControlPurpose::PortMapping,
-            false,
         )
         .await
     }
@@ -178,12 +173,9 @@ impl ControllerConnection {
             cancel,
             takeover,
             crate::session::negotiation::ControlPurpose::FileTransfer,
-            false,
         )
         .await
     }
-    /// 终端专用连接。被控端只在 `kind = 8` 的会话上绑定 TERM 帧，所以这条
-    /// 连接不能复用观看会话；它也不进 shared 池，关掉时不会动别人的观看。
     pub(crate) async fn connect_terminal(
         client: &AuthenticatedClient,
         device: &crate::account::api::DeviceInfo,
@@ -200,11 +192,9 @@ impl ControllerConnection {
             cancel,
             takeover,
             crate::session::negotiation::ControlPurpose::Terminal,
-            true,
         )
         .await
     }
-    #[allow(clippy::too_many_arguments)]
     async fn connect_business(
         client: &AuthenticatedClient,
         device: &crate::account::api::DeviceInfo,
@@ -213,7 +203,6 @@ impl ControllerConnection {
         cancel: &CancellationToken,
         takeover: Option<takeover::Approval>,
         purpose: crate::session::negotiation::ControlPurpose,
-        dedicated: bool,
     ) -> Result<Self> {
         let key = shared::key(&client.device_id(), &device.device_id);
         let _gate = shared::acquire_connection(&key, cancel).await?;
@@ -226,7 +215,7 @@ impl ControllerConnection {
             profile.stream_fps = settings.frame_rate.value(display);
             profile.decoder_fps_cap = display.refresh_hz.max(profile.stream_fps);
         }
-        if !dedicated && let Some(session) = shared::get(&key) {
+        if let Some(session) = shared::get(&key) {
             return Self::from_shared(session, profile, false);
         }
         if device.in_use_by_other_device(&client.device_id()) && takeover.is_none() {
@@ -246,9 +235,20 @@ impl ControllerConnection {
                     error
                 }
             })?;
-        let expiration = room
-            .international_connect
-            .then(|| client.membership.cross_border_room());
+        let international_connect = room.international_connect;
+        let expiration = international_connect.then(|| client.membership.cross_border_room());
+        let bitrate_limit = if international_connect {
+            match cancellable(cancel, client.international_bitrate_limit()).await {
+                Ok(limit) => limit,
+                Err(error) if cancel.is_cancelled() => return Err(error),
+                Err(error) => {
+                    tracing::warn!(%error, "international bitrate configuration unavailable");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let connection = Self::establish(
             room,
             expiration,
@@ -272,9 +272,10 @@ impl ControllerConnection {
             false,
         )
         .await?;
-        if !dedicated {
-            shared::register(key, &connection.forwarder.session, client.ended());
-        }
+        connection
+            .stream_control_handle()
+            .set_custom_bitrate_limit(bitrate_limit);
+        shared::register(key, &connection.forwarder.session, client.ended());
         Ok(connection)
     }
     fn from_shared(
@@ -296,13 +297,24 @@ impl ControllerConnection {
         }
         self.wait_port_mapping_ready().await?;
         let handle = self.stream_control_handle();
-        handle.set_viewing_enabled(true);
-        let snapshot = handle.snapshot();
-        let screen = snapshot
-            .screens
-            .first()
-            .context("被控端尚未提供显示器列表")?;
-        handle.set_screen_capture(screen.id, true).await?;
+        let changed = handle.protocol_notifications();
+        let screen_id = tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let wake = changed.notified();
+                tokio::pin!(wake);
+                wake.as_mut().enable();
+                if let Some(screen) = handle.snapshot().screens.first() {
+                    return screen.id;
+                }
+                tokio::select! {
+                    _ = wake => {}
+                    _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+                }
+            }
+        })
+        .await
+        .context("被控端尚未提供显示器列表")?;
+        handle.set_screen_capture(screen_id, true).await?;
         handle.set_viewing_enabled(true);
         Ok(())
     }
@@ -319,8 +331,17 @@ impl ControllerConnection {
     pub(crate) fn port_mapping_transport(&self) -> Arc<crate::features::port_mapping::Transport> {
         self.peer.port_mapping()
     }
-    pub(crate) fn terminal_transport(&self) -> Arc<crate::features::terminal::client::Transport> {
-        self.peer.terminal_transport()
+    pub(crate) fn binary_terminal_transport(
+        &self,
+    ) -> Result<(Arc<webrtc::data_channel::RTCDataChannel>, tokio::sync::broadcast::Receiver<Vec<u8>>)> {
+        self.peer.binary_terminal_transport()
+    }
+
+    pub(crate) fn terminal_transport(&self) -> Arc<crate::features::terminal::Transport> {
+        self.peer.terminal()
+    }
+    pub(crate) async fn wait_terminal_ready(&self) -> Result<()> {
+        self.terminal_transport().wait_ready().await
     }
     pub(crate) async fn wait_port_mapping_ready(&self) -> Result<()> {
         let control = self.stream_control_handle();
@@ -330,7 +351,7 @@ impl ControllerConnection {
                 let wake = changed.notified();
                 tokio::pin!(wake);
                 wake.as_mut().enable();
-                if control.handshake_status().connected {
+                if control.handshake_status().connected && control.snapshot().text_channel_open {
                     break;
                 }
                 wake.await;
@@ -339,6 +360,30 @@ impl ControllerConnection {
         .await
         .context("端口转发协议握手未完成")?;
         self.port_mapping_transport().wait_ready().await
+    }
+    pub(crate) async fn wait_file_transfer_ready(&self) -> Result<()> {
+        let control = self.stream_control_handle();
+        let changed = control.protocol_notifications();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            loop {
+                let wake = changed.notified();
+                tokio::pin!(wake);
+                wake.as_mut().enable();
+                if control.handshake_status().connected && control.snapshot().text_channel_open {
+                    break;
+                }
+                wake.await;
+            }
+        })
+        .await
+        .context("文件传输协议握手未完成")?;
+        if !control.file_transfer().supported() {
+            anyhow::bail!("被控端不支持当前文件传输协议");
+        }
+        if control.file_transfer().speedy() {
+            self.port_mapping_transport().wait_ready().await?;
+        }
+        Ok(())
     }
     pub fn stream_control_handle(&self) -> StreamControlHandle {
         self.peer.stream_control_handle()
@@ -430,16 +475,19 @@ impl ControllerConnection {
         }
         let rights = account.membership.rights_updates.subscribe();
         let initial_rights = rights.borrow().clone();
-        let initial_snapshot = initial_rights
-            .as_ref()
-            .map(|t| t.snapshot.clone())
-            .unwrap_or_else(|| {
-                crate::protocol::entitlements::Snapshot::new(
-                    crate::protocol::entitlements::Schedule::builtin_free(),
-                    0,
-                )
-                .expect("static rights")
-            });
+        let initial_snapshot = match initial_rights.as_ref() {
+            Some(t) if !t.enforced() => crate::protocol::entitlements::Snapshot::new(
+                crate::protocol::entitlements::Schedule::unrestricted(),
+                0,
+            )
+            .expect("static rights"),
+            Some(t) => t.snapshot.clone(),
+            None => crate::protocol::entitlements::Snapshot::new(
+                crate::protocol::entitlements::Schedule::builtin_free(),
+                0,
+            )
+            .expect("static rights"),
+        };
         if let Some(table) = &initial_rights {
             if matches!(
                 purpose,
@@ -546,7 +594,6 @@ impl ControllerConnection {
                 .collect(),
             transport,
             profile,
-            purpose == crate::session::negotiation::ControlPurpose::Terminal,
         )
         .await
         {
@@ -673,13 +720,6 @@ impl ControllerConnection {
         {
             let _ = peer.close().await;
             let _ = signal.close().await;
-            // The host's own reason is the whole message the user sees.
-            if matches!(
-                error.downcast_ref::<SignalFailure>(),
-                Some(SignalFailure::Refused(_))
-            ) {
-                return Err(error);
-            }
             return Err(error).context("negotiate native WebRTC session");
         }
         let route = peer
@@ -745,21 +785,6 @@ impl ControllerConnection {
                     | crate::session::negotiation::ControlPurpose::Audio
             ),
         )
-    }
-
-    pub async fn start_native_viewer(
-        &mut self,
-        alias: &str,
-    ) -> Result<(NativeViewerSession, PlaybackSummary)> {
-        let (mut viewer, summary) = self
-            .start_native_viewer_with_progress(alias, None, ViewerDisplayHandle::default())
-            .await?;
-        // The progress-window entry awaits startup separately. This direct
-        // API must consume it before run() selects the native presenter.
-        tokio::time::timeout(Duration::from_secs(30), viewer.startup())
-            .await
-            .context("first-frame decoder startup timeout")??;
-        Ok((viewer, summary))
     }
 
     pub(crate) async fn start_native_viewer_with_progress(
@@ -923,7 +948,7 @@ impl ControllerConnection {
     }
 
     pub async fn close(mut self) -> Result<()> {
-        if self.forwarder.viewing {
+        let closing = if self.forwarder.viewing {
             let handle = self.stream_control_handle();
             handle.mouse().disable();
             handle.audio().suspend();
@@ -931,14 +956,19 @@ impl ControllerConnection {
             // wait. A shared file/port session must not keep a closing viewer's
             // microphone alive while screen-stop messages are backpressured.
             handle.set_viewing_enabled(false);
-            if Arc::strong_count(&self.forwarder.session) > 1 {
-                for screen in handle.snapshot().screens {
-                    let _ = handle.set_screen_capture(screen.id, false).await;
-                }
+            if self.forwarder.release_if_last() {
+                true
+            } else {
+                // Keep the viewing lease held across `quit_capture().await` so a
+                // reconnecting viewer cannot acquire the viewing slot and get
+                // torn down by this outgoing QUIT_CAPTURE message.
+                let _ = handle.quit_capture().await;
+                self.forwarder.release()
             }
-        }
-        let result = if Arc::strong_count(&self.forwarder.session) == 1 {
-            self.forwarder.session.request_close();
+        } else {
+            self.forwarder.release()
+        };
+        let result = if closing {
             self.forwarder.session.ended().await
         } else {
             Ok(())
@@ -988,17 +1018,3 @@ mod tests {
 pub mod terminal;
 mod connection;
 mod viewing;
-
-#[cfg(test)]
-mod refusal_tests {
-    use super::*;
-
-    #[test]
-    fn a_refused_connection_is_not_retried() {
-        let refused = anyhow::Error::new(SignalFailure::Refused("本机未允许终端".into()));
-        assert!(!retry_session_failure(&refused));
-        assert_eq!(format!("{refused:#}"), "本机未允许终端");
-        let lost = anyhow::Error::new(SignalFailure::NamespaceClosed);
-        assert!(retry_session_failure(&lost));
-    }
-}

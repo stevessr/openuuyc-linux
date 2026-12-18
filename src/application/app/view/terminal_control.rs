@@ -8,7 +8,7 @@ impl super::DeviceCenterApp {
         if self
             .worker
             .commands
-            .send(super::GuiCommand::Terminal {
+            .send(super::GuiCommand::LegacyTerminal {
                 generation: self.login_generation,
                 device,
             })

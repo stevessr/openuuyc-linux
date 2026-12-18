@@ -98,7 +98,15 @@ fn specification(
     let value_x = rect.left() + 144.0;
     let value_rect = egui::Rect::from_min_max(
         egui::pos2(value_x, rect.top()),
-        egui::pos2(rect.right() - if copy { 24.0 } else { 0.0 }, rect.bottom()),
+        egui::pos2(
+            rect.right()
+                - if copy {
+                    theme::COMPACT_HEIGHT + 4.0
+                } else {
+                    0.0
+                },
+            rect.bottom(),
+        ),
     );
     let mut cell = ui.new_child(
         egui::UiBuilder::new()
@@ -106,26 +114,46 @@ fn specification(
             .layout(egui::Layout::left_to_right(Align::Center)),
     );
     cell.set_clip_rect(value_rect.intersect(ui.clip_rect()));
-    let display = if value.trim().is_empty() {
+    let has_value = !value.trim().is_empty();
+    let display = if !has_value {
         "未提供".into()
     } else {
         hardware_summary(label, value)
     };
-    cell.add(egui::Label::new(RichText::new(display).size(font)).truncate())
-        .on_hover_text(value);
+    let val_resp = cell.add(
+        egui::Label::new(RichText::new(display).size(font))
+            .truncate()
+            .show_tooltip_when_elided(false),
+    );
+    if has_value {
+        val_resp.on_hover_text(value);
+    }
     if copy {
         let button_rect = egui::Rect::from_center_size(
-            egui::pos2(rect.right() - 8.0, rect.center().y),
-            vec2(22.0, 30.0),
+            egui::pos2(rect.right() - theme::COMPACT_HEIGHT / 2.0, rect.center().y),
+            vec2(theme::COMPACT_HEIGHT, theme::COMPACT_HEIGHT),
         );
-        let mut copy_ui = ui.new_child(egui::UiBuilder::new().max_rect(button_rect));
-        let response = copy_ui
-            .add_sized(button_rect.size(), egui::Button::new("").frame(false))
-            .on_hover_text("复制设备 ID");
-        response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "复制设备 ID")
-        });
-        paint_glyph(ui.painter(), button_rect.shrink(4.0), Glyph::Copy, MUTED);
+        let response = ui
+            .scope_builder(
+                egui::UiBuilder::new()
+                    .id_salt(("copy-device-id", value))
+                    .max_rect(button_rect),
+                |ui| {
+                    let (btn_rect, response) =
+                        crate::ui::controls::icon_button_area(ui, theme::COMPACT_HEIGHT);
+                    response.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "复制设备 ID")
+                    });
+                    paint_glyph(
+                        ui.painter(),
+                        btn_rect.shrink(4.0),
+                        Glyph::Copy,
+                        if response.hovered() { TEXT } else { MUTED },
+                    );
+                    response.on_hover_text("复制设备 ID")
+                },
+            )
+            .inner;
         let feedback_id = ui.id().with(("copied-device-id", value));
         if response.clicked() {
             ui.ctx().copy_text(value.into());
@@ -156,10 +184,6 @@ fn detail_button(
     size: egui::Vec2,
     tone: ButtonTone,
 ) -> egui::Response {
-    let button = match tone {
-        ButtonTone::Primary => crate::ui::controls::primary(""),
-        ButtonTone::Normal | ButtonTone::Danger => egui::Button::new(""),
-    };
     let color = match tone {
         ButtonTone::Primary => Color32::WHITE,
         ButtonTone::Normal => TEXT,
@@ -170,7 +194,12 @@ fn detail_button(
         slot.center(),
         vec2(size.x, crate::ui::controls::HEIGHT.min(size.y)),
     );
-    let response = ui.add_enabled_ui(enabled, |ui| ui.put(rect, button)).inner;
+    let response = ui
+        .add_enabled_ui(enabled, |ui| match tone {
+            ButtonTone::Primary => ui.put(rect, crate::ui::controls::primary("")),
+            ButtonTone::Normal | ButtonTone::Danger => ui.put(rect, egui::Button::new("")),
+        })
+        .inner;
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled() && enabled, label)
     });
@@ -239,7 +268,17 @@ fn paint_glyph(p: &egui::Painter, r: egui::Rect, g: Glyph, color: Color32) {
         Glyph::PortMapping => crate::ui::controls::paint_port_mapping_icon(p, r, color),
         Glyph::Diagnostics => crate::ui::controls::paint_file_icon(p, r, color, false),
         Glyph::Files => crate::ui::controls::paint_file_icon(p, r, color, true),
-        Glyph::Terminal => paint_icon(p, r, Icon::Terminal, color),
+        Glyph::Terminal => {
+            p.rect_stroke(
+                egui::Rect::from_min_max(q(-7.5, -6.0), q(7.5, 6.0)),
+                2.0,
+                s,
+                egui::StrokeKind::Middle,
+            );
+            p.line_segment([q(-4.5, -2.5), q(-1.5, 0.0)], s);
+            p.line_segment([q(-1.5, 0.0), q(-4.5, 2.5)], s);
+            p.line_segment([q(0.5, 2.5), q(4.5, 2.5)], s);
+        }
         Glyph::Edit => paint_icon(p, r, Icon::Edit, color),
         Glyph::System => {
             for y in [-7.0, 1.0] {
@@ -392,8 +431,7 @@ impl DeviceCenterApp {
         let mut refresh = false;
         let mut ports = false;
         let mut files = false;
-        let mut terminal_start = false;
-        let mut terminal_retry = false;
+        let mut terminal = false;
         let mut diagnostics = false;
         let controller_id = self
             .devices
@@ -405,7 +443,7 @@ impl DeviceCenterApp {
             list.my_binded_devices.iter().any(|d| {
                 d.device_id == id
                     && d.device_id != list.current_device.device_id
-                    && matches!(d.platform, 1 | 2 | 4)
+                    && matches!(d.platform, 1 | 2 | 4 | 8)
             })
         });
         let has_diagnostics = has_ports && device.platform == 1;
@@ -425,11 +463,13 @@ impl DeviceCenterApp {
                 refresh = ui
                     .add_enabled(
                         self.detail_pending.as_deref() != Some(&id),
-                        egui::Button::new(if self.detail_pending.as_deref() == Some(&id) {
-                            "刷新中…"
-                        } else {
-                            "刷新详情"
-                        }),
+                        crate::ui::controls::secondary(
+                            if self.detail_pending.as_deref() == Some(&id) {
+                                "刷新中…"
+                            } else {
+                                "刷新详情"
+                            },
+                        ),
                     )
                     .clicked();
             });
@@ -439,6 +479,7 @@ impl DeviceCenterApp {
             && !self.logout_confirmation
             && !self.exit_requested
             && self.takeover_confirmation.is_none()
+            && ui.ctx().memory(|m| m.top_modal_layer().is_none())
             && !egui::Popup::is_any_open(ui.ctx())
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
@@ -542,7 +583,7 @@ impl DeviceCenterApp {
             let hero_h = 220.0;
             let card_h = 116.0;
             let card_y = hero_h - 24.0;
-            let has_power = owned && !current && matches!(device.platform, 1 | 4);
+            let has_power = owned && !current && matches!(device.platform, 1 | 4 | 8);
             let viewing = self.is_viewing_target(&id);
             let power_y = card_y + card_h + 16.0;
             let info_y = if has_power || has_ports || viewing {
@@ -619,8 +660,7 @@ impl DeviceCenterApp {
                         .strong(),
                 )
                 .truncate(),
-            )
-            .on_hover_text(display_alias(&device));
+            );
             let status = self.device_status(&device);
             crate::ui::controls::device_status_badge(
                 ui,
@@ -637,16 +677,14 @@ impl DeviceCenterApp {
                     card.max - vec2(15.0, 5.0),
                 )));
             let summary_text = format!("{os}   |   设备 ID: {id}   |   客户端版本: {version}");
-            summary
-                .add(
-                    egui::Label::new(
-                        RichText::new(&summary_text)
-                            .size(crate::ui::theme::COMPACT_TEXT)
-                            .color(MUTED),
-                    )
-                    .truncate(),
+            summary.add(
+                egui::Label::new(
+                    RichText::new(&summary_text)
+                        .size(crate::ui::theme::COMPACT_TEXT)
+                        .color(MUTED),
                 )
-                .on_hover_text(&summary_text);
+                .truncate(),
+            );
             if viewing {
                 let rect = egui::Rect::from_min_size(
                     egui::pos2(card.right() - 176.0, card.top() + 28.0),
@@ -728,15 +766,25 @@ impl DeviceCenterApp {
                         &id,
                     )
                 });
+                let file_enabled = !self.logout_pending
+                    && device.is_connected()
+                    && device.controllable
+                    && device.controlled_support;
+                let file_disabled_hint = if self.logout_pending {
+                    "正在退出账号"
+                } else if !device.is_connected() {
+                    "设备当前不在线"
+                } else if !device.controlled_support {
+                    "此设备不支持文件传输"
+                } else {
+                    "此设备暂不允许被控或传输文件"
+                };
                 let mut file_ui = ui.new_child(egui::UiBuilder::new().max_rect(file_rect));
                 files = detail_button(
                     &mut file_ui,
                     "文件传输",
                     Glyph::Files,
-                    !self.logout_pending
-                        && device.is_connected()
-                        && device.controllable
-                        && device.controlled_support,
+                    file_enabled,
                     file_rect.size(),
                     if transferring {
                         ButtonTone::Primary
@@ -744,196 +792,8 @@ impl DeviceCenterApp {
                         ButtonTone::Normal
                     },
                 )
+                .on_disabled_hover_text(file_disabled_hint)
                 .clicked();
-                let terminal_rect = egui::Rect::from_min_size(
-                    at(pad + (power_count + 2) as f32 * (button_w + gap), power_y),
-                    vec2(button_w, theme::CONTROL_HEIGHT),
-                );
-                let mut terminal_ui = ui.new_child(egui::UiBuilder::new().max_rect(terminal_rect));
-                let viewer_open = self.viewer_for_device(&id).is_some();
-                let terminal_button = detail_button(
-                    &mut terminal_ui,
-                    "终端",
-                    Glyph::Terminal,
-                    !self.logout_pending
-                        && device.is_connected()
-                        && device.controllable
-                        && device.controlled_support
-                        && !viewer_open,
-                    terminal_rect.size(),
-                    ButtonTone::Normal,
-                );
-                let terminal_button = if viewer_open {
-                    terminal_button.on_disabled_hover_text("请先关闭该设备的观看窗口")
-                } else {
-                    terminal_button
-                };
-                if terminal_button.clicked() {
-                    terminal_start = true;
-                    self.center_ui.terminal_auto_target = None;
-                    self.center_ui.terminal_popup_target = None;
-                    self.center_ui.terminal_last_touch = None;
-                }
-                let popup_id = egui::Id::new(("terminal-popup", &id));
-                let state = crate::features::terminal::service::snapshot(&controller_id, &id);
-                let empty_ready = state.as_ref().is_some_and(|state| {
-                    state.phase == crate::features::terminal::service::Phase::Ready
-                        && state.listed
-                        && !state
-                            .sessions
-                            .iter()
-                            .any(|session| session.state != "exited")
-                });
-                let mut launch_session = None;
-                let mut manual_new = false;
-                let mut retry = false;
-                egui::Popup::from_toggle_button_response(&terminal_button)
-                    .id(popup_id)
-                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                    .show(|ui| {
-                        ui.set_width(360.0);
-                        ui.ctx().request_repaint_after(Duration::from_millis(500));
-                        ui.spacing_mut().item_spacing = egui::vec2(8.0, 10.0);
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new("远端终端")
-                                    .size(theme::SECTION)
-                                    .strong(),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if crate::ui::controls::close_button(
-                                        ui,
-                                        "收起面板",
-                                        crate::ui::controls::COMPACT_HEIGHT,
-                                    )
-                                    .clicked()
-                                    {
-                                        ui.close();
-                                    }
-                                },
-                            );
-                        });
-                        ui.separator();
-                        match &state {
-                            Some(state)
-                                if state.phase
-                                    == crate::features::terminal::service::Phase::Failed =>
-                            {
-                                ui.label(
-                                    egui::RichText::new(
-                                        state.error.as_deref().unwrap_or("连接终端服务失败"),
-                                    )
-                                    .small()
-                                    .color(RED),
-                                );
-                                if ui.button("重试").clicked() {
-                                    retry = true;
-                                }
-                            }
-                            Some(state)
-                                if state.phase
-                                    == crate::features::terminal::service::Phase::Ready
-                                    && state.listed =>
-                            {
-                                if state.sessions.is_empty() {
-                                    ui.label(
-                                        egui::RichText::new("对端没有活跃终端会话")
-                                            .small()
-                                            .color(MUTED),
-                                    );
-                                }
-                                for session in &state.sessions {
-                                    let (state_label, color) = match session.state.as_str() {
-                                        "running" => ("运行中", GREEN),
-                                        "detached" => ("已分离", MUTED),
-                                        "exited" => ("已退出", RED),
-                                        _ => ("未知", MUTED),
-                                    };
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            egui::RichText::new(if session.name.is_empty() {
-                                                "未命名"
-                                            } else {
-                                                &session.name
-                                            })
-                                            .strong(),
-                                        );
-                                        ui.label(
-                                            egui::RichText::new(state_label).small().color(color),
-                                        );
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                if ui
-                                                    .add_enabled(
-                                                        session.state != "exited",
-                                                        crate::ui::controls::secondary("连接"),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    launch_session = Some(session.session_id);
-                                                }
-                                            },
-                                        );
-                                    });
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "{} · 编号 {}",
-                                            if session.shell.is_empty() {
-                                                "未知 shell"
-                                            } else {
-                                                &session.shell
-                                            },
-                                            session.session_id
-                                        ))
-                                        .small()
-                                        .color(MUTED),
-                                    );
-                                }
-                                ui.separator();
-                                if ui.add(crate::ui::controls::secondary("新建终端")).clicked()
-                                {
-                                    manual_new = true;
-                                }
-                            }
-                            _ => {
-                                ui.horizontal(|ui| {
-                                    ui.add(egui::Spinner::new().size(16.0));
-                                    ui.label("正在读取对端终端列表…");
-                                });
-                                ui.ctx().request_repaint_after(Duration::from_millis(200));
-                            }
-                        }
-                    });
-                let popup_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
-                if popup_open && state.is_some() {
-                    self.center_ui.terminal_popup_target = Some(id.clone());
-                    if self
-                        .center_ui
-                        .terminal_last_touch
-                        .is_none_or(|touched| touched.elapsed() >= Duration::from_secs(2))
-                    {
-                        self.center_ui.terminal_last_touch = Some(Instant::now());
-                        crate::features::terminal::service::touch(&controller_id, &id);
-                    }
-                } else if !popup_open {
-                    self.center_ui.terminal_popup_target = None;
-                    self.center_ui.terminal_last_touch = None;
-                }
-                let auto_target = self.center_ui.terminal_auto_target.as_deref();
-                if manual_new || (popup_open && empty_ready && auto_target != Some(id.as_str())) {
-                    self.center_ui.terminal_auto_target = Some(id.clone());
-                    self.launch_terminal_window(&id, None);
-                } else if !popup_open && auto_target == Some(id.as_str()) {
-                    self.center_ui.terminal_auto_target = None;
-                }
-                if let Some(session) = launch_session {
-                    self.center_ui.terminal_auto_target = Some(id.clone());
-                    self.launch_terminal_window(&id, Some(session));
-                }
-                terminal_retry |= retry;
                 let rect = egui::Rect::from_min_size(
                     at(pad + power_count as f32 * (button_w + gap), power_y),
                     vec2(button_w, theme::CONTROL_HEIGHT),
@@ -959,6 +819,36 @@ impl DeviceCenterApp {
                     available,
                     rect.size(),
                     if running {
+                        ButtonTone::Primary
+                    } else {
+                        ButtonTone::Normal
+                    },
+                )
+                .on_disabled_hover_text("设备需要在线且允许连接")
+                .clicked();
+                let term_rect = egui::Rect::from_min_size(
+                    at(pad + (power_count + 2) as f32 * (button_w + gap), power_y),
+                    vec2(button_w, theme::CONTROL_HEIGHT),
+                );
+                let term_active = self.devices.as_ref().is_some_and(|list| {
+                    crate::features::terminal::controller::service::is_active(
+                        &list.current_device.device_id,
+                        &id,
+                    )
+                });
+                let term_enabled = !self.logout_pending
+                    && (term_active
+                        || (device.is_connected()
+                            && device.controllable
+                            && device.controlled_support));
+                let mut term_ui = ui.new_child(egui::UiBuilder::new().max_rect(term_rect));
+                terminal = detail_button(
+                    &mut term_ui,
+                    "远程终端",
+                    Glyph::Terminal,
+                    term_enabled,
+                    term_rect.size(),
+                    if term_active {
                         ButtonTone::Primary
                     } else {
                         ButtonTone::Normal
@@ -1110,7 +1000,8 @@ impl DeviceCenterApp {
                             vec2(144.0, theme::CONTROL_HEIGHT),
                             ButtonTone::Normal,
                         )
-                        .on_hover_text("获取远端 OpenUUYC 诊断包；点击查看进度和结果");
+                        .on_hover_text("获取远端 OpenUUYC 诊断包；点击查看进度和结果")
+                        .on_disabled_hover_text("设备在线且允许被控时可获取远端诊断包");
                         if let Some(state) = &diagnostic_state
                             && state.busy
                             && state.progress.total > 0
@@ -1173,14 +1064,8 @@ impl DeviceCenterApp {
         if files {
             self.open_file_transfer(id.clone());
         }
-        if terminal_start {
-            self.start_terminal_service(device.clone());
-        }
-        if terminal_retry {
-            crate::features::terminal::service::stop(&controller_id, &id);
-            self.center_ui.terminal_popup_target = None;
-            self.center_ui.terminal_last_touch = None;
-            self.start_terminal_service(device.clone());
+        if terminal {
+            self.open_terminal(id.clone());
         }
         if connect || audio_only {
             self.selected_device_id = Some(id);
@@ -1191,6 +1076,7 @@ impl DeviceCenterApp {
                 alias: device.alias.clone(),
                 device: device.clone(),
                 action,
+                focus: true,
             });
         }
         if let Some(action) = power {
