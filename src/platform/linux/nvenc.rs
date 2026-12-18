@@ -138,6 +138,7 @@ mod tests {
             target: 80_000_000,
             peak: 80_000_000,
             fps: 144,
+            observed_fps: 144,
             quality: 4,
             quality_target: crate::media::encoding::QualityTarget {
                 bitrate: 80_000_000,

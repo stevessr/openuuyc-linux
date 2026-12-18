@@ -792,7 +792,8 @@ mod tests {
             14_000_000
         );
 
-        let mut quality = AutoQuality::new(startup, 4);
+        let mut quality = TierPolicy::new(5, startup, 4, 60);
+        assert_eq!(quality.quality(), startup);
         let start = Instant::now();
         let mut changed = None;
         for second in 0..5 {
@@ -800,17 +801,17 @@ mod tests {
                 start + Duration::from_secs(second),
                 Format::AVC,
                 (1920, 1080),
-                60,
                 true,
                 NetworkSample {
                     probe: 0,
                     lower: 300_000,
                     loss: 0.0,
+                    congested: true,
                     generation: 1,
                 },
             );
         }
-        assert_eq!(changed, Some(2));
-        assert_eq!(quality.quality(), 2);
+        assert!(matches!(changed, Some((q, _, TierReason::Downgrade)) if q < startup));
+        assert!(quality.quality() < startup);
     }
 }

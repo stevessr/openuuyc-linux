@@ -1499,7 +1499,7 @@ mod tests {
         assert!(!sources.is_empty(), "no window sources listed");
         let mut desktop = crate::platform::capture::Desktop::open_selected(&sources[0]).unwrap();
         let frame = desktop
-            .next(500, 4, false, false, (u32::MAX, u32::MAX))
+            .next(500, 4, false, false, (u32::MAX, u32::MAX), None)
             .unwrap()
             .expect("no frame within 500ms");
         eprintln!(

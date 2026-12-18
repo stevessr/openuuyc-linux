@@ -1265,7 +1265,7 @@ mod session_tests {
             let started = std::time::Instant::now();
             let (mut frames, mut nv12) = (0, 0);
             while started.elapsed() < std::time::Duration::from_secs(2) {
-                if let Some(frame) = desktop.next(50, 4, false, false, (3840, 2160)).unwrap() {
+                if let Some(frame) = desktop.next(50, 4, false, false, (3840, 2160), None).unwrap() {
                     frames += 1;
                     if matches!(frame.image, super::Image::Nv12(_)) {
                         nv12 += 1;
@@ -1308,7 +1308,7 @@ mod session_tests {
         let started = std::time::Instant::now();
         let (mut frames, mut size) = (0, None);
         while started.elapsed() < std::time::Duration::from_secs(2) {
-            if let Some(frame) = desktop.next(50, 4, false, false, (3840, 2160)).unwrap() {
+            if let Some(frame) = desktop.next(50, 4, false, false, (3840, 2160), None).unwrap() {
                 frames += 1;
                 size = Some((frame.width, frame.height));
             }

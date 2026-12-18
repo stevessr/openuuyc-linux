@@ -1377,7 +1377,6 @@ mod tests {
                 dpis: vec![96],
                 screen_type: 0,
                 builtin_screen_type: 0,
-                dpr: 1.0,
                 resolution_type: 0,
                 left: 0,
                 top: 0,

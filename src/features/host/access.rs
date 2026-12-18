@@ -960,6 +960,7 @@ impl Handle {
     pub(crate) fn set_allowed(&self, allowed: bool) {
         if !allowed {
             // A shell is remote control too; it does not outlive the switch.
+            super::terminal::end_login(&self.account);
             self.power.invalidate();
             if !crate::platform::host_service::resident::managed() {
                 if let Err(error) = super::update_resume::clear(&self.scope) {
@@ -1152,6 +1153,7 @@ impl Handle {
         // Every way a login generation ends (sign-out, another account,
         // unbinding, an expired credential) comes through here; its shells
         // end with it rather than outliving the login that opened them.
+        super::terminal::end_login(&self.account);
         if clear_update {
             if let Err(error) = super::update_resume::clear(&self.scope) {
                 tracing::warn!(%error, "retired update media handoff cleanup failed");
@@ -1184,7 +1186,9 @@ impl Handle {
         let managed = crate::platform::host_service::resident::managed();
         let disconnected = disconnect_session(&mut lock(&self.ownership), session, managed);
         // The local user sent the controller away; its shells go with it.
-        if disconnected {}
+        if disconnected {
+            super::terminal::end_login(&self.account);
+        }
         disconnected
     }
     pub(crate) fn disable_privacy_and_lock(&self) -> bool {

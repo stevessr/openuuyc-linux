@@ -422,7 +422,7 @@ mod tests {
         ]
         .join("\r\n")
             + "\r\n";
-        apply_uu_application_attributes_for_role(&mut sdp, "*", Some(2)).unwrap();
+        apply_uu_application_attributes_for_role(&mut sdp, "*", Some(2), None).unwrap();
         assert!(sdp.contains("a=msid-semantic: WMS *"));
         assert!(sdp.contains("a=max-message-size:524288"));
         assert!(sdp.contains("a=x-uuremote-mix-kcp:2"));
