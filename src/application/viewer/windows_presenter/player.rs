@@ -205,6 +205,18 @@ impl ThreadedWindowsApp {
             }
             return false;
         }
+        if self.mouse.pen(
+            window,
+            &self.egui_context,
+            &self.stream_control,
+            self._session.track_index,
+            &self.renderer.current_video_size,
+            touch,
+            self.touch_video_interactive(window),
+        ) {
+            window.request_redraw();
+            return true;
+        }
         // If UI modals, popups, menus, display transitions, or annotation overlay
         // are active, cancel any in-flight native or fallback mouse touch immediately
         // instead of continuing to forward touch motion to the remote host.

@@ -872,9 +872,8 @@ impl WindowMouse {
         router().wheel(self.owner, delta);
     }
 
-    /// Forwards one touchscreen contact on the picture. Returns false when
-    /// it belongs to the local UI and must reach egui untouched.
-    pub fn touch(
+    /// Forward a native pen sample; unsupported pens use the normal touch path.
+    pub fn pen(
         &self,
         window: &Window,
         context: &egui::Context,
@@ -882,6 +881,7 @@ impl WindowMouse {
         track: i32,
         video_size: &VideoSize,
         event: &winit::event::Touch,
+        interactive: bool,
     ) -> bool {
         let Some(target) = Target::for_window(window, control, context, track, video_size) else {
             return false;
@@ -894,7 +894,8 @@ impl WindowMouse {
         };
         // While a file drag owns the pointer no new contact reaches the
         // remote; contacts already down still lift.
-        let spot = (!control.drag_drop().interactive()
+        let spot = (interactive
+            && !control.drag_drop().interactive()
             && unsafe { ClientToScreen(HWND(target.hwnd as _), &mut point).as_bool() })
         .then(|| target.position(point, false))
         .flatten();
@@ -917,11 +918,34 @@ impl WindowMouse {
                     | (if sample.secondary { 2 } else { 0 }),
             }
         });
-        let consumed = super::touch::forward(control, self.owner, event, spot, pen);
+        let phase = if !interactive {
+            crate::features::remote_input::Phase::Cancel
+        } else {
+            use crate::features::remote_input::Phase;
+            match event.phase {
+                winit::event::TouchPhase::Started => Phase::Start,
+                winit::event::TouchPhase::Moved => Phase::Move,
+                winit::event::TouchPhase::Ended => Phase::End,
+                winit::event::TouchPhase::Cancelled => Phase::Cancel,
+            }
+        };
+        let consumed = pen.is_some_and(|sample| control.pen(self.owner, phase, sample, spot));
         if pen.is_some_and(|sample| !sample.in_range) {
             crate::platform::windows::input::system::clear_pen_sample(id);
         }
         consumed
+    }
+
+    pub fn note_touch_activity(&self, active_fingers: bool) {
+        router().note_touch_activity(self.owner, active_fingers);
+    }
+
+    pub fn clear_touch_activity(&self) {
+        router().clear_touch_activity(self.owner);
+    }
+
+    pub fn touch_capture_generation(&self) -> u64 {
+        router().4.load(std::sync::atomic::Ordering::Acquire)
     }
 
     fn release_capture(&mut self, window: &Window) -> bool {

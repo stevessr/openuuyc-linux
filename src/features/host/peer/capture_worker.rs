@@ -1475,8 +1475,8 @@ pub(super) fn capture_loop(
             let raw = pipeline.as_mut().expect("raw pipeline exists").next_raw(
                 stream,
                 wait_ms,
+                pending_raw.as_ref().map(|frame| frame.revision),
                 wanted.quality,
-                wanted.cursor_capture,
                 wanted.color.is_hdr(),
                 wanted.maximum,
                 mask_policy.as_ref(),
@@ -1696,8 +1696,12 @@ pub(super) fn capture_loop(
             changed
         });
         handle.source(&screen, &capture_backend_name(&capture_state));
+        #[cfg(target_os = "linux")]
+        let hdr_available = capture_state.hdr_available;
+        #[cfg(not(target_os = "linux"))]
+        let hdr_available = capture_state.hdr_available();
         if wanted.color.is_hdr()
-            != (requested_hdr && capture_state.hdr_available && wanted.format.depth == 10)
+            != (requested_hdr && hdr_available && wanted.format.depth == 10)
         {
             // Capture recovery or source refresh changed the effective format.
             // Rebuild preprocessing/encoder before admitting this frame.

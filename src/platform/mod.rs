@@ -32,7 +32,6 @@ pub(crate) use macos::terminal;
 /// 取的是前台进程组，不是 shell：用户在 shell 里敲的 `cargo build` 会让它
 /// 成为前台组，shell 自己在前台时就是空闲。管道只报最后一个进程，和
 /// `ps` 的 `tpgid` 看到的一致。
-#[cfg(not(windows))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Foreground {
     /// 进程名（Linux 上是 `/proc/<pgid>/comm`）。

@@ -392,6 +392,7 @@ impl RemoteInput {
         if !s.ready || s.stopping {
             s.remote_touch_active = false;
             let _ = s.touch.clear();
+            let _ = s.pen.clear();
             return;
         }
         if s.owner.is_some() && s.owner != Some(owner) {
@@ -400,6 +401,10 @@ impl RemoteInput {
         let mut wake = false;
         if let Some((kind, points)) = s.touch.clear() {
             s.queue.push_back(InputEvent::Touch { kind, points });
+            wake = true;
+        }
+        if let Some(state) = s.pen.clear() {
+            s.queue.push_back(InputEvent::Pen(state));
             wake = true;
         }
         if s.remote_touch_active {

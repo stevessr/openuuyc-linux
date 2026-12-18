@@ -13,6 +13,8 @@ use windows::{
 pub(crate) struct ActiveDisplay {
     pub name: String,
     pub friendly_name: String,
+    pub left: i32,
+    pub top: i32,
     pub width: u32,
     pub height: u32,
     pub frequency: f64,
@@ -114,6 +116,8 @@ pub(crate) fn active_displays() -> Result<Vec<ActiveDisplay>> {
         displays.push(ActiveDisplay {
             name,
             friendly_name: target.map(|t| t.name.clone()).unwrap_or_default(),
+            left: info.monitorInfo.rcMonitor.left,
+            top: info.monitorInfo.rcMonitor.top,
             width: mode.dmPelsWidth,
             height: mode.dmPelsHeight,
             frequency,
