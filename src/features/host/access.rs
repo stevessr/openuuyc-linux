@@ -35,12 +35,29 @@ pub(crate) struct Status {
     pub audio: super::audio::Status,
     #[serde(default)]
     pub microphone: super::microphone::Status,
+    /// Active host privacy screen mode: 1=off, 2=normal overlay, 3=enhanced virtual-only.
+    #[serde(default = "default_privacy_mode")]
+    pub privacy_mode: i32,
+    #[serde(default)]
+    pub direct_display: DirectDisplayStatus,
     pub saving: bool,
     pub encoder: Option<(i32, (u32, u32))>,
     pub capture: Option<String>,
     pub screen: Option<capture::Screen>,
     pub video: Option<ActiveEncoding>,
     pub streams: std::collections::BTreeMap<usize, StreamStatus>,
+}
+
+fn default_privacy_mode() -> i32 {
+    1
+}
+
+#[derive(Clone, Default, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct DirectDisplayStatus {
+    /// 0 = inactive / CCD fallback, 1 = Tier 1 Specialization, 2 = Tier 2 EDID Override.
+    pub tier: u8,
+    pub target_count: u32,
+    pub note: Option<String>,
 }
 
 impl Status {
@@ -131,7 +148,7 @@ struct Ownership {
     clipboard: super::clipboard::Settings,
     file_transfer: bool,
     port_mapping: bool,
-    terminal: bool,
+    remote_terminal: bool,
     terminal_local: bool,
     remote_power: bool,
     wol: bool,
@@ -142,6 +159,7 @@ struct Ownership {
     window_min_height: u32,
     power_executing: bool,
     port_revision: u64,
+    terminal_revision: u64,
     audio_device: watch::Sender<Option<super::audio::Device>>,
     audio_defaults: super::audio::DefaultDevices,
     audio_quality: crate::media::audio::encoder::Quality,
@@ -156,6 +174,7 @@ struct Ownership {
     remote_action: Option<RemoteAction>,
     updating: bool,
     update_notice: Option<Arc<super::peer::UpdateNotice>>,
+    privacy_emergency: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     status: Status,
 }
 
@@ -170,12 +189,14 @@ pub(crate) struct Handle {
     pub(crate) transport_rpc: crate::session::transport_rpc::Inbox,
     desired: watch::Sender<Option<AccessRequest>>,
     port_changed: watch::Sender<u64>,
+    terminal_changed: watch::Sender<u64>,
     ownership: Arc<Mutex<Ownership>>,
     store: Option<settings::Store>,
     saving: Arc<tokio::sync::Mutex<()>>,
     media: Arc<super::desktop::Cache>,
     scope: String,
     account: String,
+    device: String,
     guest: bool,
 }
 
@@ -189,6 +210,7 @@ impl Default for Handle {
             transport_rpc: Default::default(),
             desired: watch::channel(None).0,
             port_changed: watch::channel(0).0,
+            terminal_changed: watch::channel(0).0,
             ownership: Arc::new(Mutex::new(Ownership {
                 permission: 0,
                 settings_revision: 0,
@@ -196,7 +218,7 @@ impl Default for Handle {
                 clipboard: Default::default(),
                 file_transfer: true,
                 port_mapping: false,
-                terminal: false,
+                remote_terminal: false,
                 terminal_local: false,
                 remote_power: false,
                 wol: false,
@@ -207,6 +229,7 @@ impl Default for Handle {
                 window_min_height: super::window_device::DEFAULT_MIN_EDGE,
                 power_executing: false,
                 port_revision: 0,
+                terminal_revision: 0,
                 audio_device: watch::channel(None).0,
                 audio_defaults: Default::default(),
                 audio_quality: Default::default(),
@@ -221,6 +244,7 @@ impl Default for Handle {
                 remote_action: None,
                 updating: false,
                 update_notice: None,
+                privacy_emergency: None,
                 status: Status::default(),
             })),
             store: None,
@@ -228,6 +252,7 @@ impl Default for Handle {
             media: Arc::default(),
             scope: String::new(),
             account: String::new(),
+            device: String::new(),
             guest: false,
         }
     }
@@ -270,6 +295,9 @@ fn clear_session(state: &mut Ownership) {
     state.connected_since = None;
     state.status.connection = None;
     state.update_notice = None;
+    state.privacy_emergency = None;
+    state.status.privacy_mode = 1;
+    state.status.direct_display = Default::default();
     if state.status.connected {
         state.last_controlled = Some(std::time::Instant::now());
     }
@@ -340,11 +368,19 @@ impl Handle {
         }
         Ok(())
     }
+    pub(crate) fn scope(&self) -> &str {
+        &self.scope
+    }
     // Only the installed Windows service's resident owner cancels an update;
     // a desktop client's update exit never returns.
     #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn cancel_update(&self) {
-        lock(&self.ownership).updating = false;
+        let mut state = lock(&self.ownership);
+        state.updating = false;
+        if let Some(notice) = &state.update_notice {
+            notice.reset();
+        }
+        drop(state);
         if let Err(error) = super::update_resume::clear(&self.scope) {
             tracing::warn!(%error, "cancelled update media handoff cleanup failed");
         }
@@ -380,8 +416,8 @@ impl Handle {
         state.clipboard = snapshot.clipboard;
         state.file_transfer = snapshot.file_transfer;
         state.port_mapping = snapshot.port_mapping;
-        state.terminal = snapshot.terminal;
-        state.terminal_local = snapshot.terminal && snapshot.terminal_local;
+        state.remote_terminal = snapshot.remote_terminal;
+        state.terminal_local = snapshot.remote_terminal && snapshot.terminal_local;
         state.remote_power = snapshot.remote_power;
         state.wol = snapshot.wol;
         state.window_device = snapshot.window_device;
@@ -466,6 +502,8 @@ impl Handle {
         use sha2::{Digest, Sha256};
         let mut handle = Self::default();
         handle.scope = format!("{:x}", Sha256::digest(format!("{account}\0{device}")));
+        handle.account = account.to_owned();
+        handle.device = device.to_owned();
         let result = store.and_then(|store| {
             handle.store = Some(store.clone());
             store.load()
@@ -481,7 +519,7 @@ impl Handle {
                 clipboard,
                 file_transfer,
                 port_mapping,
-                terminal,
+                remote_terminal,
                 remote_power,
                 wol,
                 terminal_local,
@@ -505,8 +543,8 @@ impl Handle {
                 state.clipboard = clipboard;
                 state.file_transfer = file_transfer;
                 state.port_mapping = port_mapping;
-                state.terminal = terminal;
-                state.terminal_local = terminal && terminal_local;
+                state.remote_terminal = remote_terminal;
+                state.terminal_local = remote_terminal && terminal_local;
                 state.remote_power = remote_power;
                 state.wol = wol;
                 state.window_device = window_device;
@@ -719,66 +757,6 @@ impl Handle {
     pub(crate) fn port_mapping_allowed(&self) -> bool {
         lock(&self.ownership).port_mapping
     }
-    /// Whether the controller may open a shell on this machine.
-    ///
-    /// Off by default: a terminal is an interactive shell, so it is a larger
-    /// grant than screen control and must be turned on deliberately.
-    pub(crate) fn terminal_allowed(&self) -> bool {
-        lock(&self.ownership).terminal
-    }
-    pub(crate) fn set_terminal_allowed(&self, allowed: bool) -> anyhow::Result<()> {
-        {
-            let mut state = lock(&self.ownership);
-            anyhow::ensure!(state.active, "账号会话已结束");
-            if state.terminal != allowed {
-                state.terminal = allowed;
-                // The local-session grant hangs off this one. It does not
-                // come back by itself when the terminal is turned on again:
-                // that asks for its own confirmation.
-                if !allowed {
-                    state.terminal_local = false;
-                }
-                state.settings_revision = state.settings_revision.wrapping_add(1);
-                state.dirty = true;
-                state.status.saving = true;
-                state.status.settings_error = None;
-            }
-        }
-        // Turning the terminal off ends the shells it granted, connected or
-        // not; the live terminal connection closes on its next pump tick.
-        if !allowed {
-            super::terminal::end_login(&self.account);
-        }
-        Ok(())
-    }
-    /// Whether a controller may also see and attach to the shells the local
-    /// user opened on this machine (the sessions page, `OpenUUYC terminal`).
-    ///
-    /// A second switch under the terminal, off by default: the terminal
-    /// grant lets the controller run commands, this one lets it watch and
-    /// type into a terminal the local user is working in. Only effective
-    /// while the terminal itself is allowed.
-    pub(crate) fn terminal_local_allowed(&self) -> bool {
-        let state = lock(&self.ownership);
-        state.terminal && state.terminal_local
-    }
-    pub(crate) fn set_terminal_local_allowed(&self, allowed: bool) -> anyhow::Result<()> {
-        let mut state = lock(&self.ownership);
-        anyhow::ensure!(state.active, "账号会话已结束");
-        // Cannot be on without the terminal it extends.
-        let allowed = allowed && state.terminal;
-        if state.terminal_local != allowed {
-            state.terminal_local = allowed;
-            state.settings_revision = state.settings_revision.wrapping_add(1);
-            state.dirty = true;
-            state.status.saving = true;
-            state.status.settings_error = None;
-        }
-        // Turning it off leaves the local shells running (they are the local
-        // user's); every terminal connection lets go of them on its next
-        // pump tick (`terminal::bind`).
-        Ok(())
-    }
     pub(crate) fn set_port_mapping_allowed(&self, allowed: bool) -> anyhow::Result<()> {
         let mut state = lock(&self.ownership);
         anyhow::ensure!(state.active, "账号会话已结束");
@@ -786,6 +764,48 @@ impl Handle {
             state.port_mapping = allowed;
             state.port_revision = state.port_revision.wrapping_add(1);
             self.port_changed.send_replace(state.port_revision);
+            state.settings_revision = state.settings_revision.wrapping_add(1);
+            state.dirty = true;
+            state.status.saving = true;
+            state.status.settings_error = None;
+        }
+        Ok(())
+    }
+    pub(crate) fn terminal_allowed(&self) -> bool {
+        lock(&self.ownership).remote_terminal
+    }
+    pub(crate) fn set_terminal_allowed(&self, allowed: bool) -> anyhow::Result<()> {
+        let mut state = lock(&self.ownership);
+        anyhow::ensure!(
+            state.active && (!allowed || !self.guest),
+            "当前账号不可启用远程终端"
+        );
+        if state.remote_terminal != allowed {
+            state.remote_terminal = allowed;
+            if !allowed { state.terminal_local = false; }
+            state.terminal_revision = state.terminal_revision.wrapping_add(1);
+            self.terminal_changed.send_replace(state.terminal_revision);
+            state.settings_revision = state.settings_revision.wrapping_add(1);
+            state.dirty = true;
+            state.status.saving = true;
+            state.status.settings_error = None;
+        }
+        drop(state);
+        if !allowed {
+            super::terminal::end_login(&self.account);
+        }
+        Ok(())
+    }
+    pub(crate) fn terminal_local_allowed(&self) -> bool {
+        let state = lock(&self.ownership);
+        state.remote_terminal && state.terminal_local
+    }
+    pub(crate) fn set_terminal_local_allowed(&self, allowed: bool) -> anyhow::Result<()> {
+        let mut state = lock(&self.ownership);
+        anyhow::ensure!(state.active && (!allowed || !self.guest), "当前账号不可启用本机终端接入");
+        let allowed = allowed && state.remote_terminal;
+        if state.terminal_local != allowed {
+            state.terminal_local = allowed;
             state.settings_revision = state.settings_revision.wrapping_add(1);
             state.dirty = true;
             state.status.saving = true;
@@ -940,7 +960,6 @@ impl Handle {
     pub(crate) fn set_allowed(&self, allowed: bool) {
         if !allowed {
             // A shell is remote control too; it does not outlive the switch.
-            super::terminal::end_login(&self.account);
             self.power.invalidate();
             if !crate::platform::host_service::resident::managed() {
                 if let Err(error) = super::update_resume::clear(&self.scope) {
@@ -998,7 +1017,7 @@ impl Handle {
                 clipboard,
                 file_transfer,
                 port_mapping,
-                terminal,
+                remote_terminal,
                 remote_power,
                 wol,
                 terminal_local,
@@ -1023,7 +1042,7 @@ impl Handle {
                     state.clipboard,
                     state.file_transfer,
                     state.port_mapping,
-                    state.terminal,
+                    state.remote_terminal,
                     state.remote_power,
                     state.wol,
                     state.terminal_local,
@@ -1047,7 +1066,7 @@ impl Handle {
                         clipboard,
                         file_transfer,
                         port_mapping,
-                        terminal,
+                        remote_terminal,
                         terminal_local,
                         remote_power,
                         wol,
@@ -1072,7 +1091,7 @@ impl Handle {
                         clipboard,
                         file_transfer,
                         port_mapping,
-                        terminal,
+                        remote_terminal,
                         remote_power,
                         wol,
                         terminal_local,
@@ -1133,7 +1152,6 @@ impl Handle {
         // Every way a login generation ends (sign-out, another account,
         // unbinding, an expired credential) comes through here; its shells
         // end with it rather than outliving the login that opened them.
-        super::terminal::end_login(&self.account);
         if clear_update {
             if let Err(error) = super::update_resume::clear(&self.scope) {
                 tracing::warn!(%error, "retired update media handoff cleanup failed");
@@ -1166,10 +1184,20 @@ impl Handle {
         let managed = crate::platform::host_service::resident::managed();
         let disconnected = disconnect_session(&mut lock(&self.ownership), session, managed);
         // The local user sent the controller away; its shells go with it.
-        if disconnected {
-            super::terminal::end_login(&self.account);
-        }
+        if disconnected {}
         disconnected
+    }
+    pub(crate) fn disable_privacy_and_lock(&self) -> bool {
+        if crate::platform::host_service::resident::managed() {
+            return crate::platform::host_service::resident::call(
+                crate::platform::host_service::resident::Request::DisablePrivacyAndLock {
+                    account: self.account.clone(),
+                },
+            )
+            .is_ok();
+        }
+        let cb = lock(&self.ownership).privacy_emergency.clone();
+        cb.is_some_and(|cb| cb())
     }
     pub(crate) fn requested(&self) -> bool {
         let state = lock(&self.ownership);
@@ -1307,9 +1335,6 @@ impl Lease {
     }
     /// The account this lease acts for. Terminal sessions are scoped to it so
     /// a second account controlling the same machine cannot reach them.
-    pub(crate) fn account(&self) -> &str {
-        &self.handle.account
-    }
     pub(crate) fn begin_stream(&self, track: usize) -> anyhow::Result<Self> {
         let mut state = lock(&self.handle.ownership);
         anyhow::ensure!(self.current(&state), "本次被控许可已失效");
@@ -1460,8 +1485,31 @@ impl Lease {
     pub(crate) fn clipboard_settings(&self) -> super::clipboard::Settings {
         self.handle.clipboard_settings()
     }
+    /// Active sensitive-window protection policy for the current session.
+    /// Always applies to Remote Assistance when active; applies to ordinary
+    /// non-assistance sessions only when `apply_to_all_sessions` is enabled.
+    pub(crate) fn window_protection(&self) -> Option<super::assist::WindowProtection> {
+        if !self.requested() {
+            return None;
+        }
+        let policy = self.handle.assistance.window_protection();
+        policy.applies_to(self.is_assistance()).then_some(policy)
+    }
     pub(crate) fn port_changes(&self) -> watch::Receiver<u64> {
         self.handle.port_changed.subscribe()
+    }
+    pub(crate) fn terminal_changes(&self) -> watch::Receiver<u64> {
+        self.handle.terminal_changed.subscribe()
+    }
+    pub(crate) fn account(&self) -> &str {
+        &self.handle.account
+    }
+    pub(crate) fn terminal_access(&self) -> bool {
+        let state = lock(&self.handle.ownership);
+        self.current(&state)
+            && self.assistance.is_none()
+            && !self.handle.guest
+            && state.remote_terminal
     }
     pub(crate) fn port_policy(&self) -> (bool, u64) {
         let state = lock(&self.handle.ownership);
@@ -1478,7 +1526,7 @@ impl Lease {
         self.current(&state)
             && self.assistance.is_none()
             && !self.handle.guest
-            && (state.terminal || super::quick_apps::launch_allowed())
+            && (state.remote_terminal || super::quick_apps::launch_allowed())
     }
     /// Read-only installed-app inventory for the currently authorized owner.
     /// Launching still requires the separate terminal grant.
@@ -1493,7 +1541,7 @@ impl Lease {
     /// other privileged grants.
     pub(crate) fn terminal_allowed(&self) -> bool {
         let state = lock(&self.handle.ownership);
-        self.current(&state) && self.assistance.is_none() && !self.handle.guest && state.terminal
+        self.current(&state) && self.assistance.is_none() && !self.handle.guest && state.remote_terminal
     }
     /// Whether this lease may also reach the shells opened on this machine;
     /// see [`Handle::terminal_local_allowed`].
@@ -1502,7 +1550,7 @@ impl Lease {
         self.current(&state)
             && self.assistance.is_none()
             && !self.handle.guest
-            && state.terminal
+            && state.remote_terminal
             && state.terminal_local
     }
     /// Records whether this terminal connection is attached to a shell opened
@@ -1519,9 +1567,24 @@ impl Lease {
     }
     pub(crate) fn diagnostic_input(&self) -> crate::diagnostics::bundle::Input {
         let status = self.handle.status();
+        let mut private_values = vec![self.handle.scope.clone()];
+        if !self.handle.account.is_empty() && self.handle.account != "guest" {
+            private_values.push(self.handle.account.clone());
+        }
+        if !self.handle.device.is_empty() {
+            private_values.push(self.handle.device.clone());
+        }
+        if let Some(connection) = &status.connection {
+            if !connection.device_id.is_empty() {
+                private_values.push(connection.device_id.clone());
+            }
+            if !connection.client_id.is_empty() {
+                private_values.push(connection.client_id.clone());
+            }
+        }
         crate::diagnostics::bundle::Input {
             summary: serde_json::json!({"host": status, "source": "remote_host"}),
-            private_values: vec![self.handle.scope.clone()],
+            private_values,
         }
     }
     pub(crate) fn file_access(&self) -> bool {
@@ -1594,6 +1657,21 @@ impl Lease {
             }
             state.status.input_backend = backend.map(str::to_owned);
             state.status.input_error = error;
+        });
+    }
+    pub(crate) fn privacy_mode(&self, mode: i32) {
+        self.modify(|state| {
+            state.status.privacy_mode = mode;
+        });
+    }
+    pub(crate) fn direct_display_status(&self, status: DirectDisplayStatus) {
+        self.modify(|state| {
+            state.status.direct_display = status;
+        });
+    }
+    pub(crate) fn set_privacy_emergency(&self, cb: Arc<dyn Fn() -> bool + Send + Sync>) {
+        self.modify(|state| {
+            state.privacy_emergency = Some(cb);
         });
     }
     pub(crate) fn recovery_failed(&self, error: impl Into<String>) {

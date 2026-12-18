@@ -99,6 +99,23 @@ enum Commands {
         /// 禁止请求提权，权限不足时返回 740（用于无人值守脚本）
         #[arg(long, requires = "silent")]
         no_elevate: bool,
+        /// 更新完成后自动重新打开控制中心界面
+        #[arg(long, hide = true, requires = "silent")]
+        relaunch_gui: bool,
+    },
+    #[cfg(windows)]
+    #[command(hide = true)]
+    ApplyServiceUpdate {
+        #[arg(long)]
+        owner: String,
+        #[arg(long)]
+        stage: String,
+        #[arg(long)]
+        wait_pid: Option<u32>,
+        #[arg(long)]
+        resume: bool,
+        #[arg(long)]
+        relaunch_session: Option<u32>,
     },
     #[cfg(windows)]
     #[command(hide = true)]
@@ -134,6 +151,9 @@ enum Commands {
         #[arg(long)]
         parent: u32,
     },
+    #[cfg(windows)]
+    #[command(hide = true)]
+    TerminalDaemon,
     #[cfg(windows)]
     #[command(hide = true)]
     Component {
@@ -206,6 +226,20 @@ enum Commands {
         via_gui: bool,
     },
     #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    PrivacyRecovery,
+    #[command(hide = true)]
+    ProbeEncoders {
+        #[arg(long)]
+        adapter: u64,
+        #[arg(long)]
+        vendor: u32,
+        #[arg(long)]
+        gpu_compatibility: bool,
+        #[arg(long)]
+        software: bool,
+    },
+    #[cfg(target_os = "linux")]
     /// PICO VR 头显支持（WiVRn + WayVR 桌面模式）
     PicoVr {
         #[command(subcommand)]
@@ -225,6 +259,8 @@ enum Commands {
     Gui {
         #[arg(long)]
         background: bool,
+        #[arg(long, hide = true)]
+        service_launched: bool,
         /// 初始码流帧率：auto、144、90、60 或 30
         #[arg(long)]
         fps: Option<media::FrameRateChoice>,
@@ -345,7 +381,19 @@ fn log_panics() {
     }));
 }
 
+fn harden_dll_search_path() {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::LibraryLoader::{
+            LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
+        };
+        unsafe {
+            let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+        }
+    }
+}
 fn main() -> Result<()> {
+    harden_dll_search_path();
     openuuyc::application::bootstrap::initialize()?;
     let parsed = parse_cli();
 
@@ -363,6 +411,7 @@ fn main() -> Result<()> {
     let link = cli.link.clone();
     let command = cli.command.unwrap_or(Commands::Gui {
         background: false,
+        service_launched: false,
         fps: None,
         codec: None,
         hardware_decode: None,
@@ -395,6 +444,24 @@ fn main() -> Result<()> {
     if let Commands::Notification { uri } = &command {
         return app::notification_activation(uri);
     }
+    #[cfg(target_os = "linux")]
+    if matches!(&command, Commands::PrivacyRecovery) {
+        return openuuyc::application::privacy_recovery();
+    }
+    if let Commands::ProbeEncoders {
+        adapter,
+        vendor,
+        gpu_compatibility,
+        software,
+    } = &command
+    {
+        return openuuyc::application::probe_encoders(
+            *adapter,
+            *vendor,
+            *gpu_compatibility,
+            *software,
+        );
+    }
     if matches!(command, Commands::Gui { .. }) && openuuyc::application::route_installed_gui()? {
         openuuyc::application::bootstrap::handoff();
         return Ok(());
@@ -412,9 +479,18 @@ fn main() -> Result<()> {
             (None, _) => app::instance::Activation::Show,
         };
         match app::instance::acquire(activation)? {
-            Some(instance) => Some(instance),
-            None => {
+            app::instance::Acquired::Primary(instance) => Some(instance),
+            app::instance::Acquired::Existing => {
                 openuuyc::application::bootstrap::handoff();
+                return Ok(());
+            }
+            app::instance::Acquired::ElevatedPresent => {
+                openuuyc::application::bootstrap::handoff();
+                if matches!(activation, app::instance::Activation::Quiet) {
+                    let _logging =
+                        logging::init(cli.log_level.as_deref(), cli.log_file.as_deref())?;
+                    app::instance::run_elevated_companion_user_backend();
+                }
                 return Ok(());
             }
         }
@@ -445,11 +521,16 @@ fn main() -> Result<()> {
     log_panics();
 
     #[cfg(windows)]
-    if let Commands::Update { silent, no_elevate } = command {
+    if let Commands::Update {
+        silent,
+        no_elevate,
+        relaunch_gui,
+    } = command
+    {
         if !silent {
-            return openuuyc::application::update_application(false, false).map(|_| ());
+            return openuuyc::application::update_application(false, false, false).map(|_| ());
         }
-        let result = openuuyc::application::update_application(silent, no_elevate);
+        let result = openuuyc::application::update_application(silent, no_elevate, relaunch_gui);
         let code = match result {
             Ok(false) => {
                 println!("更新完成");
@@ -462,6 +543,34 @@ fn main() -> Result<()> {
             Err(error) => {
                 tracing::error!(error=%format!("{error:#}"), "application update failed");
                 eprintln!("更新失败：{error:#}");
+                openuuyc::application::update_error_code(&error)
+            }
+        };
+        drop(_logging);
+        std::process::exit(code);
+    }
+
+    #[cfg(windows)]
+    if let Commands::ApplyServiceUpdate {
+        owner,
+        stage,
+        wait_pid,
+        resume,
+        relaunch_session,
+    } = command
+    {
+        let result = openuuyc::application::apply_service_update(
+            owner,
+            stage,
+            wait_pid,
+            resume,
+            relaunch_session,
+        );
+        let code = match result {
+            Ok(false) => 0,
+            Ok(true) => 3010,
+            Err(error) => {
+                tracing::error!(error=%format!("{error:#}"), "service auto-update failed");
                 openuuyc::application::update_error_code(&error)
             }
         };
@@ -512,6 +621,8 @@ fn main() -> Result<()> {
         #[cfg(windows)]
         Commands::Update { .. } => unreachable!(),
         #[cfg(windows)]
+        Commands::ApplyServiceUpdate { .. } => unreachable!(),
+        #[cfg(windows)]
         Commands::Uninstall { parent } => openuuyc::application::uninstall_application(parent),
         #[cfg(windows)]
         Commands::Component { .. } => unreachable!(),
@@ -525,6 +636,8 @@ fn main() -> Result<()> {
         Commands::CaptureAgent { pipe, parent } => {
             openuuyc::application::capture_agent(&pipe, parent)
         }
+        #[cfg(windows)]
+        Commands::TerminalDaemon => openuuyc::application::terminal_daemon(),
         #[cfg(target_os = "linux")]
         Commands::Install { uninstall } => {
             let installed = openuuyc::application::install_to_system(uninstall)?;
@@ -540,6 +653,11 @@ fn main() -> Result<()> {
             openuuyc::application::unattended(unattended_role(&command).expect("unattended role"))
         }
         Commands::DisplayRecovery { token } => openuuyc::application::display_recovery(&token),
+        #[cfg(target_os = "linux")]
+        Commands::PrivacyRecovery => openuuyc::application::privacy_recovery(),
+        Commands::ProbeEncoders { .. } => {
+            unreachable!("encoder probe worker is handled before application startup")
+        }
         Commands::RemoteTerminal { device, list, attach, handle, pick } => {
             tokio::runtime::Runtime::new()?.block_on(
                 controller::terminal::run_saved(device, list, attach, handle, pick)
@@ -651,6 +769,7 @@ fn main() -> Result<()> {
         Commands::PluginHost { manifest } => openuuyc::plugins::host(&manifest),
         Commands::Gui {
             background,
+            service_launched,
             fps,
             codec,
             hardware_decode,
@@ -678,6 +797,7 @@ fn main() -> Result<()> {
             }
             app::run(app::GuiOptions {
                 background,
+                resume_resident: !service_launched,
                 media: options,
                 startup_warning,
                 link,
@@ -737,7 +857,7 @@ fn main() -> Result<()> {
     }
     #[cfg(windows)]
     if result.is_ok() && openuuyc::application::take_installed_handoff() {
-        openuuyc::application::launch_installed(std::env::args_os().skip(1))?;
+        openuuyc::application::launch_installed([std::ffi::OsString::from("gui")])?;
     }
     result
 }
@@ -748,16 +868,19 @@ fn internal_role(command: &Commands) -> bool {
     match command {
         Commands::PluginHost { .. }
         | Commands::PluginVideoHost
-        | Commands::DisplayRecovery { .. } => true,
+        | Commands::DisplayRecovery { .. }
+        | Commands::ProbeEncoders { .. } => true,
         #[cfg(target_os = "linux")]
-        Commands::Service { .. } | Commands::GreeterGrant => true,
+        Commands::Service { .. } | Commands::GreeterGrant | Commands::PrivacyRecovery => true,
         #[cfg(windows)]
         Commands::Notification { .. }
         | Commands::Component { .. }
+        | Commands::ApplyServiceUpdate { .. }
         | Commands::Service
         | Commands::HostResident { .. }
         | Commands::InputAgent { .. }
-        | Commands::CaptureAgent { .. } => true,
+        | Commands::CaptureAgent { .. }
+        | Commands::TerminalDaemon => true,
         _ => false,
     }
 }
@@ -790,7 +913,16 @@ fn parse_cli() -> std::result::Result<Cli, clap::Error> {
                 error
             }
         })?;
-    Cli::from_arg_matches(&matches)
+    let cli = Cli::from_arg_matches(&matches)?;
+    if let Some(link) = cli.link.as_deref()
+        && !link.to_ascii_lowercase().starts_with("uuremote:")
+    {
+        return Err(clap::Error::raw(
+            clap::error::ErrorKind::InvalidSubcommand,
+            format!("未知命令或无效协助链接：{link}\n使用 `OpenUUYC --help` 查看可用命令\n"),
+        ));
+    }
+    Ok(cli)
 }
 
 fn attach_parent_console() {

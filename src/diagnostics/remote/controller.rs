@@ -29,6 +29,7 @@ struct State {
     generation: u64,
     view: Snapshot,
     commands: Option<mpsc::Sender<()>>,
+    incoming: Option<mpsc::Sender<Packet>>,
     stop: CancellationToken,
     job: CancellationToken,
 }
@@ -69,7 +70,29 @@ impl Controller {
         lock(&self.0).job.cancel();
     }
     pub fn close(&self) {
-        lock(&self.0).stop.cancel();
+        let mut s = lock(&self.0);
+        s.incoming = None;
+        s.stop.cancel();
+    }
+    pub fn receive(&self, data: &[u8]) {
+        if !is_packet(data) {
+            return;
+        }
+        let (tx, stop) = {
+            let s = lock(&self.0);
+            (s.incoming.clone(), s.stop.clone())
+        };
+        let Some(tx) = tx else {
+            return;
+        };
+        match decode(data) {
+            Ok(packet) => {
+                if tx.try_send(packet).is_err() {
+                    stop.cancel();
+                }
+            }
+            Err(_) => stop.cancel(),
+        }
     }
     fn update(&self, generation: u64, f: impl FnOnce(&mut Snapshot)) {
         let mut s = lock(&self.0);
@@ -85,11 +108,7 @@ impl Controller {
     /// decoder must forward terminal frames instead of dropping them as
     /// "unrelated" packets — otherwise OPEN/LIST replies never reach the
     /// terminal and every remote terminal request times out.
-    pub fn bind(
-        &self,
-        channel: &Arc<RTCDataChannel>,
-        terminal: tokio::sync::broadcast::Sender<Vec<u8>>,
-    ) {
+    pub fn bind(&self, channel: &Arc<RTCDataChannel>) {
         let stop = CancellationToken::new();
         let (tx, mut rx) = mpsc::channel(8);
         let (commands, mut requests) = mpsc::channel(1);
@@ -99,36 +118,10 @@ impl Controller {
             s.generation = s.generation.wrapping_add(1);
             s.view = Snapshot::default();
             s.commands = Some(commands);
+            s.incoming = Some(tx);
             s.stop = stop.clone();
             s.generation
         };
-        let input_stop = stop.clone();
-        let terminal_frames = terminal;
-        channel.on_message(Box::new(move |message| {
-            // The terminal owns every TERM frame on this shared channel. Never
-            // log or decode its payload here: it carries keystrokes and shell
-            // output.
-            match route_frame(&message.data) {
-                Routed::Terminal(frame) => {
-                    let _ = terminal_frames.send(frame.to_vec());
-                }
-                Routed::Diagnostics(_) => match decode(&message.data) {
-                    Ok(packet) => {
-                        if tx.try_send(packet).is_err() {
-                            input_stop.cancel()
-                        }
-                    }
-                    Err(_) => input_stop.cancel(),
-                },
-                Routed::Ignore => {}
-            }
-            Box::pin(async {})
-        }));
-        let closing = stop.clone();
-        channel.on_close(Box::new(move || {
-            closing.cancel();
-            Box::pin(async {})
-        }));
         let weak = Arc::downgrade(channel);
         let owner = self.clone();
         tokio::spawn(async move {

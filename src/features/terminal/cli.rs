@@ -3,7 +3,7 @@
 //! 有 GUI 在跑时经本机控制通道复用它的终端连接；没有 GUI 时自己起一个
 //! 私有服务。两种情况下本地窗口都只面对同样的 5 字节帧协议。
 
-use super::protocol::SessionInfo;
+use super::legacy_protocol::SessionInfo;
 use super::{relay, service, tty};
 use crate::account::client::AuthenticatedClient;
 use anyhow::{Context, Result, bail, ensure};

@@ -72,7 +72,7 @@ pub(super) fn screen(driver: &Driver) -> Result<Option<capture::Screen>> {
     let Some(output) = driver.fallback()? else {
         return Ok(None);
     };
-    let targets = Topology::query(true)?.metadata()?;
+    let targets = Topology::query_active_or_empty()?.metadata()?;
     let Some(target) = target(output, &targets) else {
         return Ok(None);
     };
@@ -97,7 +97,7 @@ pub(super) fn ensure(
     verify_frame: bool,
 ) -> Result<Option<capture::Screen>> {
     let existing = driver.fallback()?;
-    let targets = Topology::query(true)?.metadata()?;
+    let targets = Topology::query_active_or_empty()?.metadata()?;
     if targets
         .iter()
         .any(|t| replacement(t, existing) && !ignore.contains(&t.identity))
@@ -135,16 +135,21 @@ pub(super) fn ensure(
     let output = driver.add_fallback(record.width, record.height, record.hz)?;
     let deadline = Instant::now() + Duration::from_secs(5);
     let identity = loop {
-        let targets = Topology::query(false)?.metadata()?;
-        if let Some(target) = target(output, &targets) {
-            break target.identity.clone();
+        match Topology::query(false).and_then(|t| t.metadata()) {
+            Ok(targets) => {
+                if let Some(target) = target(output, &targets) {
+                    break target.identity.clone();
+                }
+            }
+            Err(error) if display::topology::is_gen_failure(&error) => {}
+            Err(error) => return Err(error),
         }
         ensure!(Instant::now() < deadline, "常驻虚拟屏创建后未出现");
         std::thread::sleep(Duration::from_millis(25));
     };
     // Re-read after arrival: keep newly connected physical monitors and do not
     // re-activate an official screen that its owner already reclaimed.
-    let mut layout = Topology::query(true)?.snapshot()?;
+    let mut layout = Topology::query_active_or_empty()?.snapshot()?;
     if !layout.targets.iter().any(|t| t.identity == identity) {
         let left = layout
             .targets
@@ -183,7 +188,11 @@ pub(super) fn ensure(
     let mut desktop = capture::Desktop::open_selected(&selected)?;
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
-        if desktop.next(20, 2, false, false, (1280, 720))?.is_some() && desktop.available {
+        if desktop
+            .next(20, 2, false, false, (1280, 720), None)?
+            .is_some()
+            && desktop.available
+        {
             tracing::info!(screen=%identity,backend=desktop.backend_name(), "persistent headless display ready");
             return Ok(Some(selected));
         }
@@ -202,7 +211,7 @@ pub(super) fn retire(driver: &Driver, replacement_identity: Option<&str>) -> Res
         clear_record()?;
         return Ok(true);
     };
-    let targets = Topology::query(true)?.metadata()?;
+    let targets = Topology::query_active_or_empty()?.metadata()?;
     if !targets.iter().any(|t| {
         replacement(t, Some(output)) && replacement_identity.is_none_or(|id| id == t.identity)
     }) {
@@ -257,7 +266,7 @@ impl Maintainer {
             self.returning = None;
             return Ok(());
         }
-        let targets = Topology::query(true)?.metadata()?;
+        let targets = Topology::query_active_or_empty()?.metadata()?;
         let other = targets.iter().find(|t| replacement(t, own));
         if let Some(other) = other {
             let now = Instant::now();
@@ -502,7 +511,11 @@ fn verify_frame(screen: &capture::Screen) -> Result<()> {
     let mut desktop = capture::Desktop::open_selected(screen)?;
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
-        if desktop.next(20, 2, false, false, (1280, 720))?.is_some() && desktop.available {
+        if desktop
+            .next(20, 2, false, false, (1280, 720), None)?
+            .is_some()
+            && desktop.available
+        {
             tracing::info!(
                 screen = ?screen.identity,
                 backend = desktop.backend_name(),

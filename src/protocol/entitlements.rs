@@ -111,6 +111,21 @@ impl Schedule {
         }
         Self { features }
     }
+    pub fn unrestricted() -> Self {
+        let mut features = BTreeMap::new();
+        features.insert(
+            "screen_quality".into(),
+            Feature {
+                periods: vec![Period {
+                    start_time: None,
+                    end_time: None,
+                    grant_type: 0,
+                    limit: serde_json::json!({"quality": null}),
+                }],
+            },
+        );
+        Self { features }
+    }
     pub fn from_features(features: BTreeMap<String, Value>) -> Result<Self> {
         ensure!(
             !features.is_empty() && features.len() <= 512,

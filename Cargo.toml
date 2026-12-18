@@ -1,6 +1,6 @@
 [package]
 name = "openuuyc"
-version = "1.0.2-beta.12"
+version = "1.0.2-beta.20"
 edition = "2024"
 description = "Third-party Rust client for UU Remote protocol interoperability"
 license-file = "LICENSE"
@@ -72,6 +72,7 @@ systemd-units = [
 ]
 
 [dependencies]
+alacritty_terminal = { version = "0.26.0", default-features = false }
 anyhow = "1.0"
 async-trait = "0.1"
 bytemuck = { version = "1.25.2", features = ["derive", "min_const_generics"] }
@@ -116,6 +117,8 @@ tracing-appender = "0.2.4"
 tracing-subscriber = { version = "0.3.22", features = ["env-filter", "fmt"] }
 url = "2.5.8"
 uuid = { version = "1.25.0", features = ["v4", "v5"] }
+vt100 = "0.18.1"
+vt100-legacy = { package = "vt100", version = "0.16.2" }
 webrtc = { path = "vendor/webrtc" }
 webrtc-srtp = "0.17.2"
 yuv = "0.8.17"
@@ -131,8 +134,6 @@ regex = "1.13.1"
 # The host terminal keeps each session's screen as a terminal model rather
 # than a byte log, so a reattach replays what was on screen instead of
 # re-feeding raw output that may be cut mid-sequence. This is the upstream
-# crate the reference server's `vt100-psmux` fork is based on.
-vt100 = "0.16"
 
 [build-dependencies]
 cc = "1.2"
@@ -141,24 +142,34 @@ epaint_default_fonts = "=0.36.1"
 flate2 = "1.1.10"
 
 [target.'cfg(windows)'.dependencies]
-openuuyc-bootstrap = { path = "crates/bootstrap" }
+openuuyc-bootstrap = { path = "crates/bootstrap", features = ["extract", "signing"] }
 # Required by the generated code of #[windows::core::implement].
 windows-core = "0.62.2"
+windows-collections = "0.3.2"
 # The host role's Intel VPL and AMD AMF encoders beside NVENC.
 openuuyc-amf-sys = { path = "vendor/amf-sys" }
 openuuyc-vpl-sys = { path = "vendor/vpl-sys" }
 egui-directx11 = { path = "vendor/egui-directx11" }
 windows = { version = "0.62.2", default-features = false, features = [
+    "Devices_Display",
+    "Devices_Display_Core",
     "Foundation",
+    "Foundation_Collections",
+    "Foundation_Numerics",
+    "Graphics",
+    "Graphics_DirectX",
+    "Graphics_DirectX_Direct3D11",
     "Data_Xml_Dom",
     "UI_Notifications",
     "Win32_System_WinRT",
+    "Win32_System_WinRT_Display",
     "Win32_System_Variant",
     "Win32_Devices_Display",
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_System_IO",
     "Win32_Foundation",
     "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinSock",
@@ -205,6 +216,7 @@ windows = { version = "0.62.2", default-features = false, features = [
     "Win32_Security_Cryptography",
     "Win32_UI_Input_Ime",
     "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Accessibility",
@@ -246,7 +258,7 @@ wayland-protocols = { version = "0.32", default-features = false, features = ["c
 wayland-protocols-wlr = { version = "0.3", default-features = false, features = ["client"] }
 libc = "0.2"
 fuser = { version = "0.15", default-features = false }
-x11rb = { version = "0.13", features = ["composite", "dpms", "randr", "shm", "xfixes", "xtest"] }
+x11rb = { version = "0.13", features = ["composite", "dpms", "randr", "shm", "xfixes", "xinput", "xtest"] }
 # Notification-area icon (StatusNotifierItem), the counterpart of the Windows tray.
 # zbus must stay on async-io: its tokio feature is global, and makes the
 # blocking Secret Service calls of the keyring panic inside our runtime.

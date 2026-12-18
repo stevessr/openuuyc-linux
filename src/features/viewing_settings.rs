@@ -17,14 +17,6 @@ pub(crate) enum PerformancePanelMode {
     Compact,
     Detailed,
 }
-impl PerformancePanelMode {
-    pub(crate) fn next(self) -> Self {
-        match self {
-            Self::Compact => Self::Detailed,
-            Self::Detailed => Self::Compact,
-        }
-    }
-}
 
 /// Explicit user choices. Runtime readiness, held input and clipboard contents
 /// must never be serialized here or written back by session cleanup.
@@ -429,7 +421,8 @@ impl ViewingSettingsStore {
                         handle.set_persistence_error(error);
                     }
                 }
-                if cancelled.is_cancelled() || !changed {
+                if (cancelled.is_cancelled() || !changed) && !updates.has_changed().unwrap_or(false)
+                {
                     break;
                 }
             }

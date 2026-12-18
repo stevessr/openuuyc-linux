@@ -241,13 +241,30 @@ pub fn register(owner: u64, gates: Vec<Arc<Gate>>, controls: Vec<Arc<ControlGate
             allowed,
         },
     );
+    if !r.windows.values().any(|w| w.allowed) {
+        r.consumed.clear();
+    }
 }
 pub fn unregister(owner: u64) {
-    if let Some(r) = super::process::lock(registry()).windows.remove(&owner) {
-        for g in r.gates {
+    let mut r = super::process::lock(registry());
+    if let Some(reg) = r.windows.remove(&owner) {
+        for g in reg.gates {
             g.reset();
         }
+        if !r.windows.values().any(|w| w.allowed) {
+            r.consumed.clear();
+        }
     }
+}
+pub fn release_key(key: u16) {
+    let mut r = super::process::lock(registry());
+    r.held.remove(&key);
+    r.consumed.remove(&key);
+}
+pub fn clear_consumed() {
+    let mut r = super::process::lock(registry());
+    r.held.clear();
+    r.consumed.clear();
 }
 pub fn key_event(owner: u64, key: u16, down: bool) -> bool {
     let mut r = super::process::lock(registry());
@@ -275,11 +292,15 @@ pub fn key_event(owner: u64, key: u16, down: bool) -> bool {
             if gate.spec.mode == Mode::Hold && !matches {
                 gate.reset();
             }
-            if *registered_owner == owner && down && !was && binding.key == key && matches {
+            if *registered_owner == owner
+                && down
+                && !was
+                && binding.key == key
+                && matches
+                && reg.allowed
+            {
                 consume = true;
-                if reg.allowed {
-                    gate.press();
-                }
+                gate.press();
             }
         }
     }
@@ -355,10 +376,16 @@ pub fn label(binding: &Binding) -> String {
         13 => "Enter".into(),
         27 => "Esc".into(),
         32 => "Space".into(),
+        33 => "PageUp".into(),
+        34 => "PageDown".into(),
+        35 => "End".into(),
+        36 => "Home".into(),
         37 => "←".into(),
         38 => "↑".into(),
         39 => "→".into(),
         40 => "↓".into(),
+        45 => "Insert".into(),
+        46 => "Delete".into(),
         _ => format!("Key {}", binding.key),
     };
     words.push(key);

@@ -659,6 +659,7 @@ impl Desktop {
         cursor: bool,
         _hdr: bool,
         maximum: (u32, u32),
+        _mask_policy: Option<&crate::features::host::assist::WindowProtection>,
     ) -> Result<Option<Frame>> {
         if self.refreshed.elapsed() >= Duration::from_secs(1) {
             let current = refresh(&self.screen)?;
@@ -1218,7 +1219,10 @@ mod session_tests {
         let (mut frames, mut size) = (0, None);
         let (mut wait, mut copy) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
         while started.elapsed() < std::time::Duration::from_secs(4) {
-            if let Some(frame) = desktop.next(50, 4, false, false, (3840, 2160)).unwrap() {
+            if let Some(frame) = desktop
+                .next(50, 4, false, false, (3840, 2160), None)
+                .unwrap()
+            {
                 frames += 1;
                 size = Some((frame.width, frame.height));
                 if let super::Backend::Wlr(grab) = &desktop.backend {

@@ -111,6 +111,9 @@ impl Store {
                 "未完成的接收任务过多，请先清理旧任务"
             );
         }
+        // Validate resume invariants before writing to disk so an invalid record
+        // can never overwrite and poison the persisted state.
+        let entries = Self::temporary_entries(r)?;
         let temp = final_path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
         let result = (|| -> Result<()> {
             let mut f = OpenOptions::new()
@@ -127,9 +130,10 @@ impl Store {
             let _ = std::fs::remove_file(temp);
         }
         result?;
-        self.cache_temporary(r)
+        super::super::lock(&self.temporary).insert(r.remote_key.clone(), entries);
+        Ok(())
     }
-    fn cache_temporary(&self, r: &Record) -> Result<()> {
+    fn temporary_entries(r: &Record) -> Result<Vec<PathBuf>> {
         uuid::Uuid::parse_str(&r.key)?;
         ensure!(r.root.is_absolute(), "续传根目录无效");
         let mut entries = Vec::new();
@@ -138,6 +142,10 @@ impl Store {
             let relative = storage::safe_relative(&p.target)?;
             entries.push(storage::temp_path(&r.root, &relative, &r.key));
         }
+        Ok(entries)
+    }
+    fn cache_temporary(&self, r: &Record) -> Result<()> {
+        let entries = Self::temporary_entries(r)?;
         super::super::lock(&self.temporary).insert(r.remote_key.clone(), entries);
         Ok(())
     }
@@ -411,10 +419,15 @@ pub(super) fn operation(
                 })
             }
             Req::ClearSendTemp(v) => {
-                let _lock = Reservation::acquire(store.clone(), &store.directory)?;
+                let target = store.path(&v.task_unique_id)?;
+                let _lock = Reservation::acquire(store.clone(), &target)?;
                 ensure!(permitted(), "文件操作已撤销");
                 store.clear(&v.task_unique_id)?;
-                return Ok(None);
+                Res::OperationResult(FileOperationResult {
+                    file_error: 1,
+                    err_msg: String::new(),
+                    path: String::new(),
+                })
             }
             _ => anyhow::bail!("文件请求不属于管理操作"),
         }))

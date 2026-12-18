@@ -28,9 +28,12 @@ pub(crate) struct Entitlements {
 }
 
 impl Entitlements {
-    pub fn allows(&self, feature: &str, value: Option<serde_json::Value>) -> bool {
+    pub fn enforced(&self) -> bool {
         let now = self.server_time();
-        if self.checkpoint_at.is_none_or(|t| now < t) || now >= self.expired_at {
+        self.checkpoint_at.is_some_and(|t| now >= t) && now < self.expired_at
+    }
+    pub fn allows(&self, feature: &str, value: Option<serde_json::Value>) -> bool {
+        if !self.enforced() {
             return true;
         }
         self.snapshot.allows(feature, value)

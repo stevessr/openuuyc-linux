@@ -23,7 +23,6 @@ const CONFIRM: Contract = Contract {
 const CANCEL: Contract = Contract {
     retry: RetryPolicy::ConnectOnly,
     path: "/api/v2/room/share/cancel_remote_assist",
-    json_content_type: false,
     ..MODE
 };
 const REFETCH: Contract = Contract {
@@ -33,13 +32,14 @@ const REFETCH: Contract = Contract {
 };
 const SAVED: Contract = Contract {
     path: "/api/v1/device/share/saved",
-    json_content_type: true,
+    json_content_type: false,
     ..DEVICE_LIST
 };
 const FAVORITE: Contract = Contract {
     retry: RetryPolicy::ConnectOnly,
     path: "/api/v1/device/share/saved/favorites",
     method: Method::Post,
+    json_content_type: true,
     ..SAVED
 };
 const DELETE: Contract = Contract {

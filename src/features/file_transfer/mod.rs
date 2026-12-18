@@ -129,9 +129,15 @@ impl Transport {
         *lock(&self.capabilities) = (basic, speedy);
         self.changed.notify_waiters();
     }
+    pub(crate) fn compressed(&self) -> bool {
+        lock(&self.capabilities).0 >= 2
+    }
+    pub(crate) fn speedy(&self) -> bool {
+        lock(&self.capabilities).1 >= 2
+    }
     pub(crate) fn supported(&self) -> bool {
-        let (a, b) = *lock(&self.capabilities);
-        a >= 2 && b >= 2 && crate::platform::suspend::valid(self.power_epoch)
+        let (a, _b) = *lock(&self.capabilities);
+        a >= 1 && crate::platform::suspend::valid(self.power_epoch)
     }
     pub(crate) fn wake(&self) {
         self.changed.notify_waiters();

@@ -681,6 +681,13 @@ impl Engine {
         native::layout_bounds(crate::platform::display::compositor_layout()?.as_ref())
     }
 
+    pub fn set_window_protection(
+        &mut self,
+        _protection: Option<crate::features::host::assist::WindowProtection>,
+    ) {
+        // Sensitive window masking is currently Windows-only.
+    }
+
     pub fn synchronize(&mut self, geometry: Geometry) -> Result<()> {
         if geometry != self.geometry {
             self.release()?;

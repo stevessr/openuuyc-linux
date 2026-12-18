@@ -138,34 +138,39 @@ impl Model {
                 entry.points.extend_from_slice(&stroke.points);
                 self.dirty.insert(screen);
             }
-            PbDrawRequestKind::Clear(clear) => match clear.clear_type {
-                1 => {
-                    self.dirty.extend(self.strokes.keys().map(|(id, _)| *id));
-                    self.strokes.clear();
-                    self.dirty.extend(self.boards.keys().copied());
-                    self.boards.clear();
-                    self.transient.clear();
-                    self.animations.clear();
-                } // ALL is session-wide, even with an optional screen.
-                2 if clear.stroke_id != 0 => {
-                    self.dirty.extend(
-                        self.strokes
-                            .keys()
-                            .filter(|(screen, id)| {
-                                *id == clear.stroke_id
-                                    && clear.screen_id.is_none_or(|s| s == *screen)
-                            })
-                            .map(|(screen, _)| *screen),
-                    );
-                    self.strokes.retain(|(screen, id), _| {
-                        *id != clear.stroke_id || clear.screen_id.is_some_and(|s| s != *screen)
-                    });
-                    self.transient.retain(|key| self.strokes.contains_key(key));
-                    self.animations
-                        .retain(|key, _| self.transient.contains(key));
+            PbDrawRequestKind::Clear(clear) => {
+                if !self.enabled {
+                    return 4;
                 }
-                _ => return 4,
-            },
+                match clear.clear_type {
+                    1 => {
+                        self.dirty.extend(self.strokes.keys().map(|(id, _)| *id));
+                        self.strokes.clear();
+                        self.dirty.extend(self.boards.keys().copied());
+                        self.boards.clear();
+                        self.transient.clear();
+                        self.animations.clear();
+                    } // ALL is session-wide, even with an optional screen.
+                    2 if clear.stroke_id != 0 => {
+                        self.dirty.extend(
+                            self.strokes
+                                .keys()
+                                .filter(|(screen, id)| {
+                                    *id == clear.stroke_id
+                                        && clear.screen_id.is_none_or(|s| s == *screen)
+                                })
+                                .map(|(screen, _)| *screen),
+                        );
+                        self.strokes.retain(|(screen, id), _| {
+                            *id != clear.stroke_id || clear.screen_id.is_some_and(|s| s != *screen)
+                        });
+                        self.transient.retain(|key| self.strokes.contains_key(key));
+                        self.animations
+                            .retain(|key, _| self.transient.contains(key));
+                    }
+                    _ => return 4,
+                }
+            }
         }
         self.changed();
         0

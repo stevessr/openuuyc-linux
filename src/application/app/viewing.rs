@@ -77,14 +77,8 @@ impl Registry {
         self.active.iter().find(|s| s.matches_device(id))
     }
     pub fn waits_for_device(&self, id: &str) -> bool {
-        self.active.iter().any(|s| {
-            s.current_device()
-                .as_deref()
-                .is_none_or(|target| target == id)
-        }) || self
-            .opening
-            .keys()
-            .any(|key| key.device().is_none_or(|target| target == id))
+        self.active.iter().any(|s| s.matches_device(id))
+            || self.opening.keys().any(|key| key.device() == Some(id))
     }
     pub fn stop_device(&mut self, id: &str) {
         for (key, pending) in &mut self.opening {

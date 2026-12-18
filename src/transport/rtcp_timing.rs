@@ -98,6 +98,7 @@ struct StreamTiming {
     published_rtt_at: Option<Instant>,
     sender_report: Option<SenderClockSample>,
     receive_loss: Option<ReceiveLossReport>,
+    pending_iwq_rtp_timestamp: Option<(u32, Instant)>,
 }
 
 struct ReceivedRrtr {
@@ -143,6 +144,30 @@ impl RtcpTiming {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .selected_video = Some(ssrc);
+    }
+
+    pub(crate) fn record_iwq_timestamp(&self, media_ssrc: u32, rtp_timestamp: u32) {
+        if let Some(stream) = self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .streams
+            .get_mut(&media_ssrc)
+        {
+            stream.pending_iwq_rtp_timestamp = Some((rtp_timestamp, Instant::now()));
+        }
+    }
+
+    pub(crate) fn clear_iwq_timestamp(&self, media_ssrc: u32) {
+        if let Some(stream) = self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .streams
+            .get_mut(&media_ssrc)
+        {
+            stream.pending_iwq_rtp_timestamp = None;
+        }
     }
 
     pub(crate) fn rtt_for(&self, ssrc: u32) -> Option<Duration> {
@@ -363,17 +388,30 @@ impl RtcpTiming {
             };
             // A module report can also contain RTX blocks. Observe only the
             // primary SSRC's original-packet counters, before repair reinjection.
-            if let Some(report) = rr.reports.iter().find(|report| report.ssrc == module_ssrc) {
-                stream.receive_loss = Some(ReceiveLossReport {
-                    highest_sequence: report.last_sequence_number,
-                    lost_packets: report.total_lost,
-                    observed_at,
-                });
-            }
+            let has_media_report =
+                if let Some(report) = rr.reports.iter().find(|report| report.ssrc == module_ssrc) {
+                    stream.receive_loss = Some(ReceiveLossReport {
+                        highest_sequence: report.last_sequence_number,
+                        lost_packets: report.total_lost,
+                        observed_at,
+                    });
+                    true
+                } else {
+                    false
+                };
             if let Some(local_ssrc) = stream.local_ssrc {
                 rr.ssrc = local_ssrc;
             } else {
                 stream.local_ssrc = Some(rr.ssrc);
+            }
+            if has_media_report
+                && let Some((rtp_ts, recorded_at)) = stream.pending_iwq_rtp_timestamp.take()
+                && observed_at.saturating_duration_since(recorded_at) < Duration::from_millis(200)
+            {
+                let raw = crate::transport::rtc::encode_iwq_app_packet(rr.ssrc, rtp_ts);
+                packets.push(Box::new(webrtc::rtcp::raw_packet::RawPacket(
+                    bytes::Bytes::copy_from_slice(&raw),
+                )));
             }
             let mut blocks: Vec<RtcpPacket> = Vec::new();
             if stream.rrtr_enabled {
@@ -673,6 +711,7 @@ impl Interceptor for RtcpTiming {
                     published_rtt_at: None,
                     sender_report: None,
                     receive_loss: None,
+                    pending_iwq_rtp_timestamp: None,
                 });
             tracing::debug!(
                 media_ssrc = info.ssrc,

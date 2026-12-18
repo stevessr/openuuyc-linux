@@ -73,6 +73,8 @@ pub(crate) struct Engine {
     game_simulation: Option<bool>,
     route_diagnostics: u16,
     privileged: bool,
+    privacy_input_blocked: bool,
+    window_protection: Option<crate::features::host::assist::WindowProtection>,
 }
 impl Engine {
     pub fn new(
@@ -117,6 +119,8 @@ impl Engine {
             game_simulation: None,
             route_diagnostics: 0,
             privileged,
+            privacy_input_blocked: false,
+            window_protection: None,
         })
     }
     pub fn backend(&self) -> &'static str {
@@ -140,6 +144,39 @@ impl Engine {
         }
         self.observe_foreground();
         Ok(())
+    }
+    pub fn set_window_protection(
+        &mut self,
+        protection: Option<crate::features::host::assist::WindowProtection>,
+    ) {
+        self.window_protection = protection.filter(|p| p.active());
+    }
+    fn foreground_protected(&self) -> bool {
+        self.window_protection
+            .as_ref()
+            .is_some_and(crate::platform::windows::window_mask::is_foreground_protected)
+    }
+    fn cursor_on_protected(&self) -> bool {
+        let Some(policy) = self.window_protection.as_ref() else {
+            return false;
+        };
+        let mut point = windows::Win32::Foundation::POINT::default();
+        if unsafe { GetCursorPos(&mut point) }.is_err() {
+            return false;
+        }
+        crate::platform::windows::window_mask::is_point_protected(point.x, point.y, policy)
+    }
+    fn touch_on_protected(&self, points: &[super::wire::Point], rect: RECT) -> bool {
+        let Some(policy) = self.window_protection.as_ref() else {
+            return false;
+        };
+        let w = (rect.right - rect.left).max(1) as f64;
+        let h = (rect.bottom - rect.top).max(1) as f64;
+        points.iter().any(|p| {
+            let x = (rect.left as f64 + w * p.x).round() as i32;
+            let y = (rect.top as f64 + h * p.y).round() as i32;
+            crate::platform::windows::window_mask::is_point_protected(x, y, policy)
+        })
     }
     pub fn mouse_policy(&self) -> super::config::MousePolicy {
         self.mouse_policy.clone()
@@ -193,17 +230,34 @@ impl Engine {
     fn hid_allowed(&self) -> bool {
         // Input aimed back at its originating UI uses marked system events, so
         // it cannot be captured and retransmitted by the same viewer indefinitely.
+        // While privacy screen local physical input hooks are active, also route
+        // ordinary-desktop remote input through marked SendInput (`INPUT_MARKER`)
+        // so low-level hooks can unambiguously allow remote input and block local hardware.
         let mut foreground = 0;
         unsafe {
             GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut foreground));
         }
-        self.device.is_some() && foreground != self.origin
+        self.device.is_some()
+            && foreground != self.origin
+            && !crate::platform::windows::privacy_screen::local_input_blocked()
     }
     pub fn synchronize(&mut self, geometry: Geometry) -> Result<()> {
         if !crate::platform::suspend::valid(self.power_epoch) {
             self.release()?;
             anyhow::bail!("系统休眠使本次输入会话失效");
         }
+        let blocked = crate::platform::windows::privacy_screen::local_input_blocked();
+        if blocked && !self.privacy_input_blocked {
+            if self
+                .keys
+                .values()
+                .any(|k| !matches!(k.route, KeyRoute::System))
+                || self.mouse_route == Some(MouseRoute::Hid)
+            {
+                let _ = self.release();
+            }
+        }
+        self.privacy_input_blocked = blocked;
         if geometry != self.geometry {
             self.release()?;
             self.geometry = geometry;
@@ -508,6 +562,9 @@ impl Engine {
                 interruptible,
                 toggle,
             } => {
+                if down && self.foreground_protected() {
+                    return Ok(());
+                }
                 if down && key == 0x4c && [0x5b, 0x5c].iter().any(|k| self.keys.contains_key(k)) {
                     self.release()?;
                     ensure!(permitted(), "被控输入许可已撤销");
@@ -539,8 +596,16 @@ impl Engine {
                     self.key(key, down)?;
                 }
             }
-            Event::Button { button, down } => self.button(button, down)?,
+            Event::Button { button, down } => {
+                if down && self.cursor_on_protected() {
+                    return Ok(());
+                }
+                self.button(button, down)?;
+            }
             Event::Click { button } => {
+                if self.cursor_on_protected() {
+                    return Ok(());
+                }
                 self.button(button, true)?;
                 self.button(button, false)?;
             }
@@ -588,6 +653,9 @@ impl Engine {
                 }
             }
             Event::Wheel { x, y } => {
+                if self.cursor_on_protected() {
+                    return Ok(());
+                }
                 let (horizontal, delta) = if x.unsigned_abs() > y.unsigned_abs() {
                     (true, x)
                 } else {
@@ -622,8 +690,16 @@ impl Engine {
                     }
                 }
             }
-            Event::Text(text) => system::text(&text, &permitted)?,
+            Event::Text(text) => {
+                if self.foreground_protected() {
+                    return Ok(());
+                }
+                system::text(&text, &permitted)?;
+            }
             Event::Combination { down, keys } => {
+                if down && (self.foreground_protected() || self.cursor_on_protected()) {
+                    return Ok(());
+                }
                 for item in keys {
                     ensure!(permitted(), "组合输入已取消");
                     match item {
@@ -633,8 +709,12 @@ impl Engine {
                 }
             }
             Event::Touch { kind, points } => {
-                let r = self.geometry.screen(None)?.rect()?;
-                self.touch.update(kind, &points, native_rect(r))?;
+                let r = native_rect(self.geometry.screen(None)?.rect()?);
+                if self.touch_on_protected(&points, r) {
+                    let _ = self.touch.cancel();
+                    return Ok(());
+                }
+                self.touch.update(kind, &points, r)?;
             }
             Event::Pen(state) => {
                 let r = self.geometry.screen(None)?.rect()?;

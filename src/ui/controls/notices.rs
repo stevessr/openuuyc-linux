@@ -78,12 +78,14 @@ fn publish(
     };
     ctx.data_mut(|d| {
         let state = d.get_temp_mut_or_default::<State>(state_id());
+        state.results.remove(&source);
         if let Some(existing) = state.pending.iter_mut().find(|n| n.source == source) {
             existing.message = message;
             existing.title = title.into();
             existing.icon = icon;
             existing.action = action.map(str::to_owned);
             existing.report = report;
+            existing.parent = parent;
         } else {
             state.pending.push_back(Notice {
                 source,
@@ -118,6 +120,27 @@ pub(crate) fn observe_notice(
     );
 }
 
+pub(crate) fn observe_notice_dismissed(
+    ctx: &Context,
+    source: impl egui::AsId,
+    title: &str,
+    icon: DialogIcon,
+    message: Option<&str>,
+) -> bool {
+    let source = Id::new(source);
+    let dismissed = ctx.data_mut(|d| {
+        d.get_temp_mut_or_default::<State>(state_id())
+            .results
+            .remove(&source)
+            .is_some()
+    });
+    if dismissed {
+        return true;
+    }
+    observe(ctx, source, title, icon, message, None, true, false);
+    false
+}
+
 /// Return a choice on a following frame. true is the named action; false is
 /// dismiss/escape. The business owner retains the action and its permission checks.
 pub(crate) fn observe_notice_action(
@@ -129,12 +152,15 @@ pub(crate) fn observe_notice_action(
     action: &str,
 ) -> Option<bool> {
     let source = Id::new(source);
-    observe(ctx, source, title, icon, message, Some(action), true, false);
-    ctx.data_mut(|d| {
+    if let Some(choice) = ctx.data_mut(|d| {
         d.get_temp_mut_or_default::<State>(state_id())
             .results
             .remove(&source)
-    })
+    }) {
+        return Some(choice);
+    }
+    observe(ctx, source, title, icon, message, Some(action), true, false);
+    None
 }
 
 fn observe(

@@ -6,7 +6,7 @@
 //! 上留下一个“有人正在控制”的会话。
 
 use super::client::Connection;
-use super::protocol::{Frame, FrameType, SessionInfo};
+use super::legacy_protocol::{Frame, FrameType, SessionInfo};
 use crate::account::api::DeviceInfo;
 use crate::account::client::AuthenticatedClient;
 use anyhow::{Context, Result, bail, ensure};

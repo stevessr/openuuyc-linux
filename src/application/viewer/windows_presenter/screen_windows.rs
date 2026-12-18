@@ -19,17 +19,43 @@ pub(super) struct ScreenTabBar {
     pub tabs: Vec<(i32, String)>,
     selected: i32,
     pending: Option<i32>,
-    error: Option<String>,
+    pub(super) error: Option<String>,
     command: Option<TabCommand>,
+    dragging_tab: Option<i32>,
 }
 
 impl ScreenTabBar {
+    pub(super) fn cancel_drag(&mut self) {
+        if self.dragging_tab.take().is_some() {
+            let _ = unsafe { ReleaseCapture() };
+        }
+    }
+
     pub(super) fn is_pending(&self) -> bool {
         self.pending.is_some()
             || self
                 .device_switch
                 .as_ref()
                 .is_some_and(|switcher| switcher.is_switching())
+    }
+
+    pub(super) fn select_relative(&mut self, delta: isize) -> bool {
+        if self.is_pending() || self.tabs.len() <= 1 {
+            return false;
+        }
+        let len = self.tabs.len() as isize;
+        let current = self
+            .tabs
+            .iter()
+            .position(|(id, _)| *id == self.selected)
+            .unwrap_or(0) as isize;
+        let next_index = (current + delta).rem_euclid(len) as usize;
+        let next_id = self.tabs[next_index].0;
+        if next_id == self.selected {
+            return false;
+        }
+        self.command = Some(TabCommand::Select(next_id));
+        true
     }
 
     pub fn draw(&mut self, ui: &mut egui::Ui, window: &Window, control: &StreamControlHandle) {
@@ -68,11 +94,16 @@ impl ScreenTabBar {
                         let (response, close_clicked) = ui
                             .push_id(("screen-tab", *id), |ui| {
                                 crate::ui::controls::screen_tab(
-                                    ui, name, selected, pending, true, closable,
+                                    ui,
+                                    name,
+                                    name,
+                                    selected,
+                                    pending,
+                                    true,
+                                    closable.then_some("关闭虚拟屏"),
                                 )
                             })
                             .inner;
-                        let response = response.on_hover_text(name);
                         if close_clicked {
                             super::super::stream_menu::topology_menu::request(
                                 ui.ctx(),
@@ -99,16 +130,18 @@ impl ScreenTabBar {
                                 self.error = Some(error);
                             }
                             ui.separator();
-                            if crate::ui::controls::menu_row(
+                            let can_detach = self.tabs.len() > 1;
+                            let detach = crate::ui::controls::menu_row(
                                 ui,
                                 "在独立窗口打开",
                                 "",
                                 None,
-                                true,
+                                can_detach,
                                 false,
-                            )
-                            .clicked()
-                            {
+                            );
+                            if !can_detach {
+                                detach.on_hover_text("当前窗口仅剩一个屏幕标签");
+                            } else if detach.clicked() {
                                 if let Ok(origin) = window.outer_position() {
                                     self.command = Some(TabCommand::Detach(
                                         *id,
@@ -122,6 +155,7 @@ impl ScreenTabBar {
                             && let Ok(handle) = window.window_handle()
                             && let RawWindowHandle::Win32(handle) = handle.as_raw()
                         {
+                            self.dragging_tab = Some(*id);
                             unsafe {
                                 SetCapture(HWND(handle.hwnd.get() as _));
                             }
@@ -133,6 +167,9 @@ impl ScreenTabBar {
                                     *id,
                                     PhysicalPosition::new(point.x, point.y),
                                 ));
+                            }
+                            if self.dragging_tab == Some(*id) {
+                                self.dragging_tab = None;
                             }
                             let _ = unsafe { ReleaseCapture() };
                         }
@@ -174,8 +211,16 @@ impl ScreenTabBar {
                     }
                 });
             });
+        if let Some(dragged) = self.dragging_tab
+            && (!ui.ctx().input(|input| input.pointer.primary_down())
+                || !self.tabs.iter().any(|(id, _)| *id == dragged))
+        {
+            self.dragging_tab = None;
+            let _ = unsafe { ReleaseCapture() };
+        }
         if let Some(error) = self.error.clone() {
-            egui::Modal::new(ui.id().with("screen-error"))
+            let mut dismiss = false;
+            let modal = egui::Modal::new(ui.id().with("screen-error"))
                 .frame(crate::ui::controls::dialog_frame())
                 .show(ui.ctx(), |ui| {
                     ui.set_width(300.0);
@@ -192,10 +237,11 @@ impl ScreenTabBar {
                         None,
                     )
                     .0;
-                    if close || accept {
-                        self.error = None;
-                    }
+                    dismiss = close || accept;
                 });
+            if dismiss || modal.should_close() {
+                self.error = None;
+            }
         }
     }
 }
@@ -497,6 +543,9 @@ impl ScreenWindows {
                 self.generation,
             )?;
             connecting.allow_show = window != self.primary || self.root_visible;
+            if window == self.primary {
+                connecting.connection_tabs = self.connection_tabs.clone();
+            }
             connecting.render(&slot.window)?;
             (Some(connecting), display)
         };
@@ -580,11 +629,16 @@ impl ScreenWindows {
         if !source.tabs.contains(&screen) {
             return Ok(());
         }
+        let bar_height = if source.window.fullscreen().is_some() {
+            (56.0 * source.window.scale_factor().max(1.0)).round() as i32
+        } else {
+            title_bar_height_pixels(&source.window) as i32
+        };
         if let Ok(origin) = source.window.inner_position()
             && at.x >= origin.x
             && at.x < origin.x + source.window.inner_size().width as i32
             && at.y >= origin.y
-            && at.y < origin.y + title_bar_height_pixels(&source.window) as i32
+            && at.y < origin.y + bar_height
         {
             return Ok(());
         }
@@ -593,7 +647,9 @@ impl ScreenWindows {
             windows::Win32::Foundation::POINT { x: at.x, y: at.y },
         );
         if source.tabs.len() == 1 {
-            source.window.set_outer_position(position);
+            if source.window.fullscreen().is_none() && !source.window.is_maximized() {
+                source.window.set_outer_position(position);
+            }
             return Ok(());
         }
         if let Some(app) = source.app.as_ref() {
@@ -653,7 +709,9 @@ impl ScreenWindows {
         let source = self.windows.get_mut(&from).expect("source exists");
         source.tabs.retain(|id| *id != screen);
         if source.selected == Some(screen) {
-            source.app.take();
+            if let Some(mut app) = source.app.take() {
+                app.mouse.release(&source.window);
+            }
             source.selected = None;
         }
         if source
@@ -955,6 +1013,7 @@ impl ScreenWindows {
                                 self.sessions.insert(session.track_index, session);
                                 slot.selected = Some(pending.id);
                                 self.factory.focus(pending.id);
+                                slot.window.request_redraw();
                                 tracing::debug!(screen_id = pending.id, "screen switch bound");
                             }
                             Err(error) => {
@@ -974,6 +1033,7 @@ impl ScreenWindows {
                         );
                         if let Some(app) = slot.app.as_mut() {
                             app.screen_tabs.error = Some(format!("{error:#}"));
+                            slot.window.request_redraw();
                         } else {
                             tracing::warn!(%error, "open detached screen failed");
                             slot.close = true;
@@ -997,13 +1057,15 @@ impl ScreenWindows {
                 TabCommand::Select(screen) => self.begin_screen(window, screen),
                 TabCommand::Detach(screen, at) => self.detach_tab(event_loop, window, screen, at),
             };
-            if let Err(error) = result
-                && let Some(app) = self
-                    .windows
-                    .get_mut(&window)
-                    .and_then(|slot| slot.app.as_mut())
-            {
-                app.screen_tabs.error = Some(format!("{error:#}"));
+            if let Err(error) = result {
+                if let Some(slot) = self.windows.get_mut(&window) {
+                    if let Some(app) = slot.app.as_mut() {
+                        app.screen_tabs.error = Some(format!("{error:#}"));
+                        slot.window.request_redraw();
+                    } else {
+                        tracing::warn!(%error, "screen tab command failed without active presenter");
+                    }
+                }
             }
         }
         let now = Instant::now();

@@ -4,7 +4,7 @@ use windows::{
     Win32::{
         Foundation::HMODULE,
         Graphics::{
-            Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0},
+            Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1},
             Direct3D11::*,
             Dxgi::{Common::*, *},
             Gdi::{
@@ -249,6 +249,60 @@ pub(crate) fn refresh(selected: &Screen) -> Result<Screen> {
     found.render_adapter = selected.render_adapter;
     Ok(found)
 }
+/// Create a D3D11 device using official 4.51's 3-tier fallback strategy:
+/// 1) `BGRA_SUPPORT | VIDEO_SUPPORT | DISABLE_GPU_TIMEOUT` with FL 11_1/11_0
+/// 2) `BGRA_SUPPORT | VIDEO_SUPPORT` with FL 11_1/11_0
+/// 3) `BGRA_SUPPORT` with FL 11_0
+unsafe fn create_d3d11_device_for_adapter(
+    adapter: &IDXGIAdapter1,
+) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+    const FL_11: [windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL; 2] =
+        [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+    let attempts = [
+        (
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT
+                | D3D11_CREATE_DEVICE_VIDEO_SUPPORT
+                | D3D11_CREATE_DEVICE_DISABLE_GPU_TIMEOUT,
+            FL_11.as_slice(),
+        ),
+        (
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+            FL_11.as_slice(),
+        ),
+        (D3D11_CREATE_DEVICE_BGRA_SUPPORT, &FL_11[1..]),
+    ];
+    let mut last_error = None;
+    for (flags, levels) in attempts {
+        let (mut device, mut context) = (None, None);
+        match unsafe {
+            D3D11CreateDevice(
+                adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                HMODULE::default(),
+                flags,
+                Some(levels),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+        } {
+            Ok(()) => {
+                if let (Some(device), Some(context)) = (device, context) {
+                    return Ok((device, context));
+                }
+            }
+            Err(error) => {
+                tracing::debug!(?flags, %error, "D3D11CreateDevice attempt failed; trying next fallback");
+                last_error = Some(error);
+            }
+        }
+    }
+    Err(last_error
+        .map(anyhow::Error::from)
+        .unwrap_or_else(|| anyhow::anyhow!("创建图形设备失败")))
+}
+
 pub(crate) fn create_device(luid: u64) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
@@ -266,21 +320,9 @@ pub(crate) fn create_device(luid: u64) -> Result<(ID3D11Device, ID3D11DeviceCont
             }
         }
         let adapter = selected.context("采集适配器已移除")?;
-        let (mut device, mut context) = (None, None);
-        D3D11CreateDevice(
-            &adapter,
-            D3D_DRIVER_TYPE_UNKNOWN,
-            HMODULE::default(),
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-            Some(&[D3D_FEATURE_LEVEL_11_0]),
-            D3D11_SDK_VERSION,
-            Some(&mut device),
-            None,
-            Some(&mut context),
-        )?;
-        let device = device.context("创建图形设备失败")?;
+        let (device, context) = create_d3d11_device_for_adapter(&adapter)?;
         super::gpu_scheduling::configure_device(&device);
-        Ok((device, context.context("创建图形上下文失败")?))
+        Ok((device, context))
     }
 }
 use super::adapter_type;
@@ -369,6 +411,7 @@ pub(crate) struct RawCapture {
     pub source_hdr: Option<crate::media::video_color::HdrMetadata>,
     pub request: super::preprocess::Request,
     pub lease: super::transfer::pipeline::FrameLease,
+    pub mask: Option<super::window_mask::MaskPayload>,
 }
 
 enum Backend {
@@ -389,6 +432,7 @@ pub(crate) struct Desktop {
     inventory: Option<inventory::Refresh>,
     sampler: super::cursor_shape::Sampler,
     pub cursor: Option<super::cursor_shape::Snapshot>,
+    mask_tracker: super::window_mask::Tracker,
     // The privileged capture agent owns this when using the remote backend.
     // Keep it until after the native capture resources have been destroyed.
     _power: Option<power::Request>,
@@ -410,6 +454,7 @@ impl Desktop {
                 inventory: None,
                 sampler: Default::default(),
                 cursor: None,
+                mask_tracker: Default::default(),
                 _power: None,
                 _gpu_scheduling: None,
             });
@@ -427,6 +472,7 @@ impl Desktop {
                 inventory: None,
                 sampler: Default::default(),
                 cursor: None,
+                mask_tracker: Default::default(),
                 _power: None,
                 _gpu_scheduling: Some(super::gpu_scheduling::Lease::new()),
             });
@@ -473,6 +519,7 @@ impl Desktop {
             inventory: None,
             sampler: Default::default(),
             cursor: None,
+            mask_tracker: Default::default(),
             _power: Some(power),
             _gpu_scheduling: Some(super::gpu_scheduling::Lease::new()),
         })
@@ -493,6 +540,45 @@ impl Desktop {
             Backend::Remote(r) => r.hdr,
         }
     }
+    fn compute_mask_and_cursor_feedback(
+        &mut self,
+        mask_policy: Option<&crate::features::host::assist::WindowProtection>,
+    ) -> Option<super::window_mask::MaskPayload> {
+        let cursor_pos = self
+            .cursor
+            .as_ref()
+            .filter(|p| p.showing)
+            .map(|p| (p.x, p.y));
+        let mask = mask_policy.and_then(|p| {
+            super::window_mask::compute_screen_mask(
+                self.screen.left,
+                self.screen.top,
+                self.screen.width,
+                self.screen.height,
+                p,
+                &mut self.mask_tracker,
+                cursor_pos,
+            )
+        });
+        if let Some(ptr) = self.cursor.as_mut()
+            && ptr.showing
+        {
+            let on_screen = ptr.x >= self.screen.left
+                && ptr.x < self.screen.left.saturating_add(self.screen.width as i32)
+                && ptr.y >= self.screen.top
+                && ptr.y < self.screen.top.saturating_add(self.screen.height as i32);
+            let forbidden = if on_screen {
+                mask.as_ref().is_some_and(|m| m.hovered_index.is_some())
+            } else {
+                mask_policy.is_some_and(|p| super::window_mask::is_point_protected(ptr.x, ptr.y, p))
+            };
+            if forbidden && let Ok(img) = self.sampler.forbidden_image() {
+                ptr.image = Some(img);
+            }
+        }
+        mask
+    }
+
     fn replace(&mut self, backend: Backend) {
         self.recovery_probe = None;
         self.device = match &backend {
@@ -511,9 +597,10 @@ impl Desktop {
         cursor: bool,
         hdr: bool,
         maximum: (u32, u32),
+        mask_policy: Option<&crate::features::host::assist::WindowProtection>,
     ) -> Result<Option<Frame>> {
         if let Backend::Session(local) = &mut self.backend {
-            let frame = local.next(timeout, quality, cursor, hdr, maximum)?;
+            let frame = local.next(timeout, quality, cursor, hdr, maximum, mask_policy)?;
             self.device = local.device.clone();
             self.screen = local.screen.clone();
             self.available = local.available;
@@ -522,7 +609,7 @@ impl Desktop {
             return Ok(frame);
         }
         if let Backend::Remote(remote) = &mut self.backend {
-            let result = remote.next(timeout, quality, cursor, hdr, maximum);
+            let result = remote.next(timeout, quality, cursor, hdr, maximum, mask_policy);
             self.device = remote.device.clone();
             self.screen = remote.screen.clone();
             self.available = remote.available;
@@ -560,12 +647,16 @@ impl Desktop {
                 }));
             }
         }
+        let mask = self.compute_mask_and_cursor_feedback(mask_policy);
         if let Some(mut probe) = self.recovery_probe.take() {
             // Duplication's first successful acquisition can be pointer-only.
             // Keep the same candidate until a real image arrives; recreating it
             // on every probe can repeatedly discard that initial pointer frame.
             // Zero timeout keeps the GDI stream moving while the candidate waits.
-            match probe.capture.next(0, quality, cursor, hdr, maximum) {
+            match probe
+                .capture
+                .next(0, quality, cursor, hdr, maximum, mask.as_ref())
+            {
                 Ok(Some(frame)) => {
                     self.replace(Backend::Dxgi(probe.capture));
                     self.recovery.promoted(std::time::Instant::now());
@@ -585,8 +676,8 @@ impl Desktop {
             }
         }
         let frame = match &mut self.backend {
-            Backend::Dxgi(d) => d.next(timeout, quality, cursor, hdr, maximum),
-            Backend::Gdi(g) => g.next(request, cursor).map(Some),
+            Backend::Dxgi(d) => d.next(timeout, quality, cursor, hdr, maximum, mask.as_ref()),
+            Backend::Gdi(g) => g.next(request, cursor, mask.as_ref()).map(Some),
             Backend::Remote(_) | Backend::Session(_) => unreachable!(),
         };
         match frame {
@@ -689,6 +780,7 @@ impl Desktop {
         request: super::preprocess::Request,
         submitted: Option<u64>,
         sender: &mut super::transfer::pipeline::Sender,
+        mask_policy: Option<&crate::features::host::assist::WindowProtection>,
     ) -> Result<Option<RawCapture>> {
         self.cursor = match self.sampler.sample() {
             Ok(pointer) => Some(pointer),
@@ -704,10 +796,11 @@ impl Desktop {
         if self.generation != generation {
             return Ok(None);
         }
+        let mask = self.compute_mask_and_cursor_feedback(mask_policy);
         let Backend::Dxgi(duplication) = &mut self.backend else {
             return Ok(None);
         };
-        let result = duplication.next_raw(timeout, request, submitted, sender);
+        let result = duplication.next_raw(timeout, request, submitted, sender, mask);
         match result {
             Ok(raw) => {
                 self.recovery.healthy(std::time::Instant::now());
@@ -729,15 +822,27 @@ impl Desktop {
                 {
                     return Ok(None);
                 }
+                if self.screen.identity.is_none()
+                    && error
+                        .downcast_ref::<windows::core::Error>()
+                        .is_some_and(|e| e.code() == DXGI_ERROR_ACCESS_LOST)
+                {
+                    return Err(SourceGone.into());
+                }
                 // 原始纹理这条路走不通就退回 GDI：下一轮循环会发现
                 // `raw_desc` 没了，重新走串行编码路径。
                 let current = refresh(&self.screen)?;
+                self.screen.display_name.clone_from(&current.display_name);
                 if current != self.screen {
-                    self.screen.display_name.clone_from(&current.display_name);
                     let mut replacement = Self::open_local(&current)?;
                     replacement.generation = self.generation.wrapping_add(1);
                     *self = replacement;
                     return Ok(None);
+                }
+                if self.recovery.failed(std::time::Instant::now()) {
+                    tracing::info!(
+                        "DXGI raw capture recovery was short-lived; backing off recovery probes"
+                    );
                 }
                 let replacement = Backend::Gdi(super::gdi::Capture::new(&self.screen)?);
                 tracing::info!(device=%self.screen.device_name,
@@ -780,6 +885,7 @@ struct Duplication {
     quality: Option<super::preprocess::Request>,
     cursor: super::cursor::Cursor,
     cursor_capture: bool,
+    last_mask: Option<super::window_mask::MaskPayload>,
 }
 
 impl Duplication {
@@ -789,20 +895,7 @@ impl Duplication {
             .find(|(_, _, screen)| screen.device_name == name)
             .context("所选屏幕已断开")?;
         unsafe {
-            let mut device = None;
-            let mut context = None;
-            D3D11CreateDevice(
-                &adapter,
-                D3D_DRIVER_TYPE_UNKNOWN,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-                Some(&[D3D_FEATURE_LEVEL_11_0]),
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut context),
-            )?;
-            let device = device.context("未创建采集设备")?;
+            let (device, context) = create_d3d11_device_for_adapter(&adapter)?;
             super::gpu_scheduling::configure_device(&device);
             let advanced = output
                 .cast::<IDXGIOutput6>()
@@ -837,7 +930,7 @@ impl Duplication {
             );
             Ok(Self {
                 device,
-                context: context.context("未创建采集上下文")?,
+                context,
                 duplication: Some(duplication),
                 frame_acquired: false,
                 repaired_at: None,
@@ -853,6 +946,7 @@ impl Duplication {
                 quality: None,
                 cursor: Default::default(),
                 cursor_capture: false,
+                last_mask: None,
             })
         }
     }
@@ -901,6 +995,7 @@ impl Duplication {
         cursor_capture: bool,
         hdr: bool,
         maximum: (u32, u32),
+        mask: Option<&super::window_mask::MaskPayload>,
     ) -> Result<Option<Frame>> {
         let update = self.acquire(timeout_ms, None)?;
         let request = super::preprocess::Request {
@@ -908,7 +1003,10 @@ impl Duplication {
             maximum,
             hdr,
         };
-        let changed = update.presented_at.is_some() || (cursor_capture && update.pointer_changed);
+        let mask_changed = self.last_mask.as_ref() != mask;
+        let changed = update.presented_at.is_some()
+            || (cursor_capture && update.pointer_changed)
+            || mask_changed;
         if !changed && self.quality == Some(request) && self.cursor_capture == cursor_capture {
             return Ok(None);
         }
@@ -931,6 +1029,7 @@ impl Duplication {
             } else {
                 None
             },
+            mask,
         )?;
         let mut output = D3D11_TEXTURE2D_DESC::default();
         unsafe {
@@ -938,6 +1037,7 @@ impl Duplication {
         }
         self.quality = Some(request);
         self.cursor_capture = cursor_capture;
+        self.last_mask = mask.cloned();
         Ok(Some(Frame {
             width: output.Width,
             height: output.Height,
@@ -998,17 +1098,23 @@ impl Duplication {
         request: super::preprocess::Request,
         submitted: Option<u64>,
         sender: &mut super::transfer::pipeline::Sender,
+        mask: Option<super::window_mask::MaskPayload>,
     ) -> Result<Option<RawCapture>> {
         let update = self.acquire(timeout_ms, Some(sender))?;
         // The next serial frame must compose the current snapshot and cursor.
         self.quality = None;
+        let mask_changed = self.last_mask != mask;
+        if mask_changed {
+            self.revision = self.revision.wrapping_add(1).max(1);
+        }
         let Some((texture, desc)) = &self.latest else {
             return Ok(None);
         };
         let lease = match update.lease {
             Some(lease) => lease,
-            None if update.presented_at.is_none()
-                && submitted.is_some_and(|id| id != self.revision) =>
+            None if mask_changed
+                || (update.presented_at.is_none()
+                    && submitted.is_some_and(|id| id != self.revision)) =>
             {
                 let Some(lease) = sender.send_texture(texture)? else {
                     return Ok(None);
@@ -1017,16 +1123,18 @@ impl Duplication {
             }
             _ => return Ok(None),
         };
+        self.last_mask = mask.clone();
         Ok(Some(RawCapture {
             revision: self.revision,
             captured: update.presented_at.unwrap_or_else(std::time::Instant::now),
-            is_new: update.presented_at.is_some(),
+            is_new: update.presented_at.is_some() || mask_changed,
             hdr_metadata: if request.hdr { self.source_hdr } else { None },
             rotation: self.image_rotation(*desc),
             white: self.sdr_white,
             source_hdr: self.source_hdr,
             request,
             lease,
+            mask,
         }))
     }
 
@@ -1061,76 +1169,108 @@ impl Duplication {
     fn acquire_frame(
         &mut self,
         timeout_ms: u32,
-        sender: Option<&mut super::transfer::pipeline::Sender>,
+        mut sender: Option<&mut super::transfer::pipeline::Sender>,
     ) -> Result<DesktopUpdate> {
-        unsafe {
-            self.release_frame()?;
-            let duplication = self.duplication.as_ref().context("DXGI采集对象缺失")?;
-            let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
-            let mut resource = None;
-            match duplication.AcquireNextFrame(timeout_ms.min(50), &mut info, &mut resource) {
-                Ok(()) => self.frame_acquired = true,
-                Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                    return Ok(DesktopUpdate::default());
+        let total_timeout = std::time::Duration::from_millis(u64::from(timeout_ms.min(50)));
+        let deadline = std::time::Instant::now() + total_timeout;
+        let pointer_flush_at = std::time::Instant::now() + std::time::Duration::from_millis(8);
+        let mut saw_pointer_only = false;
+        loop {
+            let remaining_ms = deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .as_millis()
+                .min(50) as u32;
+            let result = unsafe {
+                self.release_frame()?;
+                let duplication = self.duplication.as_ref().context("DXGI采集对象缺失")?;
+                let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+                let mut resource = None;
+                match duplication.AcquireNextFrame(remaining_ms, &mut info, &mut resource) {
+                    Ok(()) => self.frame_acquired = true,
+                    Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                        return Ok(DesktopUpdate {
+                            pointer_changed: saw_pointer_only,
+                            ..Default::default()
+                        });
+                    }
+                    Err(error) => return Err(error).context("桌面采集失效，需要重建所选屏幕采集"),
                 }
-                Err(error) => return Err(error).context("桌面采集失效，需要重建所选屏幕采集"),
-            }
-            let result = (|| -> Result<DesktopUpdate> {
-                self.cursor.update(&self.device, duplication, &info)?;
-                let mut update = DesktopUpdate {
-                    pointer_changed: info.LastMouseUpdateTime != 0,
-                    ..Default::default()
-                };
-                // A pointer-only acquisition does not contain a valid desktop image.
-                if info.LastPresentTime == 0 {
-                    return Ok(update);
+                let result = (|| -> Result<Option<DesktopUpdate>> {
+                    self.cursor.update(&self.device, duplication, &info)?;
+                    let pointer_changed = saw_pointer_only || info.LastMouseUpdateTime != 0;
+                    // A pointer-only acquisition does not contain a valid desktop image.
+                    // Coalesce 500-1000Hz pointer-only wakeups inside the capture call
+                    // unless cursor shape changed, ~8ms elapsed (120Hz cursor cap), or
+                    // timeout expired, avoiding 1000Hz outer capture_loop churn during drags.
+                    if info.LastPresentTime == 0 {
+                        saw_pointer_only = pointer_changed;
+                        let now = std::time::Instant::now();
+                        if info.PointerShapeBufferSize > 0
+                            || now >= pointer_flush_at
+                            || now >= deadline
+                        {
+                            return Ok(Some(DesktopUpdate {
+                                pointer_changed,
+                                ..Default::default()
+                            }));
+                        }
+                        return Ok(None);
+                    }
+                    let mut update = DesktopUpdate {
+                        pointer_changed,
+                        ..Default::default()
+                    };
+                    let texture: ID3D11Texture2D = resource.context("采集未返回纹理")?.cast()?;
+                    let mut desc = D3D11_TEXTURE2D_DESC::default();
+                    texture.GetDesc(&mut desc);
+                    ensure!(
+                        matches!(
+                            desc.Format,
+                            DXGI_FORMAT_B8G8R8A8_UNORM
+                                | DXGI_FORMAT_R8G8B8A8_UNORM
+                                | DXGI_FORMAT_R16G16B16A16_FLOAT
+                        ),
+                        "不支持的采集像素格式：{}",
+                        desc.Format.0
+                    );
+                    ensure!(
+                        desc.Width > 0
+                            && desc.Height > 0
+                            && desc.Width <= 16384
+                            && desc.Height <= 16384,
+                        "采集纹理尺寸无效"
+                    );
+                    update.presented_at = Some(std::time::Instant::now());
+                    update.lease = sender
+                        .as_deref_mut()
+                        .map(|ring| ring.send_texture(&texture))
+                        .transpose()?
+                        .flatten();
+                    let snapshot = if let Some(lease) = &update.lease {
+                        // The ring already copied this image on our immediate context.
+                        lease.source_texture().clone()
+                    } else {
+                        // All ring slots may be in flight on the final desktop present.
+                        let copy =
+                            self.converter
+                                .snapshot(&self.device, &self.context, &texture, desc)?;
+                        self.context.Flush();
+                        copy
+                    };
+                    self.latest = Some((snapshot, desc));
+                    self.revision = self.revision.wrapping_add(1).max(1);
+                    self.presented_since_repair = true;
+                    Ok(Some(update))
+                })();
+                let released = self.release_frame();
+                if result.is_ok() {
+                    released?;
                 }
-                let texture: ID3D11Texture2D = resource.context("采集未返回纹理")?.cast()?;
-                let mut desc = D3D11_TEXTURE2D_DESC::default();
-                texture.GetDesc(&mut desc);
-                ensure!(
-                    matches!(
-                        desc.Format,
-                        DXGI_FORMAT_B8G8R8A8_UNORM
-                            | DXGI_FORMAT_R8G8B8A8_UNORM
-                            | DXGI_FORMAT_R16G16B16A16_FLOAT
-                    ),
-                    "不支持的采集像素格式：{}",
-                    desc.Format.0
-                );
-                ensure!(
-                    desc.Width > 0
-                        && desc.Height > 0
-                        && desc.Width <= 16384
-                        && desc.Height <= 16384,
-                    "采集纹理尺寸无效"
-                );
-                update.presented_at = Some(std::time::Instant::now());
-                update.lease = sender
-                    .map(|ring| ring.send_texture(&texture))
-                    .transpose()?
-                    .flatten();
-                let snapshot = if let Some(lease) = &update.lease {
-                    // The ring already copied this image on our immediate context.
-                    lease.source_texture().clone()
-                } else {
-                    // All ring slots may be in flight on the final desktop present.
-                    let copy =
-                        self.converter
-                            .snapshot(&self.device, &self.context, &texture, desc)?;
-                    self.context.Flush();
-                    copy
-                };
-                self.latest = Some((snapshot, desc));
-                self.revision = self.revision.wrapping_add(1).max(1);
-                self.presented_since_repair = true;
-                Ok(update)
-            })();
-            let released = self.release_frame();
-            if result.is_ok() {
-                released?;
+                result
+            }?;
+            if let Some(update) = result {
+                return Ok(update);
             }
-            result
         }
     }
 

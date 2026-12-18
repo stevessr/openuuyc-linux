@@ -7,6 +7,40 @@ use crate::features::stream_control::display_topology::PbDisplayResult;
 use crate::features::stream_control::wire::PbCaptureSettingRequest;
 use std::collections::BTreeMap;
 
+pub(crate) struct DeferredCaptureSetting {
+    setting: PbCaptureSettingRequest,
+    header: Option<PbRequestHeader>,
+    message: PbControlMessage,
+}
+
+impl DeferredCaptureSetting {
+    pub(crate) fn apply(
+        self,
+        screen: &Screen,
+        config: &mut VideoConfig,
+        negotiated: &crate::features::host::format::Negotiated,
+    ) -> Result<bool> {
+        let mut next = *config;
+        let errors = configure_media(
+            self.setting,
+            screen,
+            self.header,
+            &self.message,
+            &mut next,
+            negotiated,
+        )?;
+        if errors.iter().any(|e| matches!(e.error_code, -1 | -2)) {
+            tracing::debug!(
+                ?errors,
+                "deferred capture setting rejected after video preparation"
+            );
+            return Ok(false);
+        }
+        *config = next;
+        Ok(true)
+    }
+}
+
 pub(crate) fn screen_states(
     screens: &[ScreenInfo],
     tracks: &BTreeMap<i32, usize>,
@@ -77,7 +111,11 @@ pub(crate) fn screen_states(
                     }),
                     screen_type: info.kind,
                     is_primary_screen: screen.primary,
-                    dpr: 1.0,
+                    dpr: info
+                        .target
+                        .as_ref()
+                        .and_then(|t| t.dpi.as_ref())
+                        .map_or(1.0, |d| f64::from(d.current.max(100)) / 100.0),
                     dpi_scale: info.target.as_ref().and_then(|t| t.dpi.as_ref()).map(|d| {
                         PbDpiScale {
                             current_dpi: d.current as i32,
@@ -140,17 +178,22 @@ pub(crate) async fn receive_session(
     if !control {
         if let Some(PbPayload::SimpleAction(action)) = &message.payload {
             if action.action == 21 {
-                // 4.41 C140DB9A10 sends quitCapture when viewing ends while
-                // another business (files/ports) still owns the connection.
-                // S140560F60 -> S140452530 stops all capture without dropping
-                // the shared peer. Action 7 remains video-only (audio mode).
-                session.stop(-1).await?;
-                tracing::info!("host media stopped; shared business connection retained");
+                // 4.51 S14047D990 (`VideoSession::quitCapture`): stops all capture,
+                // restores display mutations, and signals peer cleanup (temporary
+                // mute restore, auto-lock, microphone/input release) while keeping
+                // shared file/port channels alive.
+                session.quit_capture().await?;
+                tracing::info!("host media quit; shared business connection retained");
                 return Ok(Received {
                     refresh_state: true,
                     media_active: Some(false),
+                    quit_capture: true,
                     ..Default::default()
                 });
+            }
+            if action.action == 20 {
+                tracing::debug!("host received STOP_ACQUIRE_UPDATE (20)");
+                return Ok(Received::default());
             }
             if matches!(action.action, 7 | 8) {
                 let args: serde_json::Value = if action.args.is_empty() {
@@ -158,6 +201,12 @@ pub(crate) async fn receive_session(
                 } else {
                     serde_json::from_str(&action.args)?
                 };
+                if action.action == 8
+                    && args.get("scene").and_then(|v| v.as_str()) == Some("silent_upgrade")
+                {
+                    tracing::info!("host skipped RESTART_CAPTURE for silent_upgrade scene");
+                    return Ok(Received::default());
+                }
                 anyhow::ensure!(
                     action.action == 7 || args.get("scene").is_none_or(|v| v.as_str() == Some("")),
                     "不支持的采集重启场景"
@@ -186,6 +235,7 @@ pub(crate) async fn receive_session(
                 return Ok(Received {
                     refresh_state: true,
                     media_active: (action.action == 8).then_some(true),
+                    video_paused: action.action == 7 && id == -1,
                     ..Default::default()
                 });
             }
@@ -229,94 +279,6 @@ pub(crate) async fn receive_session(
                         ),
                     ));
                 }
-                Some(PbRpcRequestPayload::TerminalCheck(bytes)) => {
-                    // `terminal_check_env_req` asks whether this machine can
-                    // serve a terminal at all. The client retries on timeout
-                    // and shows `componentUnavailable` when it never hears
-                    // back, so this must answer even when the grant is off.
-                    #[derive(Clone, PartialEq, prost::Message)]
-                    struct CheckEnvReq {
-                        #[prost(uint64, tag = "1")]
-                        retry: u64,
-                    }
-                    let _ = CheckEnvReq::decode(bytes.as_slice())?;
-                    // A host that cannot serve a terminal says so; otherwise
-                    // the answer is the host's permission.
-                    let refusal = crate::features::host::terminal::unavailable().or_else(|| {
-                        (!session.authorization().terminal_allowed()).then_some("本机未允许终端")
-                    });
-                    let allowed = refusal.is_none();
-                    let resp = CheckEnvResp::result(refusal);
-                    // The controller only gets a reason code, so the readable
-                    // reason stays in the host's log.
-                    tracing::info!(
-                        allowed,
-                        reason = refusal.unwrap_or_default(),
-                        code = resp.code,
-                        "host terminal environment check answered"
-                    );
-                    return Ok(response(
-                        &message,
-                        header,
-                        PbRpcResponsePayload::TerminalCheckEnvRsp(resp.encode_to_vec()),
-                    ));
-                }
-                Some(PbRpcRequestPayload::TerminalRename(bytes)) => {
-                    #[derive(Clone, PartialEq, prost::Message)]
-                    struct RenameReq {
-                        // The controller sends the handle as a number; the
-                        // capture showed a varint where a string was expected.
-                        #[prost(uint32, tag = "1")]
-                        session_id: u32,
-                        #[prost(string, tag = "2")]
-                        new_name: String,
-                    }
-                    let request = RenameReq::decode(bytes.as_slice())?;
-                    // Renaming reaches the same sessions the frame handler
-                    // guards, so it checks the grant and the owner too, and a
-                    // refusal is answered so the controller is not left
-                    // waiting.
-                    let lease = session.authorization();
-                    let account = lease.account().to_owned();
-                    tracing::info!(
-                        session = request.session_id,
-                        "host terminal rename requested"
-                    );
-                    let result = if lease.terminal_allowed() {
-                        let sessions = session.terminal();
-                        let mut sessions = sessions.lock().unwrap_or_else(|e| e.into_inner());
-                        // The shells opened on this machine are renamed only
-                        // by a controller allowed to reach them.
-                        let owner = crate::features::host::terminal::Owner::new(
-                            &account,
-                            lease.terminal_local_allowed(),
-                        );
-                        sessions
-                            .rename(owner, request.session_id, &request.new_name)
-                            .map_err(|error| error.to_string())
-                    } else {
-                        Err("本机未允许终端".to_owned())
-                    };
-                    let (code, detail) = match &result {
-                        Ok(()) => (0, String::new()),
-                        Err(error) => (1, error.clone()),
-                    };
-                    if let Err(error) = &result {
-                        tracing::warn!(%error, "host terminal rename rejected");
-                    }
-                    return Ok(response(
-                        &message,
-                        header,
-                        PbRpcResponsePayload::TerminalRenameSessionRsp(
-                            RenameSessionResp {
-                                session_id: request.session_id,
-                                code,
-                                message: detail,
-                            }
-                            .encode_to_vec(),
-                        ),
-                    ));
-                }
                 Some(PbRpcRequestPayload::MouseSwitch(bytes)) => {
                     #[derive(Clone, PartialEq, prost::Message)]
                     struct Switch {
@@ -337,16 +299,14 @@ pub(crate) async fn receive_session(
                 }
                 Some(PbRpcRequestPayload::CreateVirtualDisplay(create)) => {
                     let result = async {
-                        anyhow::ensure!(
-                            create.virtual_display_count == 1,
-                            "每次只能添加一块虚拟屏"
-                        );
+                        let count = usize::try_from(create.virtual_display_count)
+                            .map_err(|_| anyhow::anyhow!("虚拟屏创建数量无效"))?;
                         let resolutions = create
                             .local_resolution
                             .into_iter()
                             .map(|r| Ok((u32::try_from(r.width)?, u32::try_from(r.height)?)))
                             .collect::<Result<Vec<_>>>()?;
-                        session.create_virtual(resolutions).await
+                        session.create_virtual_batch(count, resolutions).await
                     }
                     .await;
                     let code = if result.is_ok() {
@@ -366,11 +326,7 @@ pub(crate) async fn receive_session(
                     ));
                 }
                 Some(PbRpcRequestPayload::RemoveVirtualDisplay(remove)) => {
-                    let result = async {
-                        let id = *remove.screen_id.first().context("缺少待删除屏幕")?;
-                        session.remove_virtual(id).await
-                    }
-                    .await;
+                    let result = session.remove_virtual_batch(remove.screen_id).await;
                     report_display_result(&result);
                     return Ok(response(
                         &message,
@@ -380,6 +336,18 @@ pub(crate) async fn receive_session(
                                 error_code: if result.is_ok() { 0 } else { -1 },
                             }
                             .encode_to_vec(),
+                        ),
+                    ));
+                }
+                Some(PbRpcRequestPayload::FlipScreen(_)) => {
+                    // Official 4.51 S14048A860 (`flipSecondScreen`) only supports
+                    // CT_SECOND_SCREEN mode (excluded from scope); return -1 cleanly.
+                    tracing::debug!("host rejected second-screen FlipScreen RPC (unsupported)");
+                    return Ok(response(
+                        &message,
+                        header,
+                        PbRpcResponsePayload::FlipScreenRsp(
+                            super::super::wire::PbSendFlipScreenResponse { error_code: -1 },
                         ),
                     ));
                 }
@@ -513,6 +481,56 @@ pub(crate) async fn receive_session(
                         vec![setting.screen_id]
                     };
                     let mut errors = Vec::new();
+                    if setting.screen_id == EXISTING_SESSION_TRACKS && ids.is_empty() {
+                        let has_display_change = setting.resolution_type == 3
+                            || setting.resolution_width > 0
+                            || setting.resolution_height > 0
+                            || setting.resolution_pixel_width > 0
+                            || setting.resolution_pixel_height > 0
+                            || setting.dpi_scale != 0;
+                        if has_display_change {
+                            errors.push(PbError {
+                                error_code: -2,
+                                error_message: "显示设置需要具体屏幕标识".into(),
+                                ..Default::default()
+                            });
+                        } else if session.is_deferred() {
+                            session.store_deferred_setting(DeferredCaptureSetting {
+                                setting: setting.clone(),
+                                header: request.request_header.clone(),
+                                message: message.clone(),
+                            });
+                        } else if let Some(screen) = session
+                            .handshake_source()
+                            .or_else(|| session.primary_screen())
+                        {
+                            let mut next = session.update_media_intent();
+                            next.entitlement_quality_limit = session.entitlement_quality_limit();
+                            match configure_media(
+                                setting.clone(),
+                                &screen,
+                                request.request_header.clone(),
+                                &message,
+                                &mut next,
+                                &session.slots[0].negotiated,
+                            ) {
+                                Ok(mut result) => {
+                                    if !result.iter().any(|e| matches!(e.error_code, -1 | -2)) {
+                                        session.set_media_default(next);
+                                    }
+                                    errors.append(&mut result);
+                                }
+                                Err(error) => {
+                                    tracing::warn!(%error, "host default capture setting rejected");
+                                    errors.push(PbError {
+                                        error_code: -2,
+                                        error_message: format!("{error:#}"),
+                                        ..Default::default()
+                                    });
+                                }
+                            }
+                        }
+                    }
                     for id in ids {
                         match apply_setting(
                             session,
@@ -652,6 +670,11 @@ async fn apply_setting(
         .context("显示器尚未开始采集")?;
     let size = if setting.resolution_type == 3 {
         Some((info.initial.width, info.initial.height))
+    } else if setting.resolution_pixel_width > 0 && setting.resolution_pixel_height > 0 {
+        Some((
+            setting.resolution_pixel_width as u32,
+            setting.resolution_pixel_height as u32,
+        ))
     } else if setting.resolution_width > 0 && setting.resolution_height > 0 {
         Some((
             setting.resolution_width as u32,
@@ -662,7 +685,8 @@ async fn apply_setting(
     };
     anyhow::ensure!((0..=4).contains(&setting.resolution_type), "无效分辨率策略");
     anyhow::ensure!(
-        (setting.resolution_width > 0) == (setting.resolution_height > 0),
+        (setting.resolution_width > 0) == (setting.resolution_height > 0)
+            && (setting.resolution_pixel_width > 0) == (setting.resolution_pixel_height > 0),
         "不完整的分辨率参数"
     );
     anyhow::ensure!(
@@ -786,60 +810,6 @@ async fn apply_setting(
     Ok(errors)
 }
 
-/// The terminal environment check reply.
-///
-/// The controller requires `code == 0` **and** `message` to be exactly `"ok"`
-/// (a length-2 byte comparison); replying with only `code = 0` always takes
-/// its failure branch. The string is part of the wire contract, not a note
-/// for humans.
-#[derive(Clone, PartialEq, prost::Message)]
-struct CheckEnvResp {
-    #[prost(int32, tag = "1")]
-    code: i32,
-    #[prost(string, tag = "2")]
-    message: String,
-}
-
-impl CheckEnvResp {
-    /// The three answers the reference host gives: terminal available, no
-    /// terminal component on this machine, or the environment check failed.
-    fn result(refusal: Option<&'static str>) -> Self {
-        match refusal {
-            None => Self {
-                code: 0,
-                message: "ok".to_owned(),
-            },
-            Some(_) if crate::features::host::terminal::unavailable().is_some() => Self {
-                code: 5,
-                message: "terminal_component_unavailable".to_owned(),
-            },
-            Some(_) => Self {
-                code: 6,
-                message: "environment_check_failed".to_owned(),
-            },
-        }
-    }
-}
-
-/// The terminal rename reply, in the reference server's own descriptor:
-///
-/// ```text
-/// message RenameSessionResp {
-///   uint32 session_id = 1;
-///   int32  code       = 2;
-///   string message    = 3;
-/// }
-/// ```
-#[derive(Clone, PartialEq, prost::Message)]
-struct RenameSessionResp {
-    #[prost(uint32, tag = "1")]
-    session_id: u32,
-    #[prost(int32, tag = "2")]
-    code: i32,
-    #[prost(string, tag = "3")]
-    message: String,
-}
-
 fn report_display_result(result: &Result<()>) {
     if let Err(error) = result {
         tracing::warn!(%error,"host display operation rejected or failed");
@@ -887,47 +857,4 @@ fn configure_media(
         }
     }
     Ok(errors)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The handle goes first, then the code and the message, as the reference
-    /// descriptor numbers them.
-    #[test]
-    fn the_rename_reply_follows_the_reference_descriptor() {
-        let encoded = RenameSessionResp {
-            session_id: 7,
-            code: 1,
-            message: "x".to_owned(),
-        }
-        .encode_to_vec();
-        assert_eq!(encoded, [0x08, 7, 0x10, 1, 0x1a, 1, b'x']);
-    }
-
-    /// proto3 drops the default `code = 0`, so the success reply is only the
-    /// `message` field: `12 02 6f 6b`. The controller compares those two bytes
-    /// literally and treats anything else as a failed environment check.
-    #[test]
-    fn the_environment_check_success_reply_is_the_literal_ok() {
-        assert_eq!(
-            CheckEnvResp::result(None).encode_to_vec(),
-            [0x12, 0x02, b'o', b'k']
-        );
-    }
-
-    /// A refusal carries a machine-readable reason. `code = 5` means this
-    /// machine has no terminal backend; every other refusal is `code = 6`.
-    #[test]
-    fn a_refusal_names_the_reason() {
-        let encoded = CheckEnvResp::result(Some("本机未允许终端")).encode_to_vec();
-        if crate::features::host::terminal::unavailable().is_some() {
-            assert_eq!(encoded[..2], [0x08, 5]);
-            assert!(encoded.ends_with(b"terminal_component_unavailable"));
-        } else {
-            assert_eq!(encoded[..2], [0x08, 6]);
-            assert!(encoded.ends_with(b"environment_check_failed"));
-        }
-    }
 }

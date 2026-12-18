@@ -115,7 +115,20 @@ pub(super) fn entries(
     };
     if let Some((label, action, enabled)) = action {
         section_separator(ui);
-        if menu_row(ui, label, "", None, ready && enabled, false).clicked() {
+        let row_enabled = ready && enabled;
+        let response = menu_row(ui, label, "", None, row_enabled, false);
+        if !row_enabled {
+            let reason = if !snapshot.ready {
+                "正在等待连接就绪"
+            } else if snapshot.topology.pending && !snapshot.topology.dismissed {
+                "正在执行显示器操作，请稍候"
+            } else if matches!(action, Action::Remove { .. }) && snapshot.screens.len() <= 1 {
+                "至少保留一个可用屏幕"
+            } else {
+                "当前设备暂不支持此显示器操作"
+            };
+            response.on_hover_text(reason);
+        } else if response.clicked() {
             request(ui.ctx(), handle, id, action);
             return true;
         }
@@ -140,7 +153,9 @@ pub(super) fn show(
                 && s.display.screen_type == pending.target.display.screen_type
         });
     let mut close = false;
-    egui::Modal::new(egui::Id::new("display-topology-modal")).frame(crate::ui::controls::dialog_frame()).show(ctx, |ui| {
+    let modal = egui::Modal::new(egui::Id::new("display-topology-modal"))
+        .frame(crate::ui::controls::dialog_frame())
+        .show(ctx, |ui| {
         crate::ui::controls::configure(ui.style_mut(), crate::ui::theme::CONTROL_HEIGHT);
         ui.set_width(340.0);
         close = crate::ui::controls::dialog_header(ui,pending.action.label(),crate::ui::controls::DialogIcon::Warning,true);
@@ -154,7 +169,7 @@ pub(super) fn show(
         };
         ui.label(description);
         if !valid { ui.add_space(8.0); ui.label(RichText::new("显示状态或连接已变化，请重新选择操作").color(crate::ui::theme::MUTED)); }
-        let (apply,cancel) = crate::ui::controls::dialog_actions(ui,Some(crate::ui::controls::DialogAction::new("确认").enabled(valid)),Some("取消"));
+        let (apply,cancel) = crate::ui::controls::dialog_actions(ui,Some(crate::ui::controls::DialogAction::new("确认").enabled(valid).danger(matches!(pending.action, Action::Remove { .. })).disabled_hint("显示状态或连接已变化，请重新选择操作")),Some("取消"));
         close |= cancel;
         {
             if apply {
@@ -173,10 +188,7 @@ pub(super) fn show(
             }
         }
     });
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-        close = true;
-    }
-    if close {
+    if close || modal.should_close() {
         ctx.data_mut(|d| d.remove::<Confirmation>(confirmation_id()));
     }
 }
@@ -190,7 +202,8 @@ pub(super) fn show_error(ctx: &egui::Context, handle: &StreamControlHandle) {
             .then_some(status.message.as_str())
     });
     if let Some(error) = error {
-        egui::Modal::new(egui::Id::new("display-topology-error"))
+        let mut dismiss = false;
+        let modal = egui::Modal::new(egui::Id::new("display-topology-error"))
             .frame(crate::ui::controls::dialog_frame())
             .show(ctx, |ui| {
                 ui.set_width(340.0);
@@ -207,10 +220,11 @@ pub(super) fn show_error(ctx: &egui::Context, handle: &StreamControlHandle) {
                     None,
                 )
                 .0;
-                if close || accept {
-                    handle.dismiss_display_topology();
-                    ctx.data_mut(|d| d.remove::<String>(local_id));
-                }
+                dismiss = close || accept;
             });
+        if dismiss || modal.should_close() {
+            handle.dismiss_display_topology();
+            ctx.data_mut(|d| d.remove::<String>(local_id));
+        }
     }
 }

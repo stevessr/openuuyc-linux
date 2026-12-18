@@ -72,11 +72,12 @@ pub(crate) fn normalize_rtx_source(
                 .all(|ext| !ext.payload.is_empty() && ext.payload.len() <= 255),
             "cannot rebuild invalid RTP extension"
         );
-        let two_byte = packet
-            .header
-            .extensions
-            .iter()
-            .any(|ext| ext.id >= 15 || ext.payload.len() > 16);
+        let two_byte = packet.header.extension_profile == 0x1000
+            || packet
+                .header
+                .extensions
+                .iter()
+                .any(|ext| ext.id >= 15 || ext.payload.len() > 16);
         ensure!(
             !two_byte || allow_mixed,
             "replacement requires two-byte extensions without allow-mixed"
@@ -257,12 +258,16 @@ impl RsFecReceiver {
         // A duplicate does not retry a block or replace its retained source.
         if !self.media_packets.contains_key(&sequence_number) && raw_rtp.len() <= MAX_SHARD_SIZE - 2
         {
-            let normalized = zero_mutable_extensions(raw_rtp, &self.mutable_extensions)
-                .ok_or_else(|| anyhow::anyhow!("invalid RSFEC source RTP header"))?;
-            let mut shard = [0u8; MAX_SHARD_SIZE];
-            shard[..2].copy_from_slice(&(normalized.len() as u16).to_be_bytes());
-            shard[2..2 + normalized.len()].copy_from_slice(&normalized);
-            let shard = Arc::new(shard);
+            let mut shard = Box::new([0u8; MAX_SHARD_SIZE]);
+            shard[..2].copy_from_slice(&(raw_rtp.len() as u16).to_be_bytes());
+            shard[2..2 + raw_rtp.len()].copy_from_slice(raw_rtp);
+            if !zero_mutable_extensions_in_place(
+                &mut shard[2..2 + raw_rtp.len()],
+                &self.mutable_extensions,
+            ) {
+                return Err(anyhow::anyhow!("invalid RSFEC source RTP header"));
+            }
+            let shard: Arc<[u8; MAX_SHARD_SIZE]> = Arc::from(shard);
             self.media_packets
                 .insert(sequence_number, Arc::clone(&shard));
             insert_sequence_ordered(&mut self.media_order, sequence_number);
@@ -368,26 +373,16 @@ impl RsFecReceiver {
         if block.sources.len() + block.repairs.len() < usize::from(header.k) {
             return RsFecRecovery::default();
         }
-        let existing: HashSet<_> = block.sources.keys().copied().collect();
-        let mut selected: Vec<_> = block
-            .sources
-            .iter()
-            .map(|(index, source)| (*index, source[..header.shard_size].to_vec()))
-            .chain(
-                block
-                    .repairs
-                    .iter()
-                    .map(|(index, repair)| (header.k + index, repair.clone())),
-            )
-            .take(usize::from(header.k))
-            .collect();
         let mut recovery = RsFecRecovery::default();
-        match cm256_decode_originals(header.k, header.m, header.shard_size, &mut selected) {
-            Ok(originals) => {
-                for (index, shard) in originals.into_iter().enumerate() {
-                    if existing.contains(&(index as u8)) {
-                        continue;
-                    }
+        match cm256_recover_missing(
+            header.k,
+            header.m,
+            header.shard_size,
+            &block.sources,
+            &block.repairs,
+        ) {
+            Ok(missing) => {
+                for (index, shard) in missing {
                     let size = usize::from(u16::from_be_bytes([shard[0], shard[1]]));
                     if !(12..=header.shard_size - 2).contains(&size) {
                         tracing::debug!(
@@ -454,46 +449,62 @@ impl RsFecReceiver {
 }
 
 fn insert_sequence_ordered(order: &mut VecDeque<u16>, sequence: u16) {
+    // O(1) fast path for in-order packets (99%+ of traffic).
+    if order
+        .back()
+        .is_none_or(|&last| (sequence.wrapping_sub(last) as i16) >= 0)
+    {
+        order.push_back(sequence);
+        return;
+    }
     let position = order
         .iter()
-        .position(|&value| (sequence.wrapping_sub(value) as i16) < 0)
-        .unwrap_or(order.len());
+        .rposition(|&value| (sequence.wrapping_sub(value) as i16) >= 0)
+        .map_or(0, |index| index + 1);
     order.insert(position, sequence);
 }
 fn sequence_distance(left: u16, right: u16) -> u16 {
     left.wrapping_sub(right).min(right.wrapping_sub(left))
 }
 
-pub(crate) fn zero_mutable_extensions(
-    raw_rtp: &[u8],
+pub(crate) fn zero_mutable_extensions_in_place(
+    raw_rtp: &mut [u8],
     mutable_extensions: &HashMap<u8, usize>,
-) -> Option<Vec<u8>> {
+) -> bool {
     if raw_rtp.len() < 12 || raw_rtp[0] >> 6 != 2 {
-        return None;
+        return false;
     }
-    let extension_offset = 12_usize.checked_add(usize::from(raw_rtp[0] & 0x0f) * 4)?;
-    if raw_rtp.len() < extension_offset || raw_rtp[0] & 0x10 == 0 {
-        return Some(raw_rtp.to_vec());
+    let Some(extension_offset) = 12_usize.checked_add(usize::from(raw_rtp[0] & 0x0f) * 4) else {
+        return false;
+    };
+    if raw_rtp.len() < extension_offset {
+        return false;
+    }
+    if raw_rtp[0] & 0x10 == 0 {
+        return true;
     }
     if raw_rtp.len() < extension_offset + 4 {
-        return None;
+        return false;
     }
     let profile = u16::from_be_bytes([raw_rtp[extension_offset], raw_rtp[extension_offset + 1]]);
-    let extension_bytes = usize::from(u16::from_be_bytes([
+    let Some(extension_bytes) = usize::from(u16::from_be_bytes([
         raw_rtp[extension_offset + 2],
         raw_rtp[extension_offset + 3],
     ]))
-    .checked_mul(4)?;
+    .checked_mul(4) else {
+        return false;
+    };
     let data_start = extension_offset + 4;
-    let data_end = data_start.checked_add(extension_bytes)?;
+    let Some(data_end) = data_start.checked_add(extension_bytes) else {
+        return false;
+    };
     if raw_rtp.len() < data_end {
-        return None;
+        return false;
     }
-    let mut normalized = raw_rtp.to_vec();
     let mut cursor = data_start;
     if profile == 0xbede {
         while cursor < data_end {
-            let header = normalized[cursor];
+            let header = raw_rtp[cursor];
             cursor += 1;
             let id = header >> 4;
             if id == 0 {
@@ -504,35 +515,43 @@ pub(crate) fn zero_mutable_extensions(
             }
             let length = usize::from(header & 0x0f) + 1;
             if cursor + length > data_end {
-                return None;
+                return false;
             }
             if let Some(preserve) = mutable_extensions.get(&id).copied() {
-                normalized[cursor + preserve.min(length)..cursor + length].fill(0);
+                raw_rtp[cursor + preserve.min(length)..cursor + length].fill(0);
             }
             cursor += length;
         }
     } else if profile & 0xfff0 == 0x1000 {
         while cursor < data_end {
-            let id = normalized[cursor];
+            let id = raw_rtp[cursor];
             cursor += 1;
             if id == 0 {
                 continue;
             }
             if cursor >= data_end {
-                return None;
+                return false;
             }
-            let length = usize::from(normalized[cursor]);
+            let length = usize::from(raw_rtp[cursor]);
             cursor += 1;
             if cursor + length > data_end {
-                return None;
+                return false;
             }
             if let Some(preserve) = mutable_extensions.get(&id).copied() {
-                normalized[cursor + preserve.min(length)..cursor + length].fill(0);
+                raw_rtp[cursor + preserve.min(length)..cursor + length].fill(0);
             }
             cursor += length;
         }
     }
-    Some(normalized)
+    true
+}
+
+pub(crate) fn zero_mutable_extensions(
+    raw_rtp: &[u8],
+    mutable_extensions: &HashMap<u8, usize>,
+) -> Option<Vec<u8>> {
+    let mut normalized = raw_rtp.to_vec();
+    zero_mutable_extensions_in_place(&mut normalized, mutable_extensions).then_some(normalized)
 }
 
 fn same_block(left: &RsFecHeader, right: &RsFecHeader) -> bool {
@@ -542,6 +561,161 @@ fn same_block(left: &RsFecHeader, right: &RsFecHeader) -> bool {
         && left.protected_ssrc == right.protected_ssrc
         && left.shard_size == right.shard_size
         && left.base_sequence == right.base_sequence
+}
+
+pub(crate) trait ByteSlice {
+    fn as_bytes(&self) -> &[u8];
+}
+impl ByteSlice for Arc<[u8; MAX_SHARD_SIZE]> {
+    fn as_bytes(&self) -> &[u8] {
+        &self[..]
+    }
+}
+impl ByteSlice for Vec<u8> {
+    fn as_bytes(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+/// Systematic CM256 recovery: XOR-subtracts known original shards from `r`
+/// repair shards and inverts only the `r x r` Cauchy submatrix (zero matrix
+/// inversion for single-packet loss `r == 1`), avoiding O(k^3) inversion and
+/// full `k`-shard copies on the Tokio video receive loop.
+pub(crate) fn cm256_recover_missing<S: ByteSlice>(
+    k: u8,
+    m: u8,
+    shard_size: usize,
+    sources: &BTreeMap<u8, S>,
+    repairs: &BTreeMap<u8, Vec<u8>>,
+) -> Result<Vec<(u8, Vec<u8>)>> {
+    let count = usize::from(k);
+    ensure!(count != 0, "CM256 requires non-zero k");
+    ensure!(u16::from(k) + u16::from(m) <= 256, "invalid CM256 k+m");
+
+    let missing_indices: Vec<u8> = (0..k).filter(|i| !sources.contains_key(i)).collect();
+    let r = missing_indices.len();
+    if r == 0 {
+        return Ok(Vec::new());
+    }
+    ensure!(repairs.len() >= r, "insufficient CM256 repair shards");
+
+    ensure!(
+        sources.keys().all(|&col| col < k),
+        "CM256 source index out of range"
+    );
+    ensure!(
+        repairs.keys().all(|&repair_idx| repair_idx < m),
+        "CM256 repair index out of range"
+    );
+    let chosen_repairs: Vec<(u8, &[u8])> = repairs
+        .iter()
+        .take(r)
+        .map(|(&repair_idx, shard)| (k + repair_idx, shard.as_slice()))
+        .collect();
+    ensure!(
+        chosen_repairs
+            .iter()
+            .all(|(_, shard)| shard.len() >= shard_size),
+        "short CM256 repair shard"
+    );
+    ensure!(
+        sources
+            .values()
+            .all(|shard| shard.as_bytes().len() >= shard_size),
+        "short CM256 source shard"
+    );
+
+    let rhs: Vec<Vec<u8>> = chosen_repairs
+        .iter()
+        .map(|&(row, repair)| {
+            let mut buf = repair[..shard_size].to_vec();
+            for (&col, src) in sources {
+                multiply_add(
+                    &mut buf,
+                    &src.as_bytes()[..shard_size],
+                    matrix_element(row, k, col),
+                );
+            }
+            buf
+        })
+        .collect();
+
+    if r == 1 {
+        let coeff = matrix_element(chosen_repairs[0].0, k, missing_indices[0]);
+        let inv = gf_inverse(coeff);
+        let mut out = vec![0_u8; shard_size];
+        multiply_add(&mut out, &rhs[0], inv);
+        return Ok(vec![(missing_indices[0], out)]);
+    }
+
+    let stride = r * 2;
+    let mut aug = vec![0_u8; r * stride];
+    for (i, &(row, _)) in chosen_repairs.iter().enumerate() {
+        let base = i * stride;
+        for (j, &col) in missing_indices.iter().enumerate() {
+            aug[base + j] = matrix_element(row, k, col);
+        }
+        aug[base + r + i] = 1;
+    }
+    invert_flat_matrix(&mut aug, r)?;
+
+    let mut recovered = Vec::with_capacity(r);
+    for (u, &orig_idx) in missing_indices.iter().enumerate() {
+        let mut out = vec![0_u8; shard_size];
+        let base = u * stride + r;
+        for (i, rhs_shard) in rhs.iter().enumerate() {
+            multiply_add(&mut out, rhs_shard, aug[base + i]);
+        }
+        recovered.push((orig_idx, out));
+    }
+    Ok(recovered)
+}
+
+fn invert_flat_matrix(matrix: &mut [u8], count: usize) -> Result<()> {
+    let stride = count * 2;
+    for column in 0..count {
+        let pivot = (column..count)
+            .find(|&row| matrix[row * stride + column] != 0)
+            .ok_or_else(|| anyhow::anyhow!("singular CM256 matrix"))?;
+        if pivot != column {
+            let (low, high) = if column < pivot {
+                (column, pivot)
+            } else {
+                (pivot, column)
+            };
+            let (left, right) = matrix.split_at_mut(high * stride);
+            left[low * stride..(low + 1) * stride].swap_with_slice(&mut right[..stride]);
+        }
+        let inverse = gf_inverse(matrix[column * stride + column]);
+        for value in &mut matrix[column * stride..(column + 1) * stride] {
+            *value = gf_multiply(*value, inverse);
+        }
+        for row in 0..count {
+            if row == column {
+                continue;
+            }
+            let coefficient = matrix[row * stride + column];
+            if coefficient == 0 {
+                continue;
+            }
+            if row < column {
+                let (top, bottom) = matrix.split_at_mut(column * stride);
+                let target = &mut top[row * stride..(row + 1) * stride];
+                let source = &bottom[..stride];
+                for (t, &s) in target.iter_mut().zip(source) {
+                    *t ^= gf_multiply(s, coefficient);
+                }
+            } else {
+                let (top, bottom) = matrix.split_at_mut(row * stride);
+                let source = &top[column * stride..(column + 1) * stride];
+                let target = &mut bottom[..stride];
+                for (t, &s) in target.iter_mut().zip(source) {
+                    *t ^= gf_multiply(s, coefficient);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn cm256_decode_originals(
@@ -663,7 +837,10 @@ fn matrix_element(row: u8, first_repair_row: u8, column: u8) -> u8 {
 }
 
 fn multiply_add(output: &mut [u8], input: &[u8], coefficient: u8) {
-    if coefficient == 0 {
+    let len = output.len().min(input.len());
+    let output = &mut output[..len];
+    let input = &input[..len];
+    if coefficient == 0 || len == 0 {
         return;
     }
     if coefficient == 1 {
@@ -674,8 +851,107 @@ fn multiply_add(output: &mut [u8], input: &[u8], coefficient: u8) {
     }
     let table = multiplication_table();
     let row = usize::from(coefficient) * 256;
+    #[cfg(target_arch = "x86_64")]
+    {
+        if len >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+            let mut low_lut = [0u8; 16];
+            let mut high_lut = [0u8; 16];
+            for i in 0..16 {
+                low_lut[i] = table[row + i];
+                high_lut[i] = table[row + (i << 4)];
+            }
+            // SAFETY: AVX2 support verified at runtime above.
+            let done = unsafe { multiply_add_avx2(output, input, &low_lut, &high_lut) };
+            for (o, i) in output[done..].iter_mut().zip(&input[done..]) {
+                *o ^= table[row + usize::from(*i)];
+            }
+            return;
+        }
+        if len >= 16 && std::arch::is_x86_feature_detected!("ssse3") {
+            let mut low_lut = [0u8; 16];
+            let mut high_lut = [0u8; 16];
+            for i in 0..16 {
+                low_lut[i] = table[row + i];
+                high_lut[i] = table[row + (i << 4)];
+            }
+            // SAFETY: SSSE3 support verified at runtime above.
+            let done = unsafe { multiply_add_ssse3(output, input, &low_lut, &high_lut) };
+            for (o, i) in output[done..].iter_mut().zip(&input[done..]) {
+                *o ^= table[row + usize::from(*i)];
+            }
+            return;
+        }
+    }
     for (output, input) in output.iter_mut().zip(input) {
         *output ^= table[row + usize::from(*input)];
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn multiply_add_avx2(
+    output: &mut [u8],
+    input: &[u8],
+    low_lut: &[u8; 16],
+    high_lut: &[u8; 16],
+) -> usize {
+    use std::arch::x86_64::*;
+    unsafe {
+        let low_tbl_128 = _mm_loadu_si128(low_lut.as_ptr().cast());
+        let high_tbl_128 = _mm_loadu_si128(high_lut.as_ptr().cast());
+        let low_tbl = _mm256_broadcastsi128_si256(low_tbl_128);
+        let high_tbl = _mm256_broadcastsi128_si256(high_tbl_128);
+        let mask_0f = _mm256_set1_epi8(0x0f);
+        let chunks = output.len() / 32;
+        for c in 0..chunks {
+            let off = c * 32;
+            let inp = _mm256_loadu_si256(input.as_ptr().add(off).cast());
+            let out = _mm256_loadu_si256(output.as_ptr().add(off).cast());
+            let lo = _mm256_and_si256(inp, mask_0f);
+            let hi = _mm256_and_si256(_mm256_srli_epi16(inp, 4), mask_0f);
+            let prod = _mm256_xor_si256(
+                _mm256_shuffle_epi8(low_tbl, lo),
+                _mm256_shuffle_epi8(high_tbl, hi),
+            );
+            _mm256_storeu_si256(
+                output.as_mut_ptr().add(off).cast(),
+                _mm256_xor_si256(out, prod),
+            );
+        }
+        chunks * 32
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn multiply_add_ssse3(
+    output: &mut [u8],
+    input: &[u8],
+    low_lut: &[u8; 16],
+    high_lut: &[u8; 16],
+) -> usize {
+    use std::arch::x86_64::*;
+    unsafe {
+        let low_tbl = _mm_loadu_si128(low_lut.as_ptr().cast());
+        let high_tbl = _mm_loadu_si128(high_lut.as_ptr().cast());
+        let mask_0f = _mm_set1_epi8(0x0f);
+        let chunks = output.len() / 16;
+        for c in 0..chunks {
+            let off = c * 16;
+            let inp = _mm_loadu_si128(input.as_ptr().add(off).cast());
+            let out = _mm_loadu_si128(output.as_ptr().add(off).cast());
+            let lo = _mm_and_si128(inp, mask_0f);
+            let hi = _mm_and_si128(_mm_srli_epi16(inp, 4), mask_0f);
+            let prod = _mm_xor_si128(
+                _mm_shuffle_epi8(low_tbl, lo),
+                _mm_shuffle_epi8(high_tbl, hi),
+            );
+            _mm_storeu_si128(
+                output.as_mut_ptr().add(off).cast(),
+                _mm_xor_si128(out, prod),
+            );
+        }
+        chunks * 16
     }
 }
 

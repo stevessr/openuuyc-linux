@@ -7,6 +7,7 @@ pub(super) struct Redactor {
     salt: [u8; 16],
     secrets: Regex,
     fields: Regex,
+    http_pii: Vec<Regex>,
     patterns: Vec<(&'static str, Regex)>,
     known: Vec<String>,
 }
@@ -22,6 +23,28 @@ impl Redactor {
                 r#"(?i)(?:password|passwd|verification[_-]?code|verify[_-]?code|auth[_-]?code|access[_-]?token|refresh[_-]?token|authorization|cookie|secret|private[_-]?key|ice[_-]?(?:pwd|ufrag)|credential|signature|(?:\b|_)sign\b|\btoken\b|\bbody\b|\bpayload\b|\bsdp\b|验证码|密码)"#,
             )?,
             fields: Regex::new(r#"\b([A-Za-z_][A-Za-z0-9_]*)=("(?:\\.|[^"\\])*"|[^\s,;]+)"#)?,
+            http_pii: vec![
+                // Tracing-escaped JSON string values inside request_body/response_body.
+                Regex::new(
+                    r#"(?i)(\\"(?:user_id|guest_id|device_id|nickname|alias|device_name|remark|mobile|phone|email|username|hostname)\\"\s*:\s*\\")((?:\\\\\\"|\\\\\\\\|\\\\.|[^\\"])*)(\\")"#,
+                )?,
+                // Unescaped JSON string values.
+                Regex::new(
+                    r#"(?i)("(?:user_id|guest_id|device_id|nickname|alias|device_name|remark|mobile|phone|email|username|hostname)"\s*:\s*")((?:\\.|[^"\\])*)(")"#,
+                )?,
+                // Numeric user/phone IDs in either escaped or unescaped JSON.
+                Regex::new(
+                    r#"(?i)((?:\\?")(?:user_id|guest_id|mobile|phone)(?:\\?")\s*:\s*)(\d{5,})()"#,
+                )?,
+                // Tracing-escaped header pairs inside http_headers.
+                Regex::new(
+                    r#"(?i)(\[\\"(?:x-param-user-id|x-param-device-id|x-param-guest-id)\\"\s*,\s*\\")((?:\\\\\\"|\\\\\\\\|\\\\.|[^\\"])*)(\\"\])"#,
+                )?,
+                // Unescaped header pairs inside http_headers.
+                Regex::new(
+                    r#"(?i)(\["(?:x-param-user-id|x-param-device-id|x-param-guest-id)"\s*,\s*")((?:\\.|[^"\\])*)("\])"#,
+                )?,
+            ],
             patterns: vec![
                 (
                     "url",
@@ -122,6 +145,20 @@ impl Redactor {
                 }
             })
             .into_owned();
+        if http_record {
+            for re in &self.http_pii {
+                s = re
+                    .replace_all(&s, |c: &Captures<'_>| {
+                        let value = &c[2];
+                        if value.is_empty() || value == "<redacted>" {
+                            c[0].to_owned()
+                        } else {
+                            format!("{}{}{}", &c[1], self.alias("pii", value), &c[3])
+                        }
+                    })
+                    .into_owned();
+            }
+        }
         for (kind, re) in &self.patterns {
             s = re
                 .replace_all(&s, |c: &Captures<'_>| {

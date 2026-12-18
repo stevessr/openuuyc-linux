@@ -248,11 +248,7 @@ impl TimestampUnwrapper {
         if raw == previous_raw {
             return previous;
         }
-        if previous + forward <= i64::from(u32::MAX) {
-            previous + forward
-        } else {
-            previous + forward - (1_i64 << 32)
-        }
+        previous + forward - (1_i64 << 32)
     }
 
     fn unwrap(&mut self, raw: u32) -> i64 {
@@ -303,7 +299,9 @@ impl TimestampExtrapolator {
         self.count = 0;
         self.positive = 0.0;
         self.negative = 0.0;
-        // 350D5C deliberately leaves last_accepted (+112/+120) unchanged.
+        // Clear last_accepted alongside unwrapper so a 32-bit RTP timestamp wrap
+        // followed by a 10s static-desktop reset does not reject packets for 13.25h.
+        self.last_accepted = None;
     }
 
     fn update(&mut self, now_us: i64, timestamp: u32) {
@@ -379,8 +377,9 @@ struct InterFrameDelay {
 
 impl InterFrameDelay {
     fn update(&mut self, timestamp: u32, arrived_us: i64) -> Option<i64> {
-        let unwrapped = self.unwrapper.unwrap(timestamp);
+        let unwrapped = self.unwrapper.peek(timestamp);
         let Some((last, last_arrival)) = self.previous else {
+            let unwrapped = self.unwrapper.unwrap(timestamp);
             self.previous = Some((unwrapped, arrived_us));
             return Some(0);
         };
@@ -393,6 +392,7 @@ impl InterFrameDelay {
         if unwrapped < last || !ahead {
             return None;
         }
+        let unwrapped = self.unwrapper.unwrap(timestamp);
         self.previous = Some((unwrapped, arrived_us));
         Some(arrived_us - last_arrival - (unwrapped - last) * 1000 / 90)
     }

@@ -151,7 +151,7 @@ impl State {
         }
         // Linux 上零输出时枚举会直接报错（`capture::screens` 把「一块屏都没有」当
         // 异常），而兜底屏要的正是这个状态，所以先按拓扑判断有没有屏。
-        let targets = Topology::query(true)?.metadata()?;
+        let targets = Topology::query_active_or_empty()?.metadata()?;
         let has_display = targets.iter().any(|t| {
             // Linux 的连接但没启用的输出采集不到，不算「有屏」。
             (t.available && (cfg!(windows) || t.active))
@@ -180,10 +180,17 @@ impl State {
                 .as_ref()
                 .and_then(|p| p.local_resolution.as_ref()),
         );
-        let virtual_size = if choice == 0 {
-            size(options.virtual_initial.as_ref())
-        } else {
-            local
+        let chosen = size(
+            options
+                .params
+                .as_ref()
+                .and_then(|p| p.chosen_resolution.as_ref()),
+        );
+        let virtual_initial = size(options.virtual_initial.as_ref());
+        let virtual_size = match choice {
+            4 => chosen.or(local).or(virtual_initial),
+            0 => virtual_initial.or(local),
+            _ => local.or(virtual_initial),
         }
         .unwrap_or((1920, 1080));
         let mut automatic = None;
@@ -227,6 +234,13 @@ impl State {
                 !options.force_virtual,
                 "Linux 被控端还不支持「只用虚拟屏启动」：物理显示器没法下线，请改用普通连接"
             );
+            let requested_hz = options
+                .virtual_modes
+                .iter()
+                .filter_map(|m| u32::try_from(m.vsync).ok())
+                .filter(|&hz| (30..=240).contains(&hz))
+                .max()
+                .unwrap_or(if cfg!(windows) { 144 } else { 165 });
             let result = validate_modes(&[virtual_size]).and_then(|()| {
                 self.create(
                     Virtual {
@@ -234,7 +248,7 @@ impl State {
                         identity: None,
                         width: virtual_size.0,
                         height: virtual_size.1,
-                        hz: 165,
+                        hz: requested_hz,
                         dpi: 0,
                         kind: 3,
                         resolution_type: choice.max(1),

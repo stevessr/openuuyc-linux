@@ -27,6 +27,7 @@ pub fn terminal_attach(session: Option<&str>, list: bool, new: bool) -> anyhow::
     crate::features::host::terminal::local::run_client(session, list, new)
 }
 
+
 /// Install (or remove) the running Linux build in the current user's desktop
 /// environment: `~/.local/bin`, a desktop entry, icon and `uuremote://`
 /// handler. No root rights are required and user data is never touched.
@@ -51,6 +52,7 @@ pub fn terminal_controller(
 ) -> anyhow::Result<()> {
     crate::features::terminal::cli::run(session, list, new, device, device_id, via_gui)
 }
+
 
 /// Linux: after a resume the control center exits to drop a GPU device the
 /// sleep left slow (`ui::relaunch`); this replaces the finished process with
@@ -94,8 +96,22 @@ pub fn uninstall_application(parent: Option<u32>) -> anyhow::Result<()> {
     app::maintenance::uninstall(parent).inspect_err(app::maintenance::report_error)
 }
 #[cfg(windows)]
-pub fn update_application(silent: bool, no_elevate: bool) -> anyhow::Result<bool> {
-    app::maintenance::update(silent, no_elevate)
+pub fn update_application(
+    silent: bool,
+    no_elevate: bool,
+    relaunch_gui: bool,
+) -> anyhow::Result<bool> {
+    app::maintenance::update(silent, no_elevate, relaunch_gui)
+}
+#[cfg(windows)]
+pub fn apply_service_update(
+    owner: String,
+    stage: String,
+    wait_pid: Option<u32>,
+    resume: bool,
+    relaunch_session: Option<u32>,
+) -> anyhow::Result<bool> {
+    app::maintenance::apply_service_update(owner, stage, wait_pid, resume, relaunch_session)
 }
 #[cfg(windows)]
 pub fn update_error_code(error: &anyhow::Error) -> i32 {
@@ -132,6 +148,10 @@ pub fn input_agent(pipe: &str, parent: u32) -> anyhow::Result<()> {
 #[cfg(windows)]
 pub fn capture_agent(pipe: &str, parent: u32) -> anyhow::Result<()> {
     crate::platform::windows::capture_service::agent(pipe, parent)
+}
+#[cfg(windows)]
+pub fn terminal_daemon() -> anyhow::Result<()> {
+    crate::features::terminal::host::daemon::run()
 }
 #[cfg(windows)]
 pub use crate::platform::windows::components::{
@@ -226,4 +246,33 @@ pub fn unattended(role: UnattendedRole) -> anyhow::Result<()> {
 /// Internal crash-recovery role of the same executable.
 pub fn display_recovery(token: &str) -> anyhow::Result<()> {
     crate::features::host::displays::recovery::watch(token)
+}
+
+/// Internal crash-recovery watchdog for Linux X11 CRTC gamma privacy screen.
+#[cfg(target_os = "linux")]
+pub fn privacy_recovery() -> anyhow::Result<()> {
+    crate::platform::linux::privacy_screen::run_recovery_watchdog()
+}
+
+/// Process-isolated encoder capability probe worker (`probe-encoders`).
+pub fn probe_encoders(
+    adapter: u64,
+    vendor: u32,
+    gpu_compatibility: bool,
+    software: bool,
+) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    {
+        crate::platform::windows::encoder::run_probe_worker(
+            adapter,
+            vendor,
+            gpu_compatibility,
+            software,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (adapter, vendor, gpu_compatibility, software);
+        anyhow::bail!("Linux 端不需要独立编码器探测子进程")
+    }
 }

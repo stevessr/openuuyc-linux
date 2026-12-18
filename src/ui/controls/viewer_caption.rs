@@ -34,16 +34,24 @@ pub(crate) enum ViewerCaptionIcon {
     Plugins,
     Annotation,
     OneToOne,
+    Fullscreen,
+    ExitFullscreen,
     Mouse,
     Microphone,
     Clipboard,
+    Privacy,
     Quality,
-    Fullscreen,
-    ExitFullscreen,
     Minimize,
     Maximize,
     Restore,
     Close,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ViewerCaptionState {
+    Off,
+    Standby { warning: bool },
+    Active,
 }
 
 pub(crate) fn viewer_caption_button(
@@ -52,57 +60,103 @@ pub(crate) fn viewer_caption_button(
     selected: bool,
     tooltip: &str,
 ) -> egui::Response {
-    let size = if matches!(
+    viewer_caption_button_state(
+        ui,
         icon,
-        ViewerCaptionIcon::Fullscreen | ViewerCaptionIcon::ExitFullscreen
-    ) {
-        egui::vec2(
-            theme::VIEWER_FULLSCREEN_BUTTON_WIDTH,
-            theme::WINDOW_TITLE_CONTENT_HEIGHT,
-        )
-    } else {
-        egui::Vec2::splat(theme::VIEWER_CAPTION_BUTTON)
-    };
-    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+        if selected {
+            ViewerCaptionState::Active
+        } else {
+            ViewerCaptionState::Off
+        },
+        tooltip,
+    )
+}
+
+pub(crate) fn viewer_caption_button_state(
+    ui: &mut egui::Ui,
+    icon: ViewerCaptionIcon,
+    state: ViewerCaptionState,
+    tooltip: &str,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(
+        egui::Vec2::splat(theme::VIEWER_CAPTION_BUTTON),
+        egui::Sense::click(),
+    );
     let fill = if !ui.is_enabled() {
         egui::Color32::TRANSPARENT
     } else if matches!(icon, ViewerCaptionIcon::Close) && response.hovered() {
         crate::ui::theme::DANGER_FILL
-    } else if selected {
+    } else if matches!(state, ViewerCaptionState::Active) {
         crate::ui::theme::SELECTED
     } else if response.hovered() {
         theme::HOVER
     } else {
         egui::Color32::TRANSPARENT
     };
-    ui.painter()
-        .rect_filled(rect, rect.height().min(rect.width()) / 2.0, fill);
+    ui.painter().rect_filled(rect, rect.height().min(rect.width()) / 2.0, fill);
+    if ui.is_enabled()
+        && let ViewerCaptionState::Standby { warning } = state
+    {
+        ui.painter().rect_stroke(
+            rect.shrink(0.5),
+            theme::CONTROL_RADIUS,
+            egui::Stroke::new(
+                1.0,
+                if warning {
+                    theme::AMBER
+                } else {
+                    theme::BORDER_FOCUS
+                },
+            ),
+            egui::StrokeKind::Inside,
+        );
+    }
     let color = if !ui.is_enabled() {
         theme::DISABLED
     } else if matches!(icon, ViewerCaptionIcon::Close) && response.hovered() {
         theme::ON_DANGER
-    } else if selected {
-        theme::ON_SELECTED
-    } else if response.hovered() {
+    } else if matches!(state, ViewerCaptionState::Active) {
+        crate::ui::theme::ACCENT
+    } else if matches!(state, ViewerCaptionState::Standby { warning: true }) {
+        theme::AMBER
+    } else if matches!(state, ViewerCaptionState::Standby { warning: false }) || response.hovered()
+    {
         theme::TEXT
     } else {
         crate::ui::theme::MUTED
     };
     paint_caption_icon(ui.painter(), rect, icon, color);
+    if ui.is_enabled()
+        && let ViewerCaptionState::Standby { warning } = state
+    {
+        ui.painter().circle_filled(
+            rect.right_top() + egui::vec2(-5.0, 5.0),
+            2.0,
+            if warning { theme::AMBER } else { theme::ACCENT },
+        );
+    }
+    let response = if ui.is_enabled() {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    };
+    let accessible_label = if tooltip.is_empty() {
+        match icon {
+            ViewerCaptionIcon::Minimize => "最小化",
+            ViewerCaptionIcon::Maximize => "最大化",
+            ViewerCaptionIcon::Restore => "还原",
+            ViewerCaptionIcon::Fullscreen => "全屏",
+            ViewerCaptionIcon::ExitFullscreen => "退出全屏",
+            ViewerCaptionIcon::Close => "关闭",
+            _ => "窗口操作",
+        }
+    } else {
+        tooltip
+    };
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), accessible_label)
+    });
     if tooltip.is_empty() {
-        response.widget_info(|| {
-            egui::WidgetInfo::labeled(
-                egui::WidgetType::Button,
-                ui.is_enabled(),
-                match icon {
-                    ViewerCaptionIcon::Minimize => "最小化",
-                    ViewerCaptionIcon::Fullscreen => "全屏",
-                    ViewerCaptionIcon::ExitFullscreen => "退出全屏",
-                    ViewerCaptionIcon::Close => "关闭",
-                    _ => "窗口操作",
-                },
-            )
-        });
         response
     } else {
         response.on_hover_text(tooltip)
@@ -174,6 +228,36 @@ fn paint_caption_icon(
                 egui::StrokeKind::Inside,
             );
         }
+        ViewerCaptionIcon::Fullscreen => {
+            for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                let outer = center + egui::vec2(x * 6.5, y * 5.5);
+                let inner = center + egui::vec2(x * 2.5, y * 2.0);
+                painter.line_segment([inner, outer], stroke);
+                painter.line(
+                    vec![
+                        outer - egui::vec2(x * 3.5, 0.0),
+                        outer,
+                        outer - egui::vec2(0.0, y * 3.5),
+                    ],
+                    stroke,
+                );
+            }
+        }
+        ViewerCaptionIcon::ExitFullscreen => {
+            for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                let corner = center + egui::vec2(x * 2.5, y * 2.0);
+                let outer = center + egui::vec2(x * 6.5, y * 5.5);
+                painter.line_segment([outer, corner], stroke);
+                painter.line(
+                    vec![
+                        corner + egui::vec2(x * 3.5, 0.0),
+                        corner,
+                        corner + egui::vec2(0.0, y * 3.5),
+                    ],
+                    stroke,
+                );
+            }
+        }
         ViewerCaptionIcon::Mouse => {
             let body = egui::Rect::from_center_size(center, egui::vec2(11.0, 16.0));
             painter.rect_stroke(body, 5.0, stroke, egui::StrokeKind::Inside);
@@ -206,6 +290,28 @@ fn paint_caption_icon(
                 color,
             );
         }
+        ViewerCaptionIcon::Privacy => {
+            // Crisp shield silhouette + hidden eye slash representing Privacy Screen & Security.
+            painter.add(egui::Shape::closed_line(
+                vec![
+                    center + egui::vec2(0.0, -7.5),
+                    center + egui::vec2(6.5, -4.8),
+                    center + egui::vec2(5.5, 2.2),
+                    center + egui::vec2(0.0, 7.5),
+                    center + egui::vec2(-5.5, 2.2),
+                    center + egui::vec2(-6.5, -4.8),
+                ],
+                stroke,
+            ));
+            painter.circle_stroke(center + egui::vec2(0.0, -0.3), 2.2, stroke);
+            painter.line_segment(
+                [
+                    center + egui::vec2(-3.6, 3.3),
+                    center + egui::vec2(3.6, -3.9),
+                ],
+                stroke,
+            );
+        }
         ViewerCaptionIcon::Quality => {
             for (offset, knob) in [(-5.0, -3.0), (0.0, 4.0), (5.0, -1.0)] {
                 painter.line_segment(
@@ -216,25 +322,6 @@ fn paint_caption_icon(
                     stroke,
                 );
                 painter.circle_filled(egui::pos2(center.x + knob, center.y + offset), 2.0, color);
-            }
-        }
-        ViewerCaptionIcon::Fullscreen | ViewerCaptionIcon::ExitFullscreen => {
-            let exiting = matches!(icon, ViewerCaptionIcon::ExitFullscreen);
-            let (distance, direction) = if exiting {
-                (egui::vec2(3.0, 2.0), 1.0)
-            } else {
-                (egui::vec2(7.0, 6.0), -1.0)
-            };
-            for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-                let corner = center + egui::vec2(x * distance.x, y * distance.y);
-                painter.line(
-                    vec![
-                        corner + egui::vec2(x * 4.0 * direction, 0.0),
-                        corner,
-                        corner + egui::vec2(0.0, y * 4.0 * direction),
-                    ],
-                    stroke,
-                );
             }
         }
         ViewerCaptionIcon::Minimize => {
@@ -260,8 +347,17 @@ fn paint_caption_icon(
                 egui::vec2(9.0, 8.0),
             );
             let front = back.translate(egui::vec2(-2.5, 2.5));
-            painter.rect_stroke(back, 0.5, stroke, egui::StrokeKind::Inside);
-            painter.rect_filled(front, 0.0, crate::ui::theme::SIDEBAR);
+            let inset = 0.5;
+            painter.line(
+                vec![
+                    egui::pos2(back.left() + inset, front.top()),
+                    egui::pos2(back.left() + inset, back.top() + inset),
+                    egui::pos2(back.right() - inset, back.top() + inset),
+                    egui::pos2(back.right() - inset, back.bottom() - inset),
+                    egui::pos2(front.right(), back.bottom() - inset),
+                ],
+                stroke,
+            );
             painter.rect_stroke(front, 0.5, stroke, egui::StrokeKind::Inside);
         }
         ViewerCaptionIcon::Close => {
