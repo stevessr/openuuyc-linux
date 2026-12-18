@@ -432,6 +432,7 @@ fn main() -> Result<()> {
             command: PicoVrCommand::Launch { .. },
         } => Commands::Gui {
             background: false,
+            service_launched: false,
             fps: None,
             codec: None,
             hardware_decode: None,
