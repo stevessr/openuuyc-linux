@@ -47,6 +47,11 @@ impl EasyTierSourceMode {
             Self::ManagedOnly => "内置拉起",
         }
     }
+    /// Whether managed-instance settings (managed RPC, launch parameters,
+    /// switches) should be shown for this source mode.
+    pub fn shows_managed_settings(self) -> bool {
+        self != Self::ExternalOnly
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -362,6 +367,12 @@ impl EasyTierSnapshot {
             return false;
         }
         !self.external_reachable || self.mode == EasyTierSourceMode::ManagedOnly
+    }
+
+    /// Show the managed-instance status chip in the top switcher bar only when
+    /// managed mode is enabled/possible or a managed process is currently running.
+    pub fn show_managed_status_chip(&self, mode: EasyTierSourceMode) -> bool {
+        mode.shows_managed_settings() || self.managed_status.running
     }
 }
 
@@ -2314,7 +2325,8 @@ mod tests {
         assert!(ext_down_auto.show_header_launch_button());
         assert!(ext_down_auto.show_managed_tab_launch_button());
 
-        // ExternalOnly mode never shows launch buttons even when local daemon is down.
+        // ExternalOnly mode never shows launch buttons or managed settings,
+        // and hides the managed status chip unless a managed process is still running.
         let ext_down_only = EasyTierSnapshot {
             mode: EasyTierSourceMode::ExternalOnly,
             state: EasyTierState::Unreachable,
@@ -2323,6 +2335,15 @@ mod tests {
         };
         assert!(!ext_down_only.show_header_launch_button());
         assert!(!ext_down_only.show_managed_tab_launch_button());
+        assert!(!EasyTierSourceMode::ExternalOnly.shows_managed_settings());
+        assert!(EasyTierSourceMode::Auto.shows_managed_settings());
+        assert!(EasyTierSourceMode::ManagedOnly.shows_managed_settings());
+        assert!(!ext_down_only.show_managed_status_chip(EasyTierSourceMode::ExternalOnly));
+        assert!(ext_down_only.show_managed_status_chip(EasyTierSourceMode::Auto));
+
+        let mut ext_only_with_leftover = ext_down_only;
+        ext_only_with_leftover.managed_status.running = true;
+        assert!(ext_only_with_leftover.show_managed_status_chip(EasyTierSourceMode::ExternalOnly));
 
         // ManagedOnly manual override while local daemon is running: header stays clean,
         // while Managed tab still permits explicit start.

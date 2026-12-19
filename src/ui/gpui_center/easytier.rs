@@ -825,7 +825,10 @@ impl ControlCenter {
                                         })),
                                 )
                             })
-                            .when(snap.show_header_launch_button(), |el| {
+                            .when(
+                                et.config.mode.shows_managed_settings()
+                                    && snap.show_header_launch_button(),
+                                |el| {
                                 el.child(
                                     material_button(
                                         "et-hdr-start-managed",
@@ -945,21 +948,23 @@ impl ControlCenter {
                                     }
                                 )),
                             )
-                            .child(
-                                status_chip(if managed_running {
-                                    StatusKind::Tonal
-                                } else {
-                                    StatusKind::Neutral
-                                })
-                                .child(if let Some(pid) = snap.managed_status.pid {
-                                    format!(
-                                        "内置 {} · PID {pid}",
-                                        snap.managed_status.rpc_portal
-                                    )
-                                } else {
-                                    format!("内置 {} · 未启动", snap.managed_rpc)
-                                }),
-                            ),
+                            .when(snap.show_managed_status_chip(et.config.mode), |el| {
+                                el.child(
+                                    status_chip(if managed_running {
+                                        StatusKind::Tonal
+                                    } else {
+                                        StatusKind::Neutral
+                                    })
+                                    .child(if let Some(pid) = snap.managed_status.pid {
+                                        format!(
+                                            "内置 {} · PID {pid}",
+                                            snap.managed_status.rpc_portal
+                                        )
+                                    } else {
+                                        format!("内置 {} · 未启动", snap.managed_rpc)
+                                    }),
+                                )
+                            }),
                     ),
             ))
             // Fallback / Error / Feedback banners
@@ -1039,7 +1044,11 @@ impl ControlCenter {
                     .items([
                         TabItem::new("peers", "节点与配对").icon(sym("lan")),
                         TabItem::new("relays", "中继与转发").icon(sym("alt_route")),
-                        TabItem::new("managed", "内置实例").icon(sym("rocket_launch")),
+                        if et.config.mode.shows_managed_settings() {
+                            TabItem::new("managed", "内置实例").icon(sym("rocket_launch"))
+                        } else {
+                            TabItem::new("managed", "连接配置").icon(sym("tune"))
+                        },
                         TabItem::new("node", "本机与安全").icon(sym("verified_user")),
                     ])
                     .selected(et.tab.key())
@@ -1180,6 +1189,11 @@ impl ControlCenter {
         let preflight_running =
             self.easytier.preflight_busy.as_deref() == Some(peer_key.as_str());
         let any_preflight = self.easytier.preflight_busy.is_some();
+        let is_bound = self
+            .easytier
+            .pairings
+            .iter()
+            .any(|p| p.remote_ip == peer.ipv4 || (!peer.id.is_empty() && p.remote_id == peer.id));
 
         let hop_info = if !peer.next_hop_hostname.is_empty() && peer.path == OverlayPath::Relay {
             format!(
@@ -1193,10 +1207,13 @@ impl ControlCenter {
             "默认隧道".into()
         };
 
-        let meta_line = format!(
-            "虚拟 IP {} · Peer ID {} · {} · NAT {} · 收 {} / 发 {}",
-            peer.ipv4, peer.id, hop_info, peer.nat_type, peer.rx_bytes, peer.tx_bytes
-        );
+        let meta_segments = [
+            format!("虚拟 IP {}", peer.ipv4),
+            format!("Peer ID {}", peer.id),
+            hop_info,
+            format!("NAT {}", peer.nat_type),
+            format!("收 {} / 发 {}", peer.rx_bytes, peer.tx_bytes),
+        ];
 
         let ip_for_copy = peer.ipv4.clone();
         let host_for_copy = peer.hostname.clone();
@@ -1224,7 +1241,7 @@ impl ControlCenter {
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap(px(4.0))
+                                .gap(px(6.0))
                                 .flex_1()
                                 .min_w(px(260.0))
                                 .child(
@@ -1264,14 +1281,22 @@ impl ControlCenter {
                                 )
                                 .child(
                                     div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_x(px(10.0))
+                                        .gap_y(px(2.0))
                                         .text_size(TEXT_AUX)
                                         .text_color(color(ColorRole::ON_SURFACE_VARIANT))
-                                        .child(meta_line),
+                                        .children(meta_segments.into_iter().map(|seg| {
+                                            div().whitespace_nowrap().child(seg)
+                                        })),
                                 ),
                         )
                         .child(
                             div()
                                 .flex()
+                                .flex_shrink_0()
                                 .flex_wrap()
                                 .items_center()
                                 .gap(px(6.0))
@@ -1322,9 +1347,17 @@ impl ControlCenter {
                                 .child(
                                     material_button(("et-bind-peer", idx), ButtonVariant::Tonal)
                                         .button_size(ButtonSize::ExtraSmall)
-                                        .icon(sym("link"))
-                                        .disabled(local_node.is_none())
-                                        .child("绑定 UU 设备")
+                                        .icon(sym(if is_bound {
+                                            "check_circle"
+                                        } else {
+                                            "link"
+                                        }))
+                                        .disabled(is_bound || local_node.is_none())
+                                        .child(if is_bound {
+                                            "已绑定"
+                                        } else {
+                                            "绑定 UU 设备"
+                                        })
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.easytier.bind_device_id_input.update(
                                                 cx,
@@ -1828,6 +1861,7 @@ impl ControlCenter {
                             .child(
                                 div().flex_1().min_w(px(280.0)).child(
                                     TextField::new("et-conn-input", &et.connector_input)
+                                        .w_full()
                                         .outlined()
                                         .label("新增连接器 URI")
                                         .placeholder("例如 tcp://198.51.100.1:11010 或 quic://...")
@@ -1896,8 +1930,9 @@ impl ControlCenter {
                                     ),
                             )
                             .child(
-                                div().w(px(210.0)).child(
+                                div().flex_1().min_w(px(190.0)).child(
                                     TextField::new("et-pf-bind", &et.pf_bind_input)
+                                        .w_full()
                                         .outlined()
                                         .label("本地监听地址")
                                         .placeholder("127.0.0.1:8080")
@@ -1905,8 +1940,9 @@ impl ControlCenter {
                                 ),
                             )
                             .child(
-                                div().w(px(210.0)).child(
+                                div().flex_1().min_w(px(190.0)).child(
                                     TextField::new("et-pf-dst", &et.pf_dst_input)
+                                        .w_full()
                                         .outlined()
                                         .label("叠加网目标地址")
                                         .placeholder("10.144.144.254:22")
@@ -1958,20 +1994,34 @@ impl ControlCenter {
         let snap = &et.snapshot;
         let st = &snap.managed_status;
         let busy = et.loading || et.mutating;
+        let show_managed = et.config.mode.shows_managed_settings();
 
-        let status_chip_kind = if st.running {
-            StatusKind::Success
-        } else if !st.core_installed {
-            StatusKind::Danger
+        let (status_chip_kind, status_label) = if show_managed {
+            let kind = if st.running {
+                StatusKind::Success
+            } else if !st.core_installed {
+                StatusKind::Danger
+            } else {
+                StatusKind::Neutral
+            };
+            let label = if let Some(pid) = st.pid {
+                format!("运行中 · PID {pid} · RPC {}", st.rpc_portal)
+            } else if !st.core_installed {
+                "系统未安装 /usr/bin/easytier-core".to_owned()
+            } else {
+                format!("未启动 · 预留 RPC {}", snap.managed_rpc)
+            };
+            (kind, label)
+        } else if snap.external_reachable {
+            (
+                StatusKind::Success,
+                format!("本地实例在线 · {}", snap.external_rpc),
+            )
         } else {
-            StatusKind::Neutral
-        };
-        let status_label = if let Some(pid) = st.pid {
-            format!("运行中 · PID {pid} · RPC {}", st.rpc_portal)
-        } else if !st.core_installed {
-            "系统未安装 /usr/bin/easytier-core".to_owned()
-        } else {
-            format!("未启动 · 预留 RPC {}", snap.managed_rpc)
+            (
+                StatusKind::Neutral,
+                format!("本地实例未运行 · {}", snap.external_rpc),
+            )
         };
 
         div()
@@ -1979,7 +2029,7 @@ impl ControlCenter {
             .flex_col()
             .gap(px(16.0))
             .w_full()
-            // Card 1: Dual RPC Portal & Lifecycle Controls
+            // Card 1: RPC Portal Configuration
             .child(m3_card(
                 "et-mgd-rpc-card",
                 CardVariant::Elevated,
@@ -1996,44 +2046,106 @@ impl ControlCenter {
                             .items_center()
                             .justify_between()
                             .gap(px(10.0))
-                            .child(section_title("et-mgd-rpc-title", "实例来源与独立回环 RPC"))
+                            .child(section_title(
+                                "et-mgd-rpc-title",
+                                if show_managed {
+                                    "实例来源与独立回环 RPC"
+                                } else {
+                                    "本地已有实例 RPC"
+                                },
+                            ))
                             .child(status_chip(status_chip_kind).child(status_label)),
                     )
                     .child(
                         div()
                             .text_size(TEXT_AUX)
                             .text_color(color(ColorRole::ON_SURFACE_VARIANT))
-                            .child(
-                                "外部本地实例与内置托管实例使用不同回环端口，互不干扰。自动模式下优先探测本地已有实例，仅在不可达时才回退内置实例。",
-                            ),
+                            .child(if show_managed {
+                                "外部本地实例与内置托管实例使用不同回环端口，互不干扰。自动模式下优先探测本地已有实例，仅在不可达时才回退内置实例。"
+                            } else {
+                                "当前为「仅本地已有」模式，仅通过本机回环 RPC 连接已运行的 EasyTier 守护进程，不会自动或手动拉起内置实例。"
+                            }),
                     )
                     .child(
                         div()
                             .flex()
                             .flex_wrap()
+                            .w_full()
                             .gap(px(12.0))
                             .child(
-                                div().flex_1().min_w(px(220.0)).child(
+                                div().flex_1().min_w(px(240.0)).child(
                                     TextField::new("et-ext-rpc-input", &et.external_rpc_input)
+                                        .w_full()
                                         .outlined()
-                                        .label("本地已有实例 RPC（优先）")
+                                        .label(if show_managed {
+                                            "本地已有实例 RPC（优先）"
+                                        } else {
+                                            "本地已有实例 RPC"
+                                        })
                                         .placeholder(DEFAULT_RPC_PORTAL)
                                         .disabled(busy),
                                 ),
                             )
-                            .child(
-                                div().flex_1().min_w(px(220.0)).child(
-                                    TextField::new("et-mgd-rpc-input", &et.managed_rpc_input)
-                                        .outlined()
-                                        .label("内置拉起实例 RPC（独立回环）")
-                                        .placeholder(DEFAULT_MANAGED_RPC_PORTAL)
-                                        .disabled(busy),
-                                ),
-                            ),
-                    ),
+                            .when(show_managed, |el| {
+                                el.child(
+                                    div().flex_1().min_w(px(240.0)).child(
+                                        TextField::new("et-mgd-rpc-input", &et.managed_rpc_input)
+                                            .w_full()
+                                            .outlined()
+                                            .label("内置拉起实例 RPC（独立回环）")
+                                            .placeholder(DEFAULT_MANAGED_RPC_PORTAL)
+                                            .disabled(busy),
+                                    ),
+                                )
+                            }),
+                    )
+                    .when(!show_managed, |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(10.0))
+                                .pt(px(2.0))
+                                .child(
+                                    material_button("et-ext-rpc-save-btn", ButtonVariant::Tonal)
+                                        .button_size(ButtonSize::Medium)
+                                        .icon(sym("save"))
+                                        .disabled(busy)
+                                        .child("保存 RPC 并刷新")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let cfg = this.collect_easytier_config(cx);
+                                            if this.persist_easytier_config(cfg, cx) {
+                                                this.easytier.feedback = Some((
+                                                    FeedbackTone::Info,
+                                                    "已保存本地 EasyTier RPC 配置".into(),
+                                                ));
+                                                this.refresh_easytier(cx);
+                                            }
+                                        })),
+                                )
+                                .when(st.running, |el| {
+                                    el.child(
+                                        material_button(
+                                            "et-ext-stop-leftover-btn",
+                                            ButtonVariant::Outlined,
+                                        )
+                                        .tone(ButtonTone::Danger)
+                                        .button_size(ButtonSize::Medium)
+                                        .icon(sym("stop"))
+                                        .disabled(busy)
+                                        .child("停止残留内置实例")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.stop_managed_easytier(cx);
+                                        })),
+                                    )
+                                }),
+                        )
+                    }),
             ))
-            // Card 2: Managed Launch Parameters
-            .child(m3_card(
+            // Card 2: Managed Launch Parameters (hidden in ExternalOnly mode)
+            .when(show_managed, |el| {
+                el.child(m3_card(
                 "et-mgd-launch-card",
                 CardVariant::Elevated,
                 RADIUS_LARGE,
@@ -2053,9 +2165,11 @@ impl ControlCenter {
                     )
                     .child(
                         TextField::new("et-mgd-cfg-file", &et.managed_config_file_input)
+                            .w_full()
                             .outlined()
-                            .label("TOML 配置文件路径（可选，填写后忽略下方表单）")
+                            .label("TOML 配置文件路径（可选）")
                             .placeholder("例如 /etc/easytier/client.toml")
+                            .supporting_text("填写后将优先按该文件启动，忽略下方表单项")
                             .disabled(busy),
                     )
                     .child(MaterialDivider::new("et-mgd-div-1"))
@@ -2063,10 +2177,12 @@ impl ControlCenter {
                         div()
                             .flex()
                             .flex_wrap()
+                            .w_full()
                             .gap(px(12.0))
                             .child(
-                                div().flex_1().min_w(px(220.0)).child(
+                                div().flex_1().min_w(px(240.0)).child(
                                     TextField::new("et-mgd-net-name", &et.managed_network_name_input)
+                                        .w_full()
                                         .outlined()
                                         .label("网络名称 (--network-name)")
                                         .placeholder("例如 my-overlay-mesh")
@@ -2074,42 +2190,51 @@ impl ControlCenter {
                                 ),
                             )
                             .child(
-                                div().flex_1().min_w(px(220.0)).child(
+                                div().flex_1().min_w(px(240.0)).child(
                                     TextField::new(
                                         "et-mgd-net-secret",
                                         &et.managed_network_secret_input,
                                     )
+                                    .w_full()
                                     .outlined()
-                                    .label("网络密钥 (ET_NETWORK_SECRET)")
-                                    .placeholder("通过环境变量注入，不会暴露到进程参数")
+                                    .input_type(TextFieldInputType::Password)
+                                    .label("网络密钥")
+                                    .placeholder("输入网络密钥（可选）")
+                                    .supporting_text("经 ET_NETWORK_SECRET 环境变量注入，不暴露到进程参数")
                                     .disabled(busy),
                                 ),
                             ),
                     )
                     .child(
                         TextField::new("et-mgd-peers", &et.managed_peers_input)
+                            .w_full()
                             .outlined()
-                            .label("初始对等 / 中继节点 URI（逗号或空格分隔）")
+                            .label("初始对等 / 中继节点 URI")
                             .placeholder("例如 tcp://198.51.100.1:11010, quic://198.51.100.2:11012")
+                            .supporting_text("多个地址用逗号或空格分隔")
                             .disabled(busy),
                     )
                     .child(
                         div()
                             .flex()
                             .flex_wrap()
+                            .w_full()
                             .gap(px(12.0))
                             .child(
-                                div().flex_1().min_w(px(180.0)).child(
+                                div().flex_1().min_w(px(200.0)).child(
                                     TextField::new("et-mgd-ipv4", &et.managed_ipv4_input)
+                                        .w_full()
                                         .outlined()
-                                        .label("静态虚拟 IPv4（留空则走 DHCP）")
+                                        .label("静态虚拟 IPv4（可选）")
                                         .placeholder("例如 10.144.144.208/24")
+                                        .supporting_text("留空且未开启无 TUN 时走 DHCP")
                                         .disabled(busy || et.config.managed.no_tun),
                                 ),
                             )
                             .child(
                                 div().flex_1().min_w(px(180.0)).child(
                                     TextField::new("et-mgd-hostname", &et.managed_hostname_input)
+                                        .w_full()
                                         .outlined()
                                         .label("节点主机名（可选）")
                                         .placeholder("默认跟随系统主机名")
@@ -2117,10 +2242,11 @@ impl ControlCenter {
                                 ),
                             )
                             .child(
-                                div().flex_1().min_w(px(160.0)).child(
+                                div().flex_1().min_w(px(180.0)).child(
                                     TextField::new("et-mgd-dev", &et.managed_dev_name_input)
+                                        .w_full()
                                         .outlined()
-                                        .label("自定义 TUN 网卡名（可选）")
+                                        .label("TUN 网卡名（可选）")
                                         .placeholder("例如 etuuyc0")
                                         .disabled(busy || et.config.managed.no_tun),
                                 ),
@@ -2230,12 +2356,16 @@ impl ControlCenter {
                                 )
                             }),
                     ),
-            ))
-            // Card 3: Last error & sanitized output logs
-            .when_some(st.last_error.clone(), |el, err| {
-                el.child(notice_banner("et-mgd-last-err", NoticeKind::Warning, err))
+                ))
             })
-            .when(!st.recent_logs.is_empty(), |el| {
+            // Card 3: Last error & sanitized output logs
+            .when_some(
+                (show_managed || st.running)
+                    .then(|| st.last_error.clone())
+                    .flatten(),
+                |el, err| el.child(notice_banner("et-mgd-last-err", NoticeKind::Warning, err)),
+            )
+            .when((show_managed || st.running) && !st.recent_logs.is_empty(), |el| {
                 el.child(m3_card(
                     "et-mgd-logs-card",
                     CardVariant::Outlined,
@@ -2455,14 +2585,25 @@ impl ControlCenter {
             let peer_for_save = peer.clone();
 
             // Quick-select chips from currently known UU devices (operator still clicks confirm)
-            let device_chips = div().flex().flex_wrap().gap(px(6.0)).children(
+            let device_chips = div().flex().flex_wrap().gap(px(6.0)).w_full().children(
                 self.snap.devices.iter().take(8).enumerate().map(|(i, dev)| {
                     let dev_id = dev.id.clone();
                     let dev_name = dev.name.clone();
-                    let selected =
-                        self.easytier.bind_device_id_input.read(cx).value().trim() == dev.id;
-                    FilterChip::new(("et-bind-dev-chip", i), dev.name.clone())
+                    let already_bound = self
+                        .easytier
+                        .pairings
+                        .iter()
+                        .any(|p| p.device_id == dev.id);
+                    let selected = !already_bound
+                        && self.easytier.bind_device_id_input.read(cx).value().trim() == dev.id;
+                    let chip_label = if already_bound {
+                        format!("{} (已绑定)", dev.name)
+                    } else {
+                        dev.name.clone()
+                    };
+                    FilterChip::new(("et-bind-dev-chip", i), chip_label)
                         .selected(selected)
+                        .disabled(already_bound)
                         .on_toggle(cx.listener(move |this, _, window, cx| {
                             this.easytier.bind_device_id_input.update(cx, |input, cx| {
                                 input.set_value(dev_id.clone(), window, cx);
@@ -2493,12 +2634,14 @@ impl ControlCenter {
                     ))
                     .content(
                         div()
+                            .w_full()
                             .flex()
                             .flex_col()
                             .gap(px(12.0))
                             .when(!self.snap.devices.is_empty(), |el| {
                                 el.child(
                                     div()
+                                        .w_full()
                                         .flex()
                                         .flex_col()
                                         .gap(px(6.0))
@@ -2516,6 +2659,7 @@ impl ControlCenter {
                                     "et-bind-dev-id",
                                     &self.easytier.bind_device_id_input,
                                 )
+                                .w_full()
                                 .outlined()
                                 .label("目标 UU 设备 ID")
                                 .placeholder("输入或从上方选择目标 UU 设备 ID"),
@@ -2525,6 +2669,7 @@ impl ControlCenter {
                                     "et-bind-dev-label",
                                     &self.easytier.bind_device_label_input,
                                 )
+                                .w_full()
                                 .outlined()
                                 .label("设备备注名称（可选）")
                                 .placeholder("便于辨认的展示名称"),
