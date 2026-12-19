@@ -216,7 +216,7 @@ fn window_title_bar_impl(
                 egui::Label::new(
                     egui::RichText::new(alias)
                         .size(crate::ui::theme::SMALL)
-                        .color(crate::ui::theme::TEXT),
+                        .color(crate::ui::theme::live().text),
                 )
                 .truncate()
                 .show_tooltip_when_elided(tooltips),

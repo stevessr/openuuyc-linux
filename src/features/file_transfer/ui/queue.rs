@@ -141,6 +141,7 @@ pub(super) fn show(
     if q.collapsed {
         return action;
     }
+    let live = theme::live();
     let table = Rect::from_min_max(header.left_bottom(), rect.max);
     files::panel(ui, table, false);
     let headings = Rect::from_min_size(table.min + vec2(1., 1.), vec2(table.width() - 2., 28.));
@@ -149,11 +150,11 @@ pub(super) fn show(
             .iter()
             .zip(["文件名", "方向", "进度", "速度", "剩余", "操作"])
     {
-        files::text(ui, col.shrink2(vec2(10., 0.)), label, theme::MUTED, false);
+        files::text(ui, col.shrink2(vec2(10., 0.)), label, live.muted, false);
     }
     ui.painter().line_segment(
         [headings.left_bottom(), headings.right_bottom()],
-        egui::Stroke::new(1., theme::LINE),
+        egui::Stroke::new(1., live.line),
     );
     let body = Rect::from_min_max(
         headings.left_bottom() + vec2(1., 1.),
@@ -180,11 +181,11 @@ pub(super) fn show(
                     );
                     let cols = columns(row);
                     if response.hovered() {
-                        ui.painter().rect_filled(row, 0, theme::HOVER);
+                        ui.painter().rect_filled(row, 0, live.hover);
                     }
                     ui.painter().line_segment(
                         [row.left_bottom(), row.right_bottom()],
-                        egui::Stroke::new(1., theme::LINE),
+                        egui::Stroke::new(1., live.line),
                     );
                     let name =
                         crate::features::file_transfer::paths::name(&r.source).unwrap_or(&r.source);
@@ -201,7 +202,7 @@ pub(super) fn show(
                     );
                     let mut name_rect = cols[0].shrink2(vec2(10., 0.));
                     name_rect.min.x += 24.;
-                    files::text(ui, name_rect, name, theme::TEXT, false);
+                    files::text(ui, name_rect, name, live.text, false);
                     response.on_hover_text(format!(
                         "{}\n→ {}{}",
                         r.source,
@@ -220,7 +221,7 @@ pub(super) fn show(
                         ui,
                         cols[1].shrink2(vec2(10., 0.)),
                         &dir,
-                        theme::MUTED,
+                        live.muted,
                         false,
                     );
                     let p = s.progress.get(&r.key).cloned().unwrap_or_default();
@@ -252,22 +253,22 @@ pub(super) fn show(
                         if r.state == TaskState::Failed {
                             theme::RED
                         } else {
-                            theme::MUTED
+                            live.muted
                         },
                         false,
                     );
                     let bar = Rect::from_min_size(
                         progress.min + vec2(0., 28.),
-                        vec2(progress.width(), 3.),
+                        vec2(progress.width(), 4.),
                     );
-                    ui.painter().rect_filled(bar, 2, theme::SURFACE);
+                    ui.painter().rect_filled(bar, 2, live.surface_highest);
                     ui.painter().rect_filled(
-                        Rect::from_min_size(bar.min, vec2(bar.width() * percent, 3.)),
+                        Rect::from_min_size(bar.min, vec2(bar.width() * percent, 4.)),
                         2,
                         if r.state == TaskState::Done {
                             theme::GREEN
                         } else {
-                            theme::ACCENT
+                            live.accent
                         },
                     );
                     let running = r.state == TaskState::Running;
@@ -279,7 +280,7 @@ pub(super) fn show(
                         } else {
                             "—".into()
                         },
-                        theme::MUTED,
+                        live.muted,
                         false,
                     );
                     let remaining = if running && p.speed > 0. && r.total > bytes {
@@ -300,7 +301,7 @@ pub(super) fn show(
                         ui,
                         cols[4].shrink2(vec2(10., 0.)),
                         &remaining,
-                        theme::MUTED,
+                        live.muted,
                         false,
                     );
                     ui.scope_builder(

@@ -174,9 +174,9 @@ pub(crate) fn mapping_row(ui: &mut Ui, row: MappingRow<'_>, last: bool) -> Mappi
                     Stroke::new(
                         1.0,
                         if row.url.is_some() {
-                            theme::ACCENT
+                            p.accent
                         } else {
-                            theme::MUTED
+                            p.muted
                         },
                     ),
                 );
@@ -339,7 +339,7 @@ fn line(
             cell.painter().hline(
                 response.rect.x_range(),
                 response.rect.bottom(),
-                Stroke::new(1.0, theme::MUTED),
+                Stroke::new(1.0, theme::live().muted),
             );
         }
         response.widget_info(|| {
@@ -391,12 +391,13 @@ pub(crate) fn mapping_empty(ui: &mut Ui, alias: &str, height: f32) -> bool {
         ui.label(
             RichText::new("连接你的远端服务")
                 .size(theme::SECTION)
+                .color(live.text)
                 .strong(),
         );
         ui.add_space(4.0);
         ui.label(
             RichText::new("添加规则，通过本地端口访问目标服务")
-                .color(theme::MUTED)
+                .color(live.muted)
                 .size(theme::COMPACT_TEXT),
         );
         ui.add_space(16.0);

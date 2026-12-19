@@ -205,7 +205,7 @@ pub(super) fn dialog_actions_with_hint(
     let width = labels
         .map(|label| {
             ui.painter()
-                .layout_no_wrap(label.into(), FontId::proportional(theme::BODY), TEXT)
+                .layout_no_wrap(label.into(), FontId::proportional(theme::BODY), theme::live().text)
                 .size()
                 .x
                 + 24.

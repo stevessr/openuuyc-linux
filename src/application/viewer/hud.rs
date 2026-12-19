@@ -211,10 +211,10 @@ pub(super) fn compact_audio_meter(
 
 pub(super) fn compact_performance_frame() -> egui::Frame {
     egui::Frame::new()
-        .fill(egui::Color32::from_black_alpha(165))
-        .stroke(egui::Stroke::NONE)
-        .corner_radius(4.0)
-        .inner_margin(egui::Margin::symmetric(7, 5))
+        .fill(egui::Color32::from_black_alpha(178))
+        .stroke(egui::Stroke::new(1.0, egui::Color32::from_white_alpha(28)))
+        .corner_radius(crate::ui::theme::CONTROL_RADIUS)
+        .inner_margin(egui::Margin::symmetric(9, 7))
 }
 
 pub(super) fn compact_hud_line(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
@@ -268,7 +268,7 @@ pub(super) fn health_color(level: Option<Level>) -> egui::Color32 {
         Some(Level::Normal) => good_color(),
         Some(Level::Warning) => warning_color(),
         Some(Level::Bad) => bad_color(),
-        None => crate::ui::theme::MUTED,
+        None => crate::ui::theme::live().muted,
     }
 }
 

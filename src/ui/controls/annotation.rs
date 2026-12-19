@@ -51,6 +51,7 @@ fn ink_button_with_disabled_hint(
     disabled_hint: &str,
     size: f32,
 ) -> Response {
+    let p = theme::live();
     let enabled = ui.is_enabled();
     let (rect, response) = ui.allocate_exact_size(vec2(size, size), Sense::click());
     let response = if enabled {
@@ -62,23 +63,38 @@ fn ink_button_with_disabled_hint(
         egui::WidgetInfo::selected(egui::WidgetType::Button, enabled, selected, hint)
     });
     let painter = ui.painter();
+    let radius = rect.height() / 2.0;
     if selected || (enabled && response.hovered()) {
         painter.rect_filled(
             rect,
-            theme::CONTROL_RADIUS,
+            radius,
             if selected {
-                theme::SELECTED
+                if response.hovered() {
+                    p.active
+                } else {
+                    p.selected
+                }
             } else {
-                theme::HOVER
+                p.hover
             },
         );
     }
+    if selected && enabled {
+        painter.rect_stroke(
+            rect,
+            radius,
+            Stroke::new(1.0, p.accent.gamma_multiply(0.45)),
+            egui::StrokeKind::Inside,
+        );
+    }
     let color = if !enabled {
-        theme::DISABLED
+        p.disabled
     } else if selected {
-        theme::ACCENT
+        p.on_selected
+    } else if response.hovered() {
+        p.text
     } else {
-        theme::TEXT
+        p.muted
     };
     let icon_rect = Rect::from_center_size(rect.center(), vec2(16., 16.));
     paint_annotation_icon(painter, icon_rect, icon, color);
@@ -88,15 +104,18 @@ fn ink_button_with_disabled_hint(
 }
 
 pub(crate) fn annotation_frame() -> egui::Frame {
+    let p = theme::live();
     egui::Frame::new()
-        .fill(theme::BG)
-        .stroke(Stroke::new(1., theme::LINE))
+        .fill(p.surface_high)
+        .stroke(Stroke::new(1., p.line))
         .corner_radius(theme::PANEL_RADIUS)
         .inner_margin(theme::ANNOTATION_PANEL_MARGIN)
 }
 pub(crate) fn annotation_tool_frame() -> egui::Frame {
+    let p = theme::live();
     egui::Frame::new()
-        .fill(theme::SIDEBAR)
+        .fill(p.surface)
+        .stroke(Stroke::new(1., p.line.gamma_multiply(0.6)))
         .corner_radius(theme::CONTROL_RADIUS)
         .inner_margin(5)
 }
@@ -105,6 +124,7 @@ pub(crate) fn annotation_header(
     can_undo: bool,
     can_redo: bool,
 ) -> (Response, bool, bool, bool, bool) {
+    let live = theme::live();
     let mut undo = false;
     let mut redo = false;
     let mut close = false;
@@ -122,7 +142,7 @@ pub(crate) fn annotation_header(
                 p.circle_filled(
                     pos2(rect.left() + 3. + x, rect.center().y + y),
                     1.,
-                    theme::MUTED,
+                    live.muted,
                 );
             }
         }
@@ -131,7 +151,7 @@ pub(crate) fn annotation_header(
             egui::Align2::LEFT_CENTER,
             "批注",
             egui::FontId::proportional(theme::COMPACT_TEXT),
-            theme::TEXT,
+            live.text,
         );
         let response = response
             .on_hover_cursor(egui::CursorIcon::Grab)
@@ -199,7 +219,7 @@ pub(crate) fn annotation_clear_dialog(ctx: &egui::Context, uncertain: bool) -> O
                         "清除本次连接的全部笔迹，白板背景将保留。"
                     })
                     .size(theme::BODY)
-                    .color(theme::MUTED),
+                    .color(theme::live().muted),
                 )
                 .wrap(),
             );
@@ -220,6 +240,7 @@ pub(crate) fn annotation_clear_dialog(ctx: &egui::Context, uncertain: bool) -> O
     action
 }
 fn ink_property(ui: &mut Ui, width: f32, hint: &str) -> (Rect, Response) {
+    let p = theme::live();
     let enabled = ui.is_enabled();
     let (r, response) = ui.allocate_exact_size(vec2(width, 30.), Sense::click());
     let response = if enabled {
@@ -230,20 +251,20 @@ fn ink_property(ui: &mut Ui, width: f32, hint: &str) -> (Rect, Response) {
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, hint));
     let open = egui::Popup::is_id_open(ui.ctx(), egui::Popup::default_response_id(&response));
     let fill = if open {
-        theme::SELECTED
+        p.selected
     } else if enabled && response.hovered() {
-        theme::HOVER
+        p.hover
     } else {
-        theme::SURFACE
+        p.surface
     };
     let stroke = if open {
-        Stroke::new(1., theme::BORDER_FOCUS)
+        Stroke::new(1., p.accent)
     } else {
-        Stroke::new(1., theme::LINE)
+        Stroke::new(1., p.line)
     };
     ui.painter().rect(
         r,
-        theme::CONTROL_RADIUS,
+        r.height() / 2.0,
         fill,
         stroke,
         egui::StrokeKind::Inside,
@@ -251,11 +272,12 @@ fn ink_property(ui: &mut Ui, width: f32, hint: &str) -> (Rect, Response) {
     let c = pos2(r.right() - 12., r.center().y);
     ui.painter().add(egui::Shape::line(
         vec![c + vec2(-3., -1.5), c + vec2(0., 1.5), c + vec2(3., -1.5)],
-        Stroke::new(1., theme::MUTED),
+        Stroke::new(1.2, if open { p.on_selected } else { p.muted }),
     ));
     (r, response.on_hover_text(hint))
 }
 pub(crate) fn annotation_color(ui: &mut Ui, rgb: &mut [u8; 3], opacity: &mut u8) {
+    let p = theme::live();
     let (r, response) = ink_property(ui, theme::ANNOTATION_COLOR_WIDTH, "画笔颜色与透明度");
     let alpha = (u32::from(*opacity) * 255 / 100) as u8;
     let swatch = Rect::from_center_size(pos2(r.left() + 16., r.center().y), vec2(16., 16.));
@@ -269,7 +291,7 @@ pub(crate) fn annotation_color(ui: &mut Ui, rgb: &mut [u8; 3], opacity: &mut u8)
         egui::Align2::LEFT_CENTER,
         format!("{}%", opacity),
         egui::FontId::proportional(theme::SMALL),
-        theme::TEXT,
+        p.text,
     );
     egui::Popup::from_toggle_button_response(&response)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -294,21 +316,41 @@ fn annotation_board_content(
     active: Option<[u8; 3]>,
     color: &mut [u8; 3],
 ) -> Option<Option<[u8; 3]>> {
+    let p = theme::live();
     let mut action = None;
     ui.set_width(theme::ANNOTATION_BOARD_PICKER_WIDTH);
     ui.spacing_mut().item_spacing = vec2(8., 8.);
     ui.horizontal(|ui| {
-        ui.label(RichText::new("白板").size(theme::COMPACT_TEXT).strong());
+        ui.label(
+            RichText::new("白板")
+                .size(theme::COMPACT_TEXT)
+                .color(p.text)
+                .strong(),
+        );
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let is_active = active.is_some();
             if ui
                 .add_sized(
-                    vec2(52., theme::COMPACT_HEIGHT),
-                    egui::Button::new(if active.is_some() { "关闭" } else { "开启" })
-                        .selected(active.is_some()),
+                    vec2(56., theme::COMPACT_HEIGHT),
+                    egui::Button::new(
+                        RichText::new(if is_active { "关闭" } else { "开启" }).color(
+                            if is_active { p.on_selected } else { p.text },
+                        ),
+                    )
+                    .fill(if is_active { p.selected } else { p.surface })
+                    .stroke(Stroke::new(
+                        1.0,
+                        if is_active {
+                            p.accent.gamma_multiply(0.55)
+                        } else {
+                            p.line
+                        },
+                    ))
+                    .corner_radius(theme::PILL_RADIUS),
                 )
                 .clicked()
             {
-                action = Some(if active.is_some() { None } else { Some(*color) });
+                action = Some(if is_active { None } else { Some(*color) });
             }
         });
     });
@@ -325,25 +367,25 @@ fn annotation_board_content(
                 r,
                 theme::CONTROL_RADIUS,
                 if selected {
-                    theme::SELECTED
+                    p.selected
                 } else if response.hovered() {
-                    theme::HOVER
+                    p.hover
                 } else {
-                    theme::SURFACE
+                    p.surface
                 },
-                Stroke::new(1., if selected { theme::ACCENT } else { theme::LINE }),
+                Stroke::new(1., if selected { p.accent } else { p.line }),
                 egui::StrokeKind::Inside,
             );
             let swatch =
                 Rect::from_min_max(r.min + vec2(6., 6.), pos2(r.right() - 6., r.top() + 29.));
             ui.painter()
-                .rect_filled(swatch, 3., Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+                .rect_filled(swatch, 4., Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
             ui.painter().text(
                 pos2(r.center().x, r.bottom() - 12.),
                 egui::Align2::CENTER_CENTER,
                 name,
                 egui::FontId::proportional(theme::SMALL),
-                if selected { theme::TEXT } else { theme::MUTED },
+                if selected { p.on_selected } else { p.muted },
             );
             if response.clicked() {
                 *color = rgb;
@@ -390,6 +432,7 @@ pub(crate) fn annotation_width(
     } else {
         "线条粗细"
     };
+    let p = theme::live();
     let (r, response) = ink_property(ui, theme::ANNOTATION_SIZE_WIDTH, hint);
     let y = r.center().y;
     if pointer {
@@ -397,18 +440,18 @@ pub(crate) fn annotation_width(
             ui.painter(),
             Rect::from_center_size(pos2(r.left() + 18., y), vec2(15., 15.)),
             AnnotationIcon::Pointer,
-            theme::TEXT,
+            p.text,
         );
     } else if laser {
         ui.painter().circle_filled(
             pos2(r.left() + 18., y),
             (*width * 0.5).clamp(2., 6.),
-            theme::TEXT,
+            p.text,
         );
     } else {
         ui.painter().line_segment(
             [pos2(r.left() + 9., y), pos2(r.left() + 27., y)],
-            Stroke::new((*width).clamp(1., 5.), theme::TEXT),
+            Stroke::new((*width).clamp(1., 5.), p.text),
         );
     }
     ui.painter().text(
@@ -416,7 +459,7 @@ pub(crate) fn annotation_width(
         egui::Align2::LEFT_CENTER,
         format!("{width:.1} px"),
         egui::FontId::proportional(theme::SMALL),
-        theme::TEXT,
+        p.text,
     );
     egui::Popup::from_toggle_button_response(&response)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)

@@ -118,11 +118,17 @@ pub(super) fn show(
         .title_bar(false)
         .frame(controls::performance_frame())
         .show(ctx, |ui| {
+            let p = theme::live();
             controls::configure(ui.style_mut(), theme::COMPACT_HEIGHT);
             ui.set_width(width);
             ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("性能监控").size(theme::COMPACT_TEXT).strong());
+                ui.label(
+                    RichText::new("性能监控")
+                        .size(theme::COMPACT_TEXT)
+                        .color(p.text)
+                        .strong(),
+                );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if controls::close_button(ui, "隐藏性能监控", controls::COMPACT_HEIGHT)
                         .clicked()
@@ -143,7 +149,7 @@ pub(super) fn show(
                         RichText::new(format_uptime(s.uptime))
                             .monospace()
                             .size(theme::SMALL)
-                            .color(theme::MUTED),
+                            .color(p.muted),
                     );
                 });
             });
@@ -155,7 +161,7 @@ pub(super) fn show(
                     s.video_codec
                 ))
                 .size(theme::SMALL)
-                .color(theme::MUTED),
+                .color(p.muted),
             );
             ui.add_space(theme::MENU_GROUP_GAP);
             egui::ScrollArea::vertical()
@@ -198,7 +204,7 @@ pub(super) fn show(
                         2,
                         "实际收到的视频 RTP 码率，不是配置的码率上限。",
                         Some(s.bitrate_mbps),
-                        theme::TEXT,
+                        p.text,
                         now,
                     );
                     ui.add_space(theme::MENU_GROUP_GAP);
@@ -252,7 +258,11 @@ fn health_metric(ui: &mut Ui, s: &PerformanceSnapshot, metric: Metric) {
 }
 fn heading(ui: &mut Ui, title: &str) {
     ui.add_space(theme::MENU_GROUP_GAP);
-    ui.label(RichText::new(title).size(theme::TINY).color(theme::MUTED));
+    ui.label(
+        RichText::new(title)
+            .size(theme::TINY)
+            .color(theme::live().muted),
+    );
 }
 fn network(ui: &mut Ui, s: &PerformanceSnapshot) {
     controls::metric_pair(

@@ -64,6 +64,7 @@ fn marker(ui: &Ui, p: Pos2, r: f32) {
         .circle_stroke(p, r, Stroke::new(2., Color32::WHITE));
 }
 pub(super) fn show(ui: &mut Ui, rgb: &mut [u8; 3], opacity: &mut u8) {
+    let live = theme::live();
     let id = ui.id().with("annotation-colour-editor");
     let mut editor = ui
         .data_mut(|d| d.get_temp::<Editor>(id))
@@ -180,7 +181,7 @@ pub(super) fn show(ui: &mut Ui, rgb: &mut [u8; 3], opacity: &mut u8) {
         ui.label(
             egui::RichText::new("不透明度")
                 .size(theme::SMALL)
-                .color(theme::MUTED),
+                .color(live.muted),
         );
         let (r, response) = ui.allocate_exact_size(
             vec2(width - 120., theme::ANNOTATION_COLOR_BAR_HEIGHT),
@@ -200,9 +201,9 @@ pub(super) fn show(ui: &mut Ui, rgb: &mut [u8; 3], opacity: &mut u8) {
                     cell,
                     0,
                     if (x + y) % 2 == 0 {
-                        theme::HOVER
+                        live.hover
                     } else {
-                        theme::SURFACE
+                        live.surface
                     },
                 );
             }
@@ -234,7 +235,7 @@ pub(super) fn show(ui: &mut Ui, rgb: &mut [u8; 3], opacity: &mut u8) {
             ui.label(
                 egui::RichText::new("HEX")
                     .size(theme::SMALL)
-                    .color(theme::MUTED),
+                    .color(live.muted),
             );
             ui.add(
                 super::singleline(&mut editor.hex, theme::COMPACT_HEIGHT)
@@ -264,11 +265,11 @@ pub(super) fn show(ui: &mut Ui, rgb: &mut [u8; 3], opacity: &mut u8) {
                     r,
                     theme::CONTROL_RADIUS,
                     Stroke::new(
-                        1.,
+                        1.2,
                         if selected {
-                            theme::TEXT
+                            live.text
                         } else {
-                            theme::BORDER_FOCUS
+                            live.accent
                         },
                     ),
                     egui::StrokeKind::Inside,

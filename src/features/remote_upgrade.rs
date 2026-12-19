@@ -285,7 +285,7 @@ fn version_prompt(
                 ui.label(
                     RichText::new("请在被控端手动更新 UU 远程后重试。")
                         .size(theme::COMPACT_TEXT)
-                        .color(theme::MUTED),
+                        .color(theme::live().muted),
                 );
                 dismiss |= controls::update_actions(ui, Some("知道了"), None).0;
             }
@@ -323,7 +323,9 @@ pub(crate) fn progress_prompt(ctx: &egui::Context, started: Instant) -> bool {
                 theme::REMOTE_UPGRADE_WIDTH.min((ctx.content_rect().width() - 80.0).max(260.0)),
             );
             controls::dialog_header(ui, "正在更新被控端", controls::DialogIcon::Waiting, false);
-            ui.label(RichText::new("正在等待更新完成并恢复画面，请稍候。").color(theme::MUTED));
+            ui.label(
+                RichText::new("正在等待更新完成并恢复画面，请稍候。").color(theme::live().muted),
+            );
             ui.add_space(16.0);
             ui.horizontal(|ui| {
                 ui.spinner();

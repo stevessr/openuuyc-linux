@@ -3022,7 +3022,7 @@ impl Player {
             ui.centered_and_justified(|ui| {
                 ui.label(
                     egui::RichText::new("正在等待画面…")
-                        .color(crate::ui::theme::MUTED)
+                        .color(crate::ui::theme::live().muted)
                         .size(crate::ui::theme::BODY),
                 );
             });
@@ -3648,7 +3648,7 @@ impl Player {
                 egui::Label::new(
                     egui::RichText::new(parameters)
                         .size(crate::ui::theme::TINY)
-                        .color(crate::ui::theme::MUTED),
+                        .color(crate::ui::theme::live().muted),
                 )
                 .truncate(),
             )

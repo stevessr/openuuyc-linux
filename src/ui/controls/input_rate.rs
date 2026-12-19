@@ -2,6 +2,7 @@
 use super::theme;
 
 pub(crate) fn input_rate_warning(ctx: &egui::Context, hz: u32, bounds: egui::Rect) {
+    let p = theme::live();
     let margin = theme::INPUT_WARNING_MARGIN;
     let width = theme::INPUT_WARNING_WIDTH.min(bounds.width() - margin * 2.0);
     if width < 120.0 {
@@ -20,7 +21,7 @@ pub(crate) fn input_rate_warning(ctx: &egui::Context, hz: u32, bounds: egui::Rec
     let body = painter.layout(
         "高回报率可能增加 CPU 负担和远程输入延迟。可在“高级设置 → 鼠标模式”中开启发送节流。".into(),
         egui::FontId::proportional(theme::COMPACT_TEXT),
-        theme::TEXT,
+        p.text,
         width - margin * 2.0,
     );
     let height = margin * 2.0 + title.size().y + 6.0 + body.size().y;
@@ -33,8 +34,8 @@ pub(crate) fn input_rate_warning(ctx: &egui::Context, hz: u32, bounds: egui::Rec
     painter.rect(
         rect,
         theme::PANEL_RADIUS,
-        theme::SURFACE,
-        egui::Stroke::new(1.0, theme::LINE),
+        p.surface_high,
+        egui::Stroke::new(1.0, p.line),
         egui::StrokeKind::Inside,
     );
     let origin = rect.min + egui::vec2(margin, margin);
@@ -43,6 +44,6 @@ pub(crate) fn input_rate_warning(ctx: &egui::Context, hz: u32, bounds: egui::Rec
     painter.galley(
         origin + egui::vec2(0.0, title_height + 6.0),
         body,
-        theme::TEXT,
+        p.text,
     );
 }

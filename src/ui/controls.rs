@@ -1,5 +1,5 @@
 //! Shared control appearance for the center, viewer menus and node editor.
-use super::theme::{self, HOVER, LINE, MUTED, SURFACE, TEXT};
+use super::theme;
 use egui::{Color32, RichText, Stroke, vec2};
 mod audio_quality;
 mod diagnostics;
@@ -275,12 +275,9 @@ fn paint_switch_animated(ui: &egui::Ui, rect: egui::Rect, t: f32, hovered: bool)
 /// Material Design 3 filter chip with optional leading checkmark when selected.
 #[allow(dead_code)]
 pub(crate) fn filter_chip(ui: &mut egui::Ui, selected: bool, label: &str) -> egui::Response {
+    let p = theme::live();
     let font = egui::FontId::proportional(theme::COMPACT_TEXT);
-    let text_color = if selected {
-        theme::ON_SELECTED
-    } else {
-        MUTED
-    };
+    let text_color = if selected { p.on_selected } else { p.muted };
     let galley = ui
         .painter()
         .layout_no_wrap(label.to_owned(), font, text_color);
@@ -291,12 +288,12 @@ pub(crate) fn filter_chip(ui: &mut egui::Ui, selected: bool, label: &str) -> egu
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     let fill = if selected {
         if response.hovered() {
-            theme::ACTIVE
+            p.active
         } else {
-            theme::SELECTED
+            p.selected
         }
     } else if response.hovered() {
-        HOVER
+        p.hover
     } else {
         Color32::TRANSPARENT
     };
@@ -306,9 +303,9 @@ pub(crate) fn filter_chip(ui: &mut egui::Ui, selected: bool, label: &str) -> egu
         Stroke::new(
             1.0,
             if response.hovered() {
-                theme::OUTLINE
+                p.outline
             } else {
-                LINE
+                p.line
             },
         )
     };
@@ -328,16 +325,16 @@ pub(crate) fn filter_chip(ui: &mut egui::Ui, selected: bool, label: &str) -> egu
                 c + vec2(-1.0, 3.0),
                 c + vec2(4.5, -3.2),
             ],
-            Stroke::new(1.6, theme::ON_SELECTED),
+            Stroke::new(1.6, p.on_selected),
         ));
         text_x += check_space;
     }
     let final_text_color = if selected {
-        theme::ON_SELECTED
+        p.on_selected
     } else if response.hovered() {
-        TEXT
+        p.text
     } else {
-        MUTED
+        p.muted
     };
     ui.painter().galley(
         egui::pos2(text_x, rect.center().y - galley.size().y / 2.0),
@@ -351,6 +348,7 @@ pub(crate) fn filter_chip(ui: &mut egui::Ui, selected: bool, label: &str) -> egu
 }
 
 pub(crate) fn connection_wallpaper(ui: &egui::Ui, texture: &egui::TextureHandle, details: bool) {
+    let p = theme::live();
     let rect = ui.available_rect_before_wrap();
     let size = texture.size_vec2();
     if rect.width() <= 0.0 || rect.height() <= 0.0 || size.x <= 0.0 || size.y <= 0.0 {
@@ -367,7 +365,7 @@ pub(crate) fn connection_wallpaper(ui: &egui::Ui, texture: &egui::TextureHandle,
     ui.painter().rect_filled(
         rect,
         0.0,
-        Color32::from_rgba_unmultiplied(theme::BG.r(), theme::BG.g(), theme::BG.b(), dim),
+        Color32::from_rgba_unmultiplied(p.bg.r(), p.bg.g(), p.bg.b(), dim),
     );
 }
 
@@ -389,6 +387,7 @@ pub(crate) fn shortcut_row(
     last: bool,
 ) -> ShortcutRowAction {
     use egui::{Align2, FontId, Rect, Sense, pos2};
+    let p = theme::live();
     let (rect, _) = ui.allocate_exact_size(
         vec2(ui.available_width(), theme::SHORTCUT_ROW_HEIGHT),
         Sense::hover(),
@@ -399,7 +398,7 @@ pub(crate) fn shortcut_row(
         Align2::LEFT_CENTER,
         label,
         FontId::proportional(theme::BODY),
-        TEXT,
+        p.text,
     );
     if !last {
         painter.line_segment(
@@ -407,7 +406,7 @@ pub(crate) fn shortcut_row(
                 rect.left_bottom() + vec2(16.0, 0.0),
                 rect.right_bottom() - vec2(16.0, 0.0),
             ],
-            Stroke::new(0.5, LINE),
+            Stroke::new(0.5, p.line),
         );
     }
     let keys = Rect::from_min_max(
@@ -431,14 +430,14 @@ pub(crate) fn shortcut_row(
         painter.rect_filled(
             keys,
             theme::CONTROL_RADIUS,
-            if recording { theme::SELECTED } else { SURFACE },
+            if recording { p.selected } else { p.surface },
         );
     }
     if recording {
         painter.rect_stroke(
             keys,
             theme::CONTROL_RADIUS,
-            Stroke::new(1.0, ACCENT),
+            Stroke::new(1.0, p.accent),
             egui::StrokeKind::Inside,
         );
         painter.text(
@@ -446,7 +445,7 @@ pub(crate) fn shortcut_row(
             Align2::CENTER_CENTER,
             pending.unwrap_or("请按快捷键"),
             FontId::proportional(theme::SMALL),
-            TEXT,
+            p.on_selected,
         );
         painter.text(
             keys.center() + vec2(0.0, 9.0),
@@ -457,7 +456,7 @@ pub(crate) fn shortcut_row(
                 "Esc 取消"
             },
             FontId::proportional(theme::TINY),
-            MUTED,
+            p.muted,
         );
     } else if let Some(binding) = binding {
         let key_painter = ui.painter_at(keys);
@@ -467,7 +466,7 @@ pub(crate) fn shortcut_row(
                 let galley = key_painter.layout_no_wrap(
                     key.into(),
                     FontId::proportional(theme::SMALL),
-                    TEXT,
+                    p.text,
                 );
                 let width = (galley.size().x + 16.0).max(28.0);
                 (galley, width)
@@ -478,14 +477,14 @@ pub(crate) fn shortcut_row(
         let mut x = keys.center().x - total * 0.5;
         for (galley, width) in caps {
             let cap = Rect::from_min_size(pos2(x, keys.center().y - 13.0), vec2(width, 26.0));
-            key_painter.rect_filled(cap, theme::CONTROL_RADIUS, SURFACE);
+            key_painter.rect_filled(cap, theme::CONTROL_RADIUS, p.surface);
             key_painter.rect_stroke(
                 cap,
                 theme::CONTROL_RADIUS,
-                Stroke::new(1.0, LINE),
+                Stroke::new(1.0, p.line),
                 egui::StrokeKind::Inside,
             );
-            key_painter.galley(cap.center() - galley.size() * 0.5, galley, TEXT);
+            key_painter.galley(cap.center() - galley.size() * 0.5, galley, p.text);
             x += width + 6.0;
         }
     } else {
@@ -494,7 +493,7 @@ pub(crate) fn shortcut_row(
             Align2::CENTER_CENTER,
             "未绑定",
             FontId::proportional(theme::SMALL),
-            MUTED,
+            p.muted,
         );
     }
     let clear_response = ui
@@ -567,7 +566,7 @@ pub fn connection_indicator(ui: &mut egui::Ui, failed: bool, ready: bool) {
             Stroke::new(2.0, theme::GREEN),
         ));
     } else {
-        ui.put(rect, egui::Spinner::new().size(32.0).color(ACCENT));
+        ui.put(rect, egui::Spinner::new().size(32.0).color(theme::live().accent));
     }
 }
 
@@ -608,57 +607,60 @@ impl<'a> StyledButton<'a> {
 
 impl egui::Widget for StyledButton<'_> {
     fn ui(self, ui: &mut egui::Ui) -> egui::Response {
+        let p = theme::live();
         ui.scope(|ui| {
             // Clear global override_text_color so egui resolves each state's
-            // fg_stroke.color (Color32::WHITE for Primary/Danger, MUTED/TEXT for Quiet).
+            // fg_stroke.color using the live MD3 palette.
             ui.visuals_mut().override_text_color = None;
             let widgets = &mut ui.visuals_mut().widgets;
+            let primary_hover = lerp_color(p.accent, p.on_primary, 0.08);
+            let primary_active = lerp_color(p.accent, p.on_primary, 0.16);
+            let danger_hover = lerp_color(p.danger_fill, p.on_danger, 0.10);
+            let danger_active = lerp_color(p.danger_fill, p.on_danger, 0.18);
             match self.tone {
                 StyledTone::Primary => {
-                    widgets.inactive.bg_fill = ACCENT;
-                    widgets.inactive.weak_bg_fill = ACCENT;
+                    widgets.inactive.bg_fill = p.accent;
+                    widgets.inactive.weak_bg_fill = p.accent;
                     widgets.inactive.bg_stroke = Stroke::NONE;
-                    widgets.inactive.fg_stroke.color = Color32::WHITE;
-                    widgets.hovered.bg_fill = theme::ACCENT_HOVER;
-                    widgets.hovered.weak_bg_fill = theme::ACCENT_HOVER;
+                    widgets.inactive.fg_stroke.color = p.on_primary;
+                    widgets.hovered.bg_fill = primary_hover;
+                    widgets.hovered.weak_bg_fill = primary_hover;
                     widgets.hovered.bg_stroke = Stroke::NONE;
-                    widgets.hovered.fg_stroke.color = Color32::WHITE;
-                    widgets.active.bg_fill = theme::ACCENT_ACTIVE;
-                    widgets.active.weak_bg_fill = theme::ACCENT_ACTIVE;
+                    widgets.hovered.fg_stroke.color = p.on_primary;
+                    widgets.active.bg_fill = primary_active;
+                    widgets.active.weak_bg_fill = primary_active;
                     widgets.active.bg_stroke = Stroke::NONE;
-                    widgets.active.fg_stroke.color = Color32::WHITE;
-                    // Keep noninteractive equal to inactive; egui::Ui::disable()
-                    // already applies a single uniform disabled_alpha fade.
+                    widgets.active.fg_stroke.color = p.on_primary;
                     widgets.noninteractive = widgets.inactive;
                 }
                 StyledTone::Danger => {
-                    widgets.inactive.bg_fill = theme::DANGER_FILL;
-                    widgets.inactive.weak_bg_fill = theme::DANGER_FILL;
+                    widgets.inactive.bg_fill = p.danger_fill;
+                    widgets.inactive.weak_bg_fill = p.danger_fill;
                     widgets.inactive.bg_stroke = Stroke::NONE;
-                    widgets.inactive.fg_stroke.color = Color32::WHITE;
-                    widgets.hovered.bg_fill = theme::DANGER_HOVER;
-                    widgets.hovered.weak_bg_fill = theme::DANGER_HOVER;
+                    widgets.inactive.fg_stroke.color = p.on_danger;
+                    widgets.hovered.bg_fill = danger_hover;
+                    widgets.hovered.weak_bg_fill = danger_hover;
                     widgets.hovered.bg_stroke = Stroke::NONE;
-                    widgets.hovered.fg_stroke.color = Color32::WHITE;
-                    widgets.active.bg_fill = theme::DANGER_ACTIVE;
-                    widgets.active.weak_bg_fill = theme::DANGER_ACTIVE;
+                    widgets.hovered.fg_stroke.color = p.on_danger;
+                    widgets.active.bg_fill = danger_active;
+                    widgets.active.weak_bg_fill = danger_active;
                     widgets.active.bg_stroke = Stroke::NONE;
-                    widgets.active.fg_stroke.color = Color32::WHITE;
+                    widgets.active.fg_stroke.color = p.on_danger;
                     widgets.noninteractive = widgets.inactive;
                 }
                 StyledTone::Quiet => {
                     widgets.inactive.bg_fill = Color32::TRANSPARENT;
                     widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
                     widgets.inactive.bg_stroke = Stroke::NONE;
-                    widgets.inactive.fg_stroke.color = MUTED;
-                    widgets.hovered.bg_fill = HOVER;
-                    widgets.hovered.weak_bg_fill = HOVER;
+                    widgets.inactive.fg_stroke.color = p.muted;
+                    widgets.hovered.bg_fill = p.hover;
+                    widgets.hovered.weak_bg_fill = p.hover;
                     widgets.hovered.bg_stroke = Stroke::NONE;
-                    widgets.hovered.fg_stroke.color = TEXT;
-                    widgets.active.bg_fill = theme::ACTIVE;
-                    widgets.active.weak_bg_fill = theme::ACTIVE;
+                    widgets.hovered.fg_stroke.color = p.text;
+                    widgets.active.bg_fill = p.active;
+                    widgets.active.weak_bg_fill = p.active;
                     widgets.active.bg_stroke = Stroke::NONE;
-                    widgets.active.fg_stroke.color = TEXT;
+                    widgets.active.fg_stroke.color = p.text;
                     widgets.noninteractive = widgets.inactive;
                 }
             }
@@ -667,27 +669,28 @@ impl egui::Widget for StyledButton<'_> {
                 None if matches!(self.tone, StyledTone::Quiet) => {
                     RichText::new(self.label).size(theme::SMALL)
                 }
-                None => RichText::new(self.label),
+                None => RichText::new(self.label).strong(),
             };
             let mut button = if self.centered {
                 egui::Button::new((egui::Atom::grow(), text, egui::Atom::grow())).gap(0.0)
             } else {
                 egui::Button::new(text)
             }
+            .corner_radius(theme::PILL_RADIUS)
             .min_size(self.min_size);
             if self.truncate {
                 button = button.truncate();
             }
             let response = ui.add(button);
             if response.has_focus() {
-                let stroke = if matches!(self.tone, StyledTone::Quiet) {
-                    Stroke::new(1.0, theme::BORDER_FOCUS)
-                } else {
-                    Stroke::new(1.5, Color32::WHITE)
+                let stroke = match self.tone {
+                    StyledTone::Quiet => Stroke::new(1.0, p.accent),
+                    StyledTone::Primary => Stroke::new(1.5, p.on_primary),
+                    StyledTone::Danger => Stroke::new(1.5, p.on_danger),
                 };
                 ui.painter().rect_stroke(
                     response.rect,
-                    theme::CONTROL_RADIUS,
+                    theme::PILL_RADIUS,
                     stroke,
                     egui::StrokeKind::Inside,
                 );
@@ -710,20 +713,21 @@ pub fn quiet_button(label: &str) -> StyledButton<'_> {
 }
 
 pub fn connection_details_header(ui: &mut egui::Ui, elapsed: &str) -> bool {
+    let p = theme::live();
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), egui::Sense::hover());
     ui.painter().text(
         rect.left_center() + vec2(12.0, 0.0),
         egui::Align2::LEFT_CENTER,
         "连接详情",
         egui::FontId::proportional(theme::COMPACT_TEXT),
-        TEXT,
+        p.text,
     );
     ui.painter().text(
         rect.right_center() - vec2(106.0, 0.0),
         egui::Align2::RIGHT_CENTER,
         elapsed,
         egui::FontId::proportional(theme::SMALL),
-        MUTED,
+        p.muted,
     );
     let close_rect =
         egui::Rect::from_min_max(egui::pos2(rect.right() - 94.0, rect.top()), rect.max);
@@ -737,17 +741,18 @@ pub fn connection_stage_row(
     complete: bool,
     failed: bool,
 ) {
+    let p = theme::live();
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), egui::Sense::hover());
     if active {
         ui.painter()
-            .rect_filled(rect, theme::CONTROL_RADIUS, SURFACE);
+            .rect_filled(rect, rect.height() / 2.0, p.selected);
     }
     let color = if failed {
         theme::RED
     } else if active {
-        ACCENT
+        p.accent
     } else {
-        MUTED
+        p.muted
     };
     let center = rect.left_center() + vec2(16.0, 0.0);
     if complete {
@@ -757,18 +762,18 @@ pub fn connection_stage_row(
                 center + vec2(-1.0, 3.0),
                 center + vec2(5.0, -4.0),
             ],
-            Stroke::new(1.3, color),
+            Stroke::new(1.5, color),
         ));
     } else {
         ui.painter()
-            .circle_stroke(center, 4.0, Stroke::new(1.3, color));
+            .circle_stroke(center, 4.0, Stroke::new(1.5, color));
     }
     ui.painter().text(
         rect.left_center() + vec2(34.0, 0.0),
         egui::Align2::LEFT_CENTER,
         label,
         egui::FontId::proportional(theme::COMPACT_TEXT),
-        if active { TEXT } else { MUTED },
+        if active { p.on_selected } else { p.muted },
     );
 }
 
@@ -780,45 +785,47 @@ pub fn connection_detail_row(
     current: bool,
     failed: bool,
 ) -> egui::Rect {
+    let p = theme::live();
     let width = ui.available_width();
     let title_left = theme::CONNECTION_DETAIL_TIME_WIDTH + 24.0;
     let detail_left = title_left + theme::CONNECTION_DETAIL_TITLE_WIDTH + 16.0;
+    let title_color = if failed { theme::RED } else { p.text };
     let title = ui.painter().layout(
         title.into(),
         egui::FontId::proportional(theme::SMALL),
-        if failed { theme::RED } else { TEXT },
+        title_color,
         theme::CONNECTION_DETAIL_TITLE_WIDTH,
     );
     let detail = ui.painter().layout(
         detail.into(),
         egui::FontId::proportional(theme::SMALL),
-        MUTED,
+        p.muted,
         (width - detail_left - 16.0).max(1.0),
     );
     let height = title.size().y.max(detail.size().y).max(20.0) + 16.0;
     let (rect, _) = ui.allocate_exact_size(vec2(width, height), egui::Sense::hover());
     if current {
         ui.painter()
-            .rect_filled(rect, theme::CONTROL_RADIUS, SURFACE);
+            .rect_filled(rect, theme::CONTROL_RADIUS, p.surface);
     }
     ui.painter().text(
         rect.min + vec2(theme::CONNECTION_DETAIL_TIME_WIDTH, 10.0),
         egui::Align2::RIGHT_TOP,
         elapsed,
         egui::FontId::monospace(theme::SMALL),
-        MUTED,
+        p.muted,
     );
     if current || failed {
         ui.painter().circle_filled(
             rect.min + vec2(10.0, 16.0),
             2.5,
-            if failed { theme::RED } else { ACCENT },
+            if failed { theme::RED } else { p.accent },
         );
     }
     ui.painter()
-        .galley(rect.min + vec2(title_left, 8.0), title, TEXT);
+        .galley(rect.min + vec2(title_left, 8.0), title, title_color);
     ui.painter()
-        .galley(rect.min + vec2(detail_left, 8.0), detail, MUTED);
+        .galley(rect.min + vec2(detail_left, 8.0), detail, p.muted);
     rect
 }
 
@@ -828,7 +835,7 @@ pub fn viewer_device_button_width(ui: &egui::Ui, label: &str) -> f32 {
         .layout_no_wrap(
             label.to_owned(),
             egui::FontId::proportional(theme::COMPACT_TEXT),
-            TEXT,
+            theme::live().text,
         )
         .size()
         .x;
@@ -905,13 +912,14 @@ pub fn viewer_caption_separator(ui: &egui::Ui, center: egui::Pos2) {
 }
 
 pub fn refresh_icon_button(ui: &mut egui::Ui, hint: &str, size: f32, busy: bool) -> egui::Response {
+    let p = theme::live();
     if busy {
         let (rect, response) = ui.allocate_exact_size(vec2(size, size), egui::Sense::hover());
         ui.put(
             rect,
             egui::Spinner::new()
                 .size((size - 12.0).max(12.0))
-                .color(MUTED),
+                .color(p.accent),
         );
         response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, false, hint));
         return response.on_hover_text("正在刷新…");
@@ -919,27 +927,14 @@ pub fn refresh_icon_button(ui: &mut egui::Ui, hint: &str, size: f32, busy: bool)
     let (rect, response) = icon_button_area(ui, size);
     response
         .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), hint));
-    let center = rect.center();
-    let points = (0..=20)
-        .map(|i| {
-            let angle = 0.3 + i as f32 / 20.0 * std::f32::consts::TAU * 0.8;
-            center + vec2(angle.cos(), angle.sin()) * 5.5
-        })
-        .collect::<Vec<_>>();
-    let end = *points.last().unwrap();
     let color = if !ui.is_enabled() {
-        theme::DISABLED
+        p.disabled
     } else if response.hovered() {
-        TEXT
+        p.text
     } else {
-        MUTED
+        p.muted
     };
-    let stroke = Stroke::new(theme::ICON_STROKE, color);
-    ui.painter().add(egui::Shape::line(points, stroke));
-    ui.painter().add(egui::Shape::line(
-        vec![end + vec2(-3.0, -1.0), end, end + vec2(-1.0, 3.0)],
-        stroke,
-    ));
+    files::paint_refresh_glyph(ui.painter(), rect.center(), 5.8, 0.0, color);
     response.on_hover_text(hint)
 }
 
@@ -996,6 +991,7 @@ pub fn device_menu_row(
     enabled: bool,
     disabled_reason: Option<&str>,
 ) -> egui::Response {
+    let p = theme::live();
     let enabled = enabled && ui.is_enabled();
     let (rect, response) = ui.allocate_exact_size(
         vec2(ui.available_width(), theme::DEVICE_MENU_ROW_HEIGHT),
@@ -1009,15 +1005,29 @@ pub fn device_menu_row(
         ui.painter().rect_filled(
             rect,
             theme::CONTROL_RADIUS,
-            if selected { SURFACE } else { HOVER },
+            if selected {
+                if response.hovered() {
+                    p.active
+                } else {
+                    p.selected
+                }
+            } else {
+                p.hover
+            },
         );
     }
-    let color = if selected || enabled { TEXT } else { MUTED };
+    let color = if selected {
+        p.on_selected
+    } else if enabled {
+        p.text
+    } else {
+        p.muted
+    };
     let center = rect.left_center() + vec2(19.0, -1.0);
-    let stroke = Stroke::new(1.2, if selected { ACCENT } else { MUTED });
+    let stroke = Stroke::new(1.3, if selected { p.accent } else { p.muted });
     ui.painter().rect_stroke(
         egui::Rect::from_center_size(center, vec2(16.0, 11.0)),
-        2.0,
+        2.5,
         stroke,
         egui::StrokeKind::Inside,
     );
@@ -1060,7 +1070,7 @@ pub fn device_menu_row(
                 center + vec2(-0.5, 3.0),
                 center + vec2(4.5, -3.0),
             ],
-            Stroke::new(1.5, ACCENT),
+            Stroke::new(1.6, p.accent),
         ));
     } else {
         ui.painter().text(
@@ -1135,8 +1145,9 @@ pub fn dialog_frame() -> egui::Frame {
 
 /// Release text is displayed locally; it never loads remote images or HTML.
 pub(crate) fn release_notes(ui: &mut egui::Ui, notes: &str) {
+    let p = theme::live();
     if notes.trim().is_empty() {
-        ui.label(RichText::new("此版本未提供更新说明，可前往发布页查看。").color(MUTED));
+        ui.label(RichText::new("此版本未提供更新说明，可前往发布页查看。").color(p.muted));
         return;
     }
     for line in notes.lines() {
@@ -1148,17 +1159,22 @@ pub(crate) fn release_notes(ui: &mut egui::Ui, notes: &str) {
         let heading = line.trim_start_matches('#');
         if heading.len() != line.len() && heading.starts_with(' ') {
             ui.add(
-                egui::Label::new(RichText::new(heading.trim()).strong().size(theme::BODY))
-                    .wrap()
-                    .selectable(true),
+                egui::Label::new(
+                    RichText::new(heading.trim())
+                        .strong()
+                        .size(theme::BODY)
+                        .color(p.text),
+                )
+                .wrap()
+                .selectable(true),
             );
         } else if let Some(item) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
             ui.horizontal_top(|ui| {
-                ui.label(RichText::new("•").color(MUTED));
-                ui.add(egui::Label::new(item).wrap().selectable(true));
+                ui.label(RichText::new("•").color(p.muted));
+                ui.add(egui::Label::new(RichText::new(item).color(p.text)).wrap().selectable(true));
             });
         } else {
-            ui.add(egui::Label::new(line).wrap().selectable(true));
+            ui.add(egui::Label::new(RichText::new(line).color(p.text)).wrap().selectable(true));
         }
     }
 }
@@ -1204,13 +1220,15 @@ pub(crate) fn centered_primary(label: &str) -> StyledButton<'_> {
 }
 
 pub(crate) fn section_frame() -> egui::Frame {
+    let p = theme::live();
     egui::Frame::new()
-        .fill(SURFACE)
-        .stroke(Stroke::new(1.0, LINE.gamma_multiply(0.75)))
+        .fill(p.surface)
+        .stroke(Stroke::new(1.0, p.line.gamma_multiply(0.75)))
         .corner_radius(theme::PANEL_RADIUS)
 }
 
 pub(crate) fn visibility_button(ui: &mut egui::Ui, visible: &mut bool) -> egui::Response {
+    let p = theme::live();
     let (_, response) = icon_button_area(ui, HEIGHT);
     let hint = if *visible {
         "隐藏验证码"
@@ -1224,11 +1242,11 @@ pub(crate) fn visibility_button(ui: &mut egui::Ui, visible: &mut bool) -> egui::
     }
     let center = response.rect.center();
     let color = if !ui.is_enabled() {
-        theme::DISABLED
+        p.disabled
     } else if response.hovered() || response.has_focus() {
-        TEXT
+        p.text
     } else {
-        MUTED
+        p.muted
     };
     let stroke = Stroke::new(theme::ICON_STROKE, color);
     let points = [
@@ -1254,9 +1272,10 @@ pub(crate) fn visibility_button(ui: &mut egui::Ui, visible: &mut bool) -> egui::
 
 /// A full button target with a vector chevron, independent of font glyphs.
 pub fn back_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let p = theme::live();
     let text =
         ui.painter()
-            .layout_no_wrap(label.into(), egui::FontId::proportional(theme::BODY), TEXT);
+            .layout_no_wrap(label.into(), egui::FontId::proportional(theme::BODY), p.text);
     let (rect, response) =
         ui.allocate_exact_size(vec2(text.size().x + 48.0, HEIGHT), egui::Sense::click());
     let enabled = ui.is_enabled();
@@ -1270,18 +1289,18 @@ pub fn back_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
         && (response.hovered() || response.is_pointer_button_down_on() || response.has_focus())
     {
         let fill = if response.is_pointer_button_down_on() {
-            theme::ACTIVE
+            p.active
         } else {
-            HOVER
+            p.hover
         };
         let stroke = if response.has_focus() {
-            Stroke::new(1.0, theme::BORDER_FOCUS)
+            Stroke::new(1.0, p.accent)
         } else {
             Stroke::NONE
         };
         ui.painter().rect(
             rect,
-            theme::CONTROL_RADIUS,
+            rect.height() / 2.0,
             fill,
             stroke,
             egui::StrokeKind::Inside,
@@ -1289,11 +1308,11 @@ pub fn back_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     }
     let center = rect.left_center() + vec2(18.0, 0.0);
     let color = if !enabled {
-        theme::DISABLED
+        p.disabled
     } else if response.hovered() || response.is_pointer_button_down_on() {
-        TEXT
+        p.text
     } else {
-        MUTED
+        p.muted
     };
     ui.painter().add(egui::Shape::line(
         vec![
@@ -1306,7 +1325,7 @@ pub fn back_button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     ui.painter().galley(
         rect.left_center() + vec2(34.0, -text.size().y / 2.0),
         text,
-        if enabled { TEXT } else { theme::DISABLED },
+        if enabled { p.text } else { p.disabled },
     );
     response.on_hover_text("返回上一页（Esc）")
 }
@@ -1326,16 +1345,17 @@ pub fn paint_close(painter: &egui::Painter, rect: egui::Rect, color: Color32) {
 }
 
 pub(crate) fn edit_button(ui: &mut egui::Ui, hint: &str, size: f32) -> egui::Response {
+    let p = theme::live();
     let (rect, response) = icon_button_area(ui, size);
     response
         .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), hint));
     let center = rect.center();
     let color = if !ui.is_enabled() {
-        theme::DISABLED
+        p.disabled
     } else if response.hovered() {
-        TEXT
+        p.text
     } else {
-        MUTED
+        p.muted
     };
     let stroke = Stroke::new(theme::ICON_STROKE, color);
     ui.painter().add(egui::Shape::closed_line(
@@ -1416,6 +1436,7 @@ pub fn paint_back_chevron(painter: &egui::Painter, rect: egui::Rect, color: Colo
 }
 
 pub fn back_icon_button(ui: &mut egui::Ui, hint: &str, size: f32) -> egui::Response {
+    let p = theme::live();
     let (rect, response) = icon_button_area(ui, size);
     response
         .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), hint));
@@ -1423,11 +1444,11 @@ pub fn back_icon_button(ui: &mut egui::Ui, hint: &str, size: f32) -> egui::Respo
         ui.painter(),
         rect,
         if !ui.is_enabled() {
-            theme::DISABLED
+            p.disabled
         } else if response.hovered() {
-            TEXT
+            p.text
         } else {
-            MUTED
+            p.muted
         },
     );
     response.on_hover_text(hint).on_disabled_hover_text(hint)
@@ -1939,6 +1960,7 @@ pub fn setting_row(
     )
     .clicked();
     let apply = if edited {
+        let p = theme::live();
         let (apply_rect, response) =
             actions.allocate_exact_size(vec2(COMPACT_HEIGHT, COMPACT_HEIGHT), egui::Sense::click());
         let enabled = actions.is_enabled();
@@ -1948,22 +1970,22 @@ pub fn setting_row(
             response
         };
         let fill = if !enabled {
-            theme::SURFACE
+            p.surface
         } else if response.is_pointer_button_down_on() {
-            theme::ACTIVE
+            p.active
         } else if response.hovered() {
-            HOVER
+            p.hover
         } else {
-            theme::SELECTED
+            p.selected
         };
         let stroke = if enabled && (response.hovered() || response.has_focus()) {
-            Stroke::new(1.0, theme::BORDER_FOCUS)
+            Stroke::new(1.0, p.accent)
         } else {
             Stroke::NONE
         };
         actions.painter().rect(
             apply_rect,
-            theme::CONTROL_RADIUS,
+            apply_rect.height() / 2.0,
             fill,
             stroke,
             egui::StrokeKind::Inside,
@@ -1978,13 +2000,13 @@ pub fn setting_row(
                 center + vec2(-1.0, 3.0),
                 center + vec2(5.0, -3.0),
             ],
-            Stroke::new(1.6, if enabled { ACCENT } else { theme::DISABLED }),
+            Stroke::new(1.6, if enabled { p.accent } else { p.disabled }),
         );
         response.on_hover_text(format!("应用{label}")).clicked()
     } else {
         actions.add_sized(
             vec2(COMPACT_HEIGHT, COMPACT_HEIGHT),
-            egui::Spinner::new().size(16.0).color(MUTED),
+            egui::Spinner::new().size(16.0).color(theme::live().accent),
         );
         false
     };

@@ -1,5 +1,5 @@
 //! Compact, aligned diagnostics; asynchronous values never determine row height.
-use super::{LINE, MUTED, TEXT, theme};
+use super::theme;
 use egui::{Align, RichText, Stroke, vec2};
 
 pub(crate) fn diagnostics_row(ui: &mut egui::Ui, label: &str, value: &str) -> egui::Response {
@@ -22,10 +22,15 @@ pub(crate) fn diagnostics_row_with_hint(
             .layout(egui::Layout::left_to_right(Align::Center)),
     );
     diagnostics_label(&mut row, label);
+    let p = theme::live();
     let resp = row.add(
-        egui::Label::new(RichText::new(value).size(theme::COMPACT_TEXT).color(TEXT))
-            .truncate()
-            .show_tooltip_when_elided(hint.is_none()),
+        egui::Label::new(
+            RichText::new(value)
+                .size(theme::COMPACT_TEXT)
+                .color(p.text),
+        )
+        .truncate()
+        .show_tooltip_when_elided(hint.is_none()),
     );
     if let Some(hint) = hint {
         resp.on_hover_text(hint)
@@ -48,7 +53,12 @@ pub(crate) fn diagnostics_label(ui: &mut egui::Ui, label: &str) -> egui::Respons
             .layout(egui::Layout::left_to_right(Align::Center)),
     );
     column.add(
-        egui::Label::new(RichText::new(label).size(theme::COMPACT_TEXT).color(MUTED)).truncate(),
+        egui::Label::new(
+            RichText::new(label)
+                .size(theme::COMPACT_TEXT)
+                .color(theme::live().muted),
+        )
+        .truncate(),
     )
 }
 
@@ -74,7 +84,11 @@ pub(crate) fn diagnostics_empty(ui: &mut egui::Ui, message: &str) {
         vec2(ui.available_width(), theme::DIAGNOSTICS_BODY_MIN_HEIGHT),
         egui::Layout::centered_and_justified(egui::Direction::TopDown),
         |ui| {
-            ui.label(RichText::new(message).size(theme::BODY).color(MUTED));
+            ui.label(
+                RichText::new(message)
+                    .size(theme::BODY)
+                    .color(theme::live().muted),
+            );
         },
     );
 }
@@ -85,6 +99,7 @@ pub(crate) fn diagnostics_table(
     rows: &[Vec<String>],
     color: impl Fn(usize, usize) -> egui::Color32,
 ) {
+    let p = theme::live();
     let width = ui.available_width();
     for (index, cells) in
         std::iter::once(headers.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>())
@@ -98,7 +113,7 @@ pub(crate) fn diagnostics_table(
         if index == 0 {
             ui.painter().line_segment(
                 [rect.left_bottom(), rect.right_bottom()],
-                Stroke::new(1.0, LINE),
+                Stroke::new(1.0, p.line),
             );
         }
         for (column, text) in cells.iter().enumerate() {
@@ -134,7 +149,7 @@ pub(crate) fn diagnostics_table(
                     RichText::new(text.lines().next().unwrap_or_default())
                         .size(theme::COMPACT_TEXT)
                         .color(if index == 0 {
-                            MUTED
+                            p.muted
                         } else {
                             color(index - 1, column)
                         }),

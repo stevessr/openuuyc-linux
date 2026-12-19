@@ -77,11 +77,16 @@ fn button(ui: &mut Ui, rect: Rect, title: &str, kind: ButtonKind, enabled: bool)
             )
             .clicked();
     }
-    let button = egui::Button::new(RichText::new(title).size(theme::SMALL).color(theme::TEXT))
+    let p = theme::live();
+    let button = egui::Button::new(RichText::new(title).size(theme::SMALL).color(p.text))
+        .fill(p.surface)
+        .stroke(egui::Stroke::new(1.0, p.line))
+        .corner_radius(theme::PILL_RADIUS)
         .min_size(rect.size());
     child.add_enabled(enabled, button).clicked()
 }
 fn header(ui: &mut Ui, card: &Card) -> bool {
+    let p = theme::live();
     let height = theme::NOTIFICATION_HEADER_HEIGHT;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
     let close = Rect::from_min_size(pos2(rect.right() - height, rect.top()), Vec2::splat(height));
@@ -93,7 +98,7 @@ fn header(ui: &mut Ui, card: &Card) -> bool {
             "{}s",
             (card.expires_at - chrono::Utc::now().timestamp()).max(0)
         );
-        let galley = text(ui, &seconds, theme::SMALL, theme::MUTED, 48., 1);
+        let galley = text(ui, &seconds, theme::SMALL, p.muted, 48., 1);
         let r = Rect::from_min_size(
             pos2(
                 end - galley.size().x,
@@ -114,7 +119,7 @@ fn header(ui: &mut Ui, card: &Card) -> bool {
         Some(at) => format!("{} · {}", card.title, at.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M:%S")),
         None => card.title.clone(),
     };
-    let galley = text(ui, &title, theme::SMALL, theme::MUTED, end - left, 1);
+    let galley = text(ui, &title, theme::SMALL, p.muted, end - left, 1);
     label(
         ui,
         Rect::from_min_size(
@@ -148,10 +153,13 @@ fn actions(ui: &mut Ui, card: &Card) -> Option<Verb> {
     clicked
 }
 pub(crate) fn host_notice(ui: &mut Ui, card: &Card) -> Option<Verb> {
+    let p = theme::live();
     ui.push_id(&card.ticket, |ui| {
         let mut action = None;
         egui::Frame::new()
-            .fill(theme::BG)
+            .fill(p.surface_high)
+            .stroke(egui::Stroke::new(1.0, p.line))
+            .corner_radius(theme::PANEL_RADIUS)
             .inner_margin(theme::NOTIFICATION_PADDING)
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing =
@@ -159,7 +167,7 @@ pub(crate) fn host_notice(ui: &mut Ui, card: &Card) -> Option<Verb> {
                 if header(ui, card) {
                     action = Some(Verb::Dismiss);
                 }
-                line(ui, &card.body, theme::BODY, theme::TEXT, 2);
+                line(ui, &card.body, theme::BODY, p.text, 2);
                 let mut detail = card.detail.clone();
                 if let Some(progress) = card.transfer.as_ref().and_then(|t| t.progress) {
                     let fraction = f32::from(progress.min(1000)) / 1000.;
@@ -167,7 +175,7 @@ pub(crate) fn host_notice(ui: &mut Ui, card: &Card) -> Option<Verb> {
                         vec2(ui.available_width(), theme::NOTIFICATION_PROGRESS_HEIGHT),
                         Sense::hover(),
                     );
-                    ui.painter().rect_filled(rect, 2., theme::LINE);
+                    ui.painter().rect_filled(rect, 2., p.surface_highest);
                     if fraction > 0. {
                         ui.painter().rect_filled(
                             Rect::from_min_size(
@@ -175,12 +183,12 @@ pub(crate) fn host_notice(ui: &mut Ui, card: &Card) -> Option<Verb> {
                                 vec2(rect.width() * fraction, rect.height()),
                             ),
                             2.,
-                            theme::ACCENT,
+                            p.accent,
                         );
                     }
                     detail = format!("{} · {:.0}%", detail, fraction * 100.);
                 }
-                line(ui, &detail, theme::SMALL, theme::MUTED, 2);
+                line(ui, &detail, theme::SMALL, p.muted, 2);
                 if let Some(clicked) = actions(ui, card) {
                     action = Some(clicked);
                 }

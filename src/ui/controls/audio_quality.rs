@@ -166,18 +166,19 @@ pub(crate) fn remote_audio_quality_inline(
     ui: &mut egui::Ui,
     handle: &crate::features::stream_control::StreamControlHandle,
 ) {
+    let p = super::theme::live();
     let status = handle.audio_quality_snapshot();
     ui.horizontal(|ui| {
         ui.label(
             egui::RichText::new("音质 · kbps")
                 .size(super::theme::SMALL)
-                .color(super::theme::MUTED),
+                .color(p.muted),
         );
         if !status.available {
             ui.label(
                 egui::RichText::new("由被控端设置")
                     .size(super::theme::SMALL)
-                    .color(super::theme::MUTED),
+                    .color(p.muted),
             )
             .on_hover_text("当前被控端未提供音质切换，需要两端均使用支持此功能的 OpenUUYC。");
             return;

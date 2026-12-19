@@ -168,7 +168,7 @@ pub(super) fn show(
             Action::Enter { .. } => "切换为超级屏将暂时停用远端其他显示目标，并调整本次多窗口观看。退出后由远端恢复显示布局。".into(),
         };
         ui.label(description);
-        if !valid { ui.add_space(8.0); ui.label(RichText::new("显示状态或连接已变化，请重新选择操作").color(crate::ui::theme::MUTED)); }
+        if !valid { ui.add_space(8.0); ui.label(RichText::new("显示状态或连接已变化，请重新选择操作").color(crate::ui::theme::live().muted)); }
         let (apply,cancel) = crate::ui::controls::dialog_actions(ui,Some(crate::ui::controls::DialogAction::new("确认").enabled(valid).danger(matches!(pending.action, Action::Remove { .. })).disabled_hint("显示状态或连接已变化，请重新选择操作")),Some("取消"));
         close |= cancel;
         {

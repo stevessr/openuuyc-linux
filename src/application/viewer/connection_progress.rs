@@ -3,11 +3,12 @@ use crate::ui::{controls, theme};
 
 impl ConnectionProgressApp {
     fn draw_details(&mut self, ui: &mut egui::Ui, background: bool) {
+        let p = theme::live();
         let failed = matches!(self.current.state, ConnectionProgressState::Failed);
         let ready = matches!(self.current.state, ConnectionProgressState::Ready);
         egui::Panel::left("connection-stages")
             .exact_size(theme::CONNECTION_STAGE_WIDTH)
-            .frame(egui::Frame::new().fill(theme::SIDEBAR).inner_margin(20))
+            .frame(egui::Frame::new().fill(p.sidebar).inner_margin(20))
             .show(ui, |ui| {
                 ui.add_space(12.0);
                 ui.label(
@@ -19,14 +20,14 @@ impl ConnectionProgressApp {
                         "正在连接"
                     })
                     .size(theme::SMALL)
-                    .color(theme::MUTED),
+                    .color(p.muted),
                 );
                 ui.add_space(8.0);
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new(&self.alias)
                             .size(theme::SECTION)
-                            .color(theme::TEXT),
+                            .color(p.text),
                     )
                     .wrap(),
                 );
@@ -69,7 +70,7 @@ impl ConnectionProgressApp {
                     .fill(if background {
                         egui::Color32::TRANSPARENT
                     } else {
-                        theme::BG
+                        p.bg
                     })
                     .inner_margin(24),
             )
@@ -92,14 +93,14 @@ impl ConnectionProgressApp {
                 ui.label(
                     egui::RichText::new(&self.current.title)
                         .size(theme::DIALOG_TITLE)
-                        .color(if failed { theme::RED } else { theme::TEXT }),
+                        .color(if failed { theme::RED } else { p.text }),
                 );
                 ui.add_space(8.0);
                 ui.add(
                     egui::Label::new(
                         egui::RichText::new(&self.current.detail)
                             .size(theme::SMALL)
-                            .color(theme::MUTED),
+                            .color(p.muted),
                     )
                     .wrap(),
                 );
@@ -109,7 +110,7 @@ impl ConnectionProgressApp {
                 ui.label(
                     egui::RichText::new("连接记录")
                         .size(theme::SMALL)
-                        .color(theme::MUTED),
+                        .color(p.muted),
                 );
                 ui.add_space(8.0);
                 let records = egui::ScrollArea::vertical()
@@ -155,10 +156,12 @@ impl ConnectionProgressApp {
     }
 
     pub(super) fn draw(&mut self, ui: &mut egui::Ui) {
+        let p = theme::live();
         self.drain();
         let failed = matches!(self.current.state, ConnectionProgressState::Failed);
         let ready = matches!(self.current.state, ConnectionProgressState::Ready);
         let ctx = ui.ctx().clone();
+        theme::sync_egui(&ctx);
         self.wallpapers.poll(&ctx);
         let texture = self
             .background
@@ -173,7 +176,7 @@ impl ConnectionProgressApp {
             // Player drops this backdrop only when presentation actually starts.
             if texture.is_none() {
                 ui.painter()
-                    .rect_filled(ui.available_rect_before_wrap(), 0., theme::BG);
+                    .rect_filled(ui.available_rect_before_wrap(), 0., p.bg);
             }
             if crate::features::remote_upgrade::progress_prompt(&ctx, started) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -194,7 +197,7 @@ impl ConnectionProgressApp {
                     .fill(if texture.is_some() {
                         egui::Color32::TRANSPARENT
                     } else {
-                        theme::BG
+                        p.bg
                     })
                     .inner_margin(24),
             )
@@ -223,7 +226,7 @@ impl ConnectionProgressApp {
                             egui::Label::new(
                                 egui::RichText::new(&self.alias)
                                     .size(theme::DIALOG_TITLE)
-                                    .color(theme::TEXT),
+                                    .color(p.text),
                             )
                             .truncate(),
                         );
@@ -243,7 +246,7 @@ impl ConnectionProgressApp {
                         content.label(
                             egui::RichText::new(phase)
                                 .size(theme::BODY)
-                                .color(if failed { theme::RED } else { theme::MUTED }),
+                                .color(if failed { theme::RED } else { p.muted }),
                         );
                         if failed {
                             content.add_space(12.0);
@@ -251,7 +254,7 @@ impl ConnectionProgressApp {
                                 egui::Label::new(
                                     egui::RichText::new(&self.current.detail)
                                         .size(theme::SMALL)
-                                        .color(theme::MUTED),
+                                        .color(p.muted),
                                 )
                                 .wrap(),
                             );

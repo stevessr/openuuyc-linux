@@ -2,8 +2,10 @@ use super::*;
 use egui::{Align, Align2, FontId, Rect, Sense, pos2};
 
 pub(crate) fn update_device_row(ui: &mut egui::Ui, alias: &str, version: &str) {
+    let p = theme::live();
     egui::Frame::new()
-        .fill(theme::SURFACE)
+        .fill(p.surface)
+        .stroke(Stroke::new(1.0, p.line))
         .corner_radius(theme::CONTROL_RADIUS)
         .inner_margin(egui::Margin::symmetric(12, 10))
         .show(ui, |ui| {
@@ -16,8 +18,8 @@ pub(crate) fn update_device_row(ui: &mut egui::Ui, alias: &str, version: &str) {
             );
             painter.rect_stroke(
                 screen,
-                2,
-                Stroke::new(1.2, theme::MUTED),
+                2.5,
+                Stroke::new(1.25, p.muted),
                 egui::StrokeKind::Inside,
             );
             painter.line_segment(
@@ -25,20 +27,20 @@ pub(crate) fn update_device_row(ui: &mut egui::Ui, alias: &str, version: &str) {
                     screen.center_bottom(),
                     screen.center_bottom() + vec2(0.0, 3.0),
                 ],
-                Stroke::new(1.2, theme::MUTED),
+                Stroke::new(1.25, p.muted),
             );
             painter.line_segment(
                 [
                     screen.center_bottom() + vec2(-4.0, 3.0),
                     screen.center_bottom() + vec2(4.0, 3.0),
                 ],
-                Stroke::new(1.2, theme::MUTED),
+                Stroke::new(1.25, p.muted),
             );
             let version_width = painter
                 .layout_no_wrap(
                     version.to_owned(),
                     FontId::proportional(theme::SMALL),
-                    theme::MUTED,
+                    p.muted,
                 )
                 .size()
                 .x
@@ -55,8 +57,14 @@ pub(crate) fn update_device_row(ui: &mut egui::Ui, alias: &str, version: &str) {
                     .max_rect(name_rect)
                     .layout(egui::Layout::left_to_right(Align::Center)),
             );
-            name_ui
-                .add(egui::Label::new(RichText::new(alias).size(theme::COMPACT_TEXT)).truncate());
+            name_ui.add(
+                egui::Label::new(
+                    RichText::new(alias)
+                        .size(theme::COMPACT_TEXT)
+                        .color(p.text),
+                )
+                .truncate(),
+            );
             let version_rect =
                 Rect::from_min_max(pos2(rect.right() - version_width, rect.top()), rect.max);
             let mut version_ui = ui.new_child(
@@ -68,7 +76,7 @@ pub(crate) fn update_device_row(ui: &mut egui::Ui, alias: &str, version: &str) {
                 egui::Label::new(
                     RichText::new(version)
                         .size(theme::SMALL)
-                        .color(theme::MUTED),
+                        .color(p.muted),
                 )
                 .truncate(),
             );

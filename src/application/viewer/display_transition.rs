@@ -19,25 +19,33 @@ pub(super) fn show(
         .fixed_pos(viewport.min)
         .movable(false)
         .show(ctx, |ui| {
+            let p = theme::live();
             ui.set_min_size(viewport.size());
             ui.set_clip_rect(viewport);
-            ui.painter().rect_filled(viewport, 0.0, theme::VIEWER_SCRIM);
+            ui.painter().rect_filled(viewport, 0.0, p.scrim);
             ui.allocate_rect(viewport, egui::Sense::click())
                 .on_hover_cursor(egui::CursorIcon::Default);
             let card = egui::Rect::from_center_size(
                 viewport.center(),
-                egui::vec2(viewport.width().min(280.0), 152.0),
+                egui::vec2(viewport.width().min(300.0), 176.0),
+            );
+            ui.painter().rect(
+                card,
+                theme::DIALOG_RADIUS,
+                p.surface_high,
+                egui::Stroke::new(1.0, p.line),
+                egui::StrokeKind::Inside,
             );
             let mut content = ui.new_child(
                 egui::UiBuilder::new()
-                    .max_rect(card)
+                    .max_rect(card.shrink2(egui::vec2(20.0, 18.0)))
                     .layout(egui::Layout::top_down(egui::Align::Center)),
             );
             crate::ui::controls::configure(content.style_mut(), theme::CONTROL_HEIGHT);
             content.add(
                 egui::Spinner::new()
                     .size(theme::CONTROL_HEIGHT)
-                    .color(theme::ACCENT),
+                    .color(p.accent),
             );
             content.add_space(8.0);
             let heading = if topology_visible {
@@ -45,9 +53,13 @@ pub(super) fn show(
             } else {
                 "正在切换分辨率…"
             };
-            content.label(egui::RichText::new(heading).size(theme::SECTION));
+            content.label(
+                egui::RichText::new(heading)
+                    .size(theme::SECTION)
+                    .color(p.text),
+            );
             if !topology_visible && let Some(mode) = mode {
-                content.label(egui::RichText::new(mode.label()).color(theme::MUTED));
+                content.label(egui::RichText::new(mode.label()).color(p.muted));
             }
             content.add_space(8.0);
             if content

@@ -344,7 +344,7 @@ pub(crate) fn divider(ui: &mut Ui, rect: Rect, id: egui::Id, vertical: bool) -> 
             (rect.left_center(), rect.right_center())
         };
         ui.painter()
-            .line_segment([a, b], Stroke::new(2., theme::ACCENT));
+            .line_segment([a, b], Stroke::new(2., theme::live().accent));
     }
     response
 }
@@ -393,14 +393,19 @@ pub(crate) fn file_row(
         if selected { p.on_selected } else { p.text },
         false,
     );
+    let meta_color = if selected {
+        p.on_selected.gamma_multiply(0.82)
+    } else {
+        p.muted
+    };
     text(
         ui,
         cols[1].shrink2(vec2(6., 0.)),
         modified,
-        theme::MUTED,
+        meta_color,
         false,
     );
-    text(ui, cols[2].shrink2(vec2(8., 0.)), size, theme::MUTED, true);
+    text(ui, cols[2].shrink2(vec2(8., 0.)), size, meta_color, true);
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     response
         .widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, name));
@@ -418,17 +423,18 @@ pub(crate) fn table_heading(
     right: bool,
     sort_descending: Option<bool>,
 ) -> Response {
+    let p = theme::live();
     let response = ui
         .interact(rect, ui.id().with(label), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
     if response.hovered() {
         ui.painter()
-            .rect_filled(rect, theme::CONTROL_RADIUS, theme::HOVER);
+            .rect_filled(rect, theme::CONTROL_RADIUS, p.hover);
     }
     let color = if response.hovered() {
-        theme::TEXT
+        p.text
     } else {
-        theme::MUTED
+        p.muted
     };
     let mut text_rect = rect.shrink2(vec2(8., 0.));
     if let Some(descending) = sort_descending {
@@ -443,7 +449,7 @@ pub(crate) fn table_heading(
             text_rect.max.x -= 14.;
         }
         let dir = if descending { 1. } else { -1. };
-        let stroke = Stroke::new(theme::ICON_STROKE, theme::ACCENT);
+        let stroke = Stroke::new(theme::ICON_STROKE, p.accent);
         ui.painter().add(egui::Shape::line(
             vec![
                 icon_center + vec2(-3.5, -1.5 * dir),
@@ -464,6 +470,6 @@ pub(crate) fn empty(ui: &Ui, rect: Rect, message: &str) {
         Align2::CENTER_CENTER,
         message,
         FontId::proportional(theme::BODY),
-        theme::MUTED,
+        theme::live().muted,
     );
 }

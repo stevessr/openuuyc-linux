@@ -737,7 +737,7 @@ pub(super) fn show(
     }
     ui.painter().line_segment(
         [header.left_bottom(), header.right_bottom()],
-        egui::Stroke::new(1., theme::LINE),
+        egui::Stroke::new(1., live.line),
     );
     let body = Rect::from_min_max(
         header.left_bottom() + vec2(1., 2.),
@@ -905,7 +905,7 @@ pub(super) fn show(
             p.selection.len()
         )
     };
-    files::text(ui, footer, &status, theme::MUTED, false);
+    files::text(ui, footer, &status, live.muted, false);
     if let Some(index) = history_action {
         p.history_target = Some(index);
         action = Some(Action::History(p.history[index].clone()));

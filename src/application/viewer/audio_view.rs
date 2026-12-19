@@ -76,6 +76,8 @@ impl AudioView {
     }
 
     pub(super) fn show(&mut self, ui: &mut egui::Ui) -> bool {
+        theme::sync_egui(ui.ctx());
+        let p = theme::live();
         ui.ctx().request_repaint_after(Duration::from_millis(33));
         let audio = self.control.audio();
         let status = audio.snapshot();
@@ -114,7 +116,7 @@ impl AudioView {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(theme::BG)
+                    .fill(p.bg)
                     .inner_margin(if self.compact { 10 } else { 14 }),
             )
             .show(ui, |ui| {
@@ -123,10 +125,10 @@ impl AudioView {
                 if !self.compact {
                     self.status_row(ui, &status, settings.muted, true);
                     egui::Frame::new()
-                        .fill(theme::SIDEBAR)
-                        .corner_radius(6.0)
-                        .stroke(Stroke::new(1.0, theme::LINE))
-                        .inner_margin(10)
+                        .fill(p.surface)
+                        .corner_radius(theme::PANEL_RADIUS)
+                        .stroke(Stroke::new(1.0, p.line))
+                        .inner_margin(12)
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.spacing_mut().item_spacing.y = 4.0;
@@ -154,7 +156,7 @@ impl AudioView {
                                 seconds % 60
                             ))
                             .size(theme::SMALL)
-                            .color(theme::MUTED),
+                            .color(p.muted),
                         );
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -219,10 +221,11 @@ impl AudioView {
         } else {
             "等待音频"
         };
+        let p = theme::live();
         let color = if error.is_some() {
             theme::AMBER
         } else if muted || !status.receiving {
-            theme::MUTED
+            p.muted
         } else {
             theme::GREEN
         };
@@ -261,7 +264,7 @@ impl AudioView {
             ui.label(
                 RichText::new(latency)
                     .size(theme::SMALL)
-                    .color(theme::MUTED),
+                    .color(p.muted),
             );
             if details {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -272,7 +275,7 @@ impl AudioView {
                             "实时音频"
                         })
                         .size(theme::TINY)
-                        .color(theme::MUTED),
+                        .color(p.muted),
                     );
                 });
             }
@@ -280,16 +283,17 @@ impl AudioView {
     }
 
     fn playback_controls(ui: &mut egui::Ui, settings: &mut crate::media::audio::AudioSettings) {
+        let p = theme::live();
         ui.horizontal(|ui| {
             let (btn_rect, response) =
                 ui.allocate_exact_size(vec2(36.0, 36.0), egui::Sense::click());
             let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
             let fill = if response.is_pointer_button_down_on() {
-                theme::ACCENT_ACTIVE
+                p.accent.gamma_multiply(0.84)
             } else if response.hovered() {
-                theme::ACCENT_HOVER
+                p.accent.gamma_multiply(0.92)
             } else {
-                theme::ACCENT
+                p.accent
             };
             ui.painter().circle_filled(btn_rect.center(), 18.0, fill);
             let c = btn_rect.center();
@@ -308,7 +312,7 @@ impl AudioView {
                         c + vec2(8.0, 0.0),
                         c + vec2(-4.0, 8.0),
                     ],
-                    theme::ON_PRIMARY,
+                    p.on_primary,
                     Stroke::NONE,
                 ));
             } else {
@@ -316,7 +320,7 @@ impl AudioView {
                     ui.painter().rect_filled(
                         Rect::from_center_size(c + vec2(x, 0.0), vec2(3.0, 15.0)),
                         1.0,
-                        theme::ON_PRIMARY,
+                        p.on_primary,
                     );
                 }
             }
@@ -360,12 +364,13 @@ impl AudioView {
         audio: &crate::media::audio::AudioPlayback,
         device_name: &str,
     ) {
+        let p = theme::live();
         let outputs = audio.output_devices();
         let selected = audio.selected_output();
         egui::Frame::new()
-            .fill(theme::SURFACE)
+            .fill(p.surface)
             .corner_radius(theme::CONTROL_RADIUS)
-            .stroke(Stroke::new(1.0, theme::LINE))
+            .stroke(Stroke::new(1.0, p.line))
             .inner_margin(2)
             .show(ui, |ui| {
                 let name = selected.as_ref().map_or_else(
@@ -438,7 +443,7 @@ impl AudioView {
                                     }
                                 }
                                 if outputs.loaded && outputs.devices.is_empty() {
-                                    ui.label(RichText::new("暂无可用播放设备").color(theme::MUTED));
+                                    ui.label(RichText::new("暂无可用播放设备").color(p.muted));
                                 }
                             });
                     });
@@ -446,6 +451,7 @@ impl AudioView {
     }
 
     fn meters(&self, ui: &mut egui::Ui) {
+        let live = theme::live();
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 54.0), Sense::hover());
         let p = ui.painter();
         let start = rect.left() + 22.0;
@@ -458,7 +464,7 @@ impl AudioView {
                 Align2::LEFT_CENTER,
                 if channel == 0 { "L" } else { "R" },
                 FontId::monospace(theme::SMALL),
-                theme::MUTED,
+                live.muted,
             );
             for segment in 0..48 {
                 let fraction = segment as f32 / 48.0;
@@ -471,7 +477,7 @@ impl AudioView {
                         theme::GREEN
                     }
                 } else {
-                    theme::LINE
+                    live.line
                 };
                 p.rect_filled(
                     Rect::from_min_max(
@@ -486,7 +492,7 @@ impl AudioView {
                 let at = x(self.peaks[channel].0);
                 p.line_segment(
                     [pos2(at, y), pos2(at, y + 12.0)],
-                    Stroke::new(1.5, theme::TEXT),
+                    Stroke::new(1.5, live.text),
                 );
             }
             p.text(
@@ -494,7 +500,7 @@ impl AudioView {
                 Align2::RIGHT_CENTER,
                 db_label(self.levels[channel] * 60.0 - 60.0),
                 FontId::monospace(theme::SMALL),
-                theme::TEXT,
+                live.text,
             );
         }
         for db in [-60, -48, -36, -24, -12, -6, 0] {
@@ -503,7 +509,7 @@ impl AudioView {
                 Align2::CENTER_TOP,
                 db.to_string(),
                 FontId::monospace(theme::TINY),
-                theme::MUTED,
+                live.muted,
             );
         }
         p.text(
@@ -511,12 +517,13 @@ impl AudioView {
             Align2::RIGHT_TOP,
             "dBFS",
             FontId::monospace(theme::TINY),
-            theme::MUTED,
+            live.muted,
         );
     }
 
     fn trace(&mut self, ui: &mut egui::Ui) {
         use crate::media::audio::waveform::SECONDS;
+        let live = theme::live();
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 90.0), Sense::hover());
         let plot = Rect::from_min_max(rect.min + vec2(22.0, 0.0), rect.max);
         let pixels_per_point = ui.ctx().pixels_per_point().max(0.5);
@@ -550,7 +557,7 @@ impl AudioView {
             let color = if channel == 0 {
                 theme::GREEN
             } else {
-                theme::ACCENT
+                live.accent
             };
             p.text(
                 pos2(rect.left(), center),
@@ -562,7 +569,7 @@ impl AudioView {
             for y in [lane.top(), center, lane.bottom()] {
                 p.line_segment(
                     [pos2(lane.left(), y), pos2(lane.right(), y)],
-                    Stroke::new(0.5, theme::LINE),
+                    Stroke::new(0.5, live.line),
                 );
             }
             let top: Vec<_> = columns
@@ -595,7 +602,7 @@ impl AudioView {
             ui.label(
                 RichText::new("接收波形 · 最近 8 秒")
                     .size(theme::TINY)
-                    .color(theme::MUTED),
+                    .color(live.muted),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui

@@ -61,14 +61,15 @@ fn kind(name: &str, entry_type: i32, marker: &str) -> Kind {
 }
 
 pub(crate) fn paint(p: &Painter, rect: Rect, name: &str, entry_type: i32, marker: &str) {
+    let live = theme::live();
     let kind = kind(name, entry_type, marker);
     let c = rect.center();
     let color = match kind {
         Kind::Folder | Kind::Archive | Kind::Slides => theme::AMBER,
         Kind::Image | Kind::Audio | Kind::Sheet => theme::GREEN,
         Kind::Pdf => theme::RED,
-        Kind::File => theme::MUTED,
-        _ => theme::ACCENT,
+        Kind::File => live.muted,
+        _ => live.accent,
     };
     let s = Stroke::new(theme::ICON_STROKE, color);
     let line = |a, b| {
@@ -193,7 +194,7 @@ pub(crate) fn paint(p: &Painter, rect: Rect, name: &str, entry_type: i32, marker
         p.rect_filled(
             Rect::from_center_size(origin, vec2(7., 7.)),
             1,
-            theme::SIDEBAR,
+            live.sidebar,
         );
         p.add(Shape::line(
             vec![
@@ -202,7 +203,7 @@ pub(crate) fn paint(p: &Painter, rect: Rect, name: &str, entry_type: i32, marker
                 origin + vec2(2., -1.),
                 origin + vec2(0., -3.),
             ],
-            Stroke::new(1., theme::TEXT),
+            Stroke::new(1., live.text),
         ));
     }
 }

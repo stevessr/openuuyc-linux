@@ -133,16 +133,18 @@ impl crate::ui::App for TerminalWindow {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
+        theme::sync_egui(ui.ctx());
+        let p = theme::live();
         self.handle.set_repaint_ctx(ui.ctx().clone());
         let snapshot = self.handle.snapshot();
         self.flush_pending_resize();
 
-        // Top tab & utility bar (single crisp bottom border, zero 4-sided box clutter).
+        // Top tab & utility bar (MD3 tonal surface with single crisp bottom border).
         let top_resp = egui::Panel::top("terminal-top-bar")
             .exact_size(TOP_BAR_HEIGHT)
             .frame(
                 egui::Frame::new()
-                    .fill(theme::SIDEBAR)
+                    .fill(p.sidebar)
                     .inner_margin(egui::Margin::symmetric(10, 0)),
             )
             .show(ui, |ui| {
@@ -151,7 +153,7 @@ impl crate::ui::App for TerminalWindow {
         ui.painter().hline(
             top_resp.response.rect.x_range(),
             top_resp.response.rect.bottom() - 0.5,
-            Stroke::new(1.0, theme::LINE),
+            Stroke::new(1.0, p.line),
         );
 
         // Optional error banner.
@@ -159,19 +161,25 @@ impl crate::ui::App for TerminalWindow {
             egui::Panel::top("terminal-error-bar")
                 .frame(
                     egui::Frame::new()
-                        .fill(Color32::from_rgb(66, 28, 33))
+                        .fill(p.danger_fill)
                         .inner_margin(egui::Margin::symmetric(12, 6))
-                        .stroke(Stroke::new(1.0, Color32::from_rgb(130, 50, 58))),
+                        .stroke(Stroke::new(1.0, p.on_danger.gamma_multiply(0.35))),
                 )
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(err)
-                                .color(Color32::from_rgb(255, 210, 214))
-                                .small(),
-                        );
+                        ui.label(RichText::new(err).color(p.on_danger).small());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("关闭").clicked() {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("关闭").size(11.5).color(p.on_danger),
+                                    )
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::new(1.0, p.on_danger.gamma_multiply(0.45)))
+                                    .corner_radius(theme::PILL_RADIUS),
+                                )
+                                .clicked()
+                            {
                                 let _ = self.handle.send(Command::ClearNotice);
                             }
                         });
@@ -186,7 +194,7 @@ impl crate::ui::App for TerminalWindow {
                 .resizable(false)
                 .frame(
                     egui::Frame::new()
-                        .fill(Color32::from_rgb(17, 21, 28))
+                        .fill(p.sidebar)
                         .inner_margin(egui::Margin::same(10)),
                 )
                 .show(ui, |ui| {
@@ -195,7 +203,7 @@ impl crate::ui::App for TerminalWindow {
             ui.painter().vline(
                 side_resp.response.rect.right() - 0.5,
                 side_resp.response.rect.y_range(),
-                Stroke::new(1.0, theme::LINE),
+                Stroke::new(1.0, p.line),
             );
         }
 
@@ -304,6 +312,7 @@ impl TerminalWindow {
     }
 
     fn draw_top_bar(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot) {
+        let p = theme::live();
         let ready = matches!(snapshot.phase, Phase::Ready);
         let (cols, rows) = self.last_grid;
         let shells = self.shell_choices(snapshot);
@@ -317,63 +326,68 @@ impl TerminalWindow {
                 ui.spacing_mut().interact_size = vec2(24.0, 28.0);
                 ui.spacing_mut().button_padding = vec2(10.0, 3.0);
 
-                // Compact sidebar toggle pill with crisp vector 3-bar icon.
-                let toggle_fill = if self.sidebar_open {
-                    Color32::from_rgb(31, 43, 60)
-                } else {
-                    Color32::from_rgb(23, 28, 37)
-                };
+                // MD3 tonal sidebar toggle pill with crisp vector 3-bar icon.
                 let toggle_stroke = if self.sidebar_open {
-                    Stroke::new(1.0, Color32::from_rgb(58, 92, 134))
+                    Stroke::new(1.0, p.accent.gamma_multiply(0.5))
                 } else {
-                    Stroke::new(1.0, theme::LINE)
+                    Stroke::new(1.0, p.line)
                 };
                 let (toggle_rect, sidebar_btn) =
-                    ui.allocate_exact_size(vec2(64.0, 28.0), Sense::click());
-                let toggle_bg = if sidebar_btn.hovered() {
-                    Color32::from_rgb(38, 52, 72)
+                    ui.allocate_exact_size(vec2(66.0, 28.0), Sense::click());
+                let toggle_bg = if self.sidebar_open {
+                    if sidebar_btn.hovered() {
+                        p.active
+                    } else {
+                        p.selected
+                    }
+                } else if sidebar_btn.hovered() {
+                    p.hover
                 } else {
-                    toggle_fill
+                    p.surface
                 };
                 let painter = ui.painter();
                 painter.rect(
                     toggle_rect,
-                    5.0,
+                    toggle_rect.height() / 2.0,
                     toggle_bg,
                     toggle_stroke,
                     StrokeKind::Inside,
                 );
                 let icon_color = if self.sidebar_open {
-                    theme::TEXT
+                    p.on_selected
+                } else if sidebar_btn.hovered() {
+                    p.text
                 } else {
-                    theme::MUTED
+                    p.muted
                 };
                 paint_menu_icon(
                     painter,
-                    Pos2::new(toggle_rect.left() + 14.0, toggle_rect.center().y),
+                    Pos2::new(toggle_rect.left() + 15.0, toggle_rect.center().y),
                     icon_color,
                 );
                 painter.text(
-                    Pos2::new(toggle_rect.left() + 26.0, toggle_rect.center().y),
+                    Pos2::new(toggle_rect.left() + 27.0, toggle_rect.center().y),
                     egui::Align2::LEFT_CENTER,
                     "会话",
                     FontId::proportional(12.0),
                     icon_color,
                 );
-                let sidebar_btn = sidebar_btn.on_hover_text(if self.sidebar_open {
-                    "收起会话侧边栏"
-                } else {
-                    "展开会话侧边栏"
-                });
+                let sidebar_btn = sidebar_btn
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .on_hover_text(if self.sidebar_open {
+                        "收起会话侧边栏"
+                    } else {
+                        "展开会话侧边栏"
+                    });
                 if sidebar_btn.clicked() {
                     self.sidebar_open = !self.sidebar_open;
                 }
 
                 // Tab strip + new-tab + shell-picker dropdown (fixed 28px row, zero staircase).
                 let right_reserve = if ready && snapshot.active_tab.is_some() {
-                    330.0
+                    346.0
                 } else {
-                    218.0
+                    230.0
                 };
                 let tabs_width = (ui.available_width() - right_reserve).max(140.0);
                 ui.allocate_ui_with_layout(
@@ -398,29 +412,30 @@ impl TerminalWindow {
                                         );
                                     }
                                     if ready {
-                                        // Crisp vector '+' button.
+                                        // MD3 circular '+' button.
                                         let (plus_rect, plus_resp) = ui
                                             .allocate_exact_size(vec2(28.0, 28.0), Sense::click());
                                         let plus_fill = if plus_resp.hovered() {
-                                            Color32::from_rgb(36, 44, 58)
+                                            p.hover
                                         } else {
-                                            Color32::from_rgb(24, 30, 40)
+                                            p.surface
                                         };
                                         ui.painter().rect(
                                             plus_rect,
-                                            5.0,
+                                            plus_rect.height() / 2.0,
                                             plus_fill,
-                                            Stroke::new(1.0, theme::LINE),
+                                            Stroke::new(1.0, p.line),
                                             StrokeKind::Inside,
                                         );
                                         paint_plus_icon(
                                             ui.painter(),
                                             plus_rect.center(),
                                             4.5,
-                                            theme::TEXT,
+                                            p.text,
                                         );
-                                        let plus_resp =
-                                            plus_resp.on_hover_text("新建默认终端 (Ctrl+Shift+T)");
+                                        let plus_resp = plus_resp
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .on_hover_text("新建默认终端 (Ctrl+Shift+T)");
                                         if plus_resp.clicked() {
                                             let _ = self.handle.send(Command::OpenNew {
                                                 shell: String::new(),
@@ -430,39 +445,44 @@ impl TerminalWindow {
                                             });
                                         }
 
-                                        // Crisp vector chevron dropdown button (zero missing glyph tofu).
+                                        // MD3 rounded chevron dropdown button.
                                         let (pick_rect, picker_resp) = ui
-                                            .allocate_exact_size(vec2(24.0, 28.0), Sense::click());
+                                            .allocate_exact_size(vec2(26.0, 28.0), Sense::click());
                                         let pick_fill = if picker_resp.hovered() {
-                                            Color32::from_rgb(36, 44, 58)
+                                            p.hover
                                         } else {
-                                            Color32::from_rgb(24, 30, 40)
+                                            p.surface
                                         };
                                         ui.painter().rect(
                                             pick_rect,
-                                            5.0,
+                                            pick_rect.height() / 2.0,
                                             pick_fill,
-                                            Stroke::new(1.0, theme::LINE),
+                                            Stroke::new(1.0, p.line),
                                             StrokeKind::Inside,
                                         );
                                         paint_chevron_down(
                                             ui.painter(),
                                             pick_rect.center(),
-                                            theme::MUTED,
+                                            if picker_resp.hovered() {
+                                                p.text
+                                            } else {
+                                                p.muted
+                                            },
                                         );
-                                        let picker_resp =
-                                            picker_resp.on_hover_text("选择 Shell 类型新建终端");
+                                        let picker_resp = picker_resp
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                            .on_hover_text("选择 Shell 类型新建终端");
                                         egui::Popup::from_toggle_button_response(&picker_resp)
                                             .close_behavior(
                                                 egui::PopupCloseBehavior::CloseOnClickOutside,
                                             )
                                             .show(|ui| {
-                                                ui.set_min_width(188.0);
-                                                ui.spacing_mut().item_spacing.y = 4.0;
+                                                ui.set_min_width(196.0);
+                                                ui.spacing_mut().item_spacing.y = 3.0;
                                                 ui.label(
                                                     RichText::new("新建终端配置文件")
                                                         .size(11.5)
-                                                        .color(theme::MUTED),
+                                                        .color(p.muted),
                                                 );
                                                 ui.separator();
                                                 for (idx, opt) in shells.iter().enumerate() {
@@ -471,15 +491,10 @@ impl TerminalWindow {
                                                     } else {
                                                         opt.label.clone()
                                                     };
-                                                    if ui
-                                                        .add(
-                                                            egui::Button::new(
-                                                                RichText::new(title).size(12.5),
-                                                            )
-                                                            .frame(false)
-                                                            .min_size(vec2(178.0, 24.0)),
-                                                        )
-                                                        .clicked()
+                                                    if controls::menu_row(
+                                                        ui, &title, "", None, true, false,
+                                                    )
+                                                    .clicked()
                                                     {
                                                         let _ =
                                                             self.handle.send(Command::OpenNew {
@@ -527,11 +542,13 @@ impl TerminalWindow {
                         Phase::Disconnected(_) => {
                             if ui
                                 .add(
-                                    egui::Button::new(RichText::new("重连").size(12.0))
-                                        .fill(Color32::from_rgb(31, 43, 60))
-                                        .stroke(Stroke::new(1.0, Color32::from_rgb(58, 92, 134)))
-                                        .corner_radius(5.0)
-                                        .min_size(vec2(44.0, 28.0)),
+                                    egui::Button::new(
+                                        RichText::new("重连").size(12.0).color(p.on_selected),
+                                    )
+                                    .fill(p.selected)
+                                    .stroke(Stroke::new(1.0, p.accent.gamma_multiply(0.55)))
+                                    .corner_radius(theme::PILL_RADIUS)
+                                    .min_size(vec2(48.0, 28.0)),
                                 )
                                 .clicked()
                             {
@@ -543,23 +560,27 @@ impl TerminalWindow {
 
                     paint_bar_divider(ui);
 
-                    // Font zoom controls (exact 26x28px matching top bar).
+                    // Font zoom controls (MD3 circular 28px icon buttons).
                     let (zi_rect, zi_resp) =
-                        ui.allocate_exact_size(vec2(26.0, 28.0), Sense::click());
+                        ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
                     let zi_fill = if zi_resp.hovered() {
-                        Color32::from_rgb(36, 44, 58)
+                        p.hover
                     } else {
-                        Color32::from_rgb(24, 30, 40)
+                        p.surface
                     };
                     ui.painter().rect(
                         zi_rect,
-                        5.0,
+                        zi_rect.height() / 2.0,
                         zi_fill,
-                        Stroke::new(1.0, theme::LINE),
+                        Stroke::new(1.0, p.line),
                         StrokeKind::Inside,
                     );
-                    paint_plus_icon(ui.painter(), zi_rect.center(), 4.0, theme::TEXT);
-                    if zi_resp.on_hover_text("增大字号 (Ctrl + +)").clicked() {
+                    paint_plus_icon(ui.painter(), zi_rect.center(), 4.0, p.text);
+                    if zi_resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("增大字号 (Ctrl + +)")
+                        .clicked()
+                    {
                         self.font_size = (self.font_size + 1.0).min(MAX_FONT_SIZE);
                     }
 
@@ -570,43 +591,49 @@ impl TerminalWindow {
                         egui::Align2::CENTER_CENTER,
                         format!("{:.0}", self.font_size),
                         FontId::proportional(12.0),
-                        theme::MUTED,
+                        p.muted,
                     );
                     sz_resp.on_hover_text("当前终端字号 (Ctrl + 0 重置)");
 
                     let (zo_rect, zo_resp) =
-                        ui.allocate_exact_size(vec2(26.0, 28.0), Sense::click());
+                        ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
                     let zo_fill = if zo_resp.hovered() {
-                        Color32::from_rgb(36, 44, 58)
+                        p.hover
                     } else {
-                        Color32::from_rgb(24, 30, 40)
+                        p.surface
                     };
                     ui.painter().rect(
                         zo_rect,
-                        5.0,
+                        zo_rect.height() / 2.0,
                         zo_fill,
-                        Stroke::new(1.0, theme::LINE),
+                        Stroke::new(1.0, p.line),
                         StrokeKind::Inside,
                     );
                     ui.painter().hline(
                         (zo_rect.center().x - 4.0)..=(zo_rect.center().x + 4.0),
                         zo_rect.center().y,
-                        Stroke::new(1.5, theme::TEXT),
+                        Stroke::new(1.5, p.text),
                     );
-                    if zo_resp.on_hover_text("减小字号 (Ctrl + -)").clicked() {
+                    if zo_resp
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("减小字号 (Ctrl + -)")
+                        .clicked()
+                    {
                         self.font_size = (self.font_size - 1.0).max(MIN_FONT_SIZE);
                     }
 
-                    // Active tab quick actions (exact 28px height).
+                    // Active tab quick actions (MD3 pill buttons, 28px height).
                     if ready && let Some(active_id) = snapshot.active_tab {
                         paint_bar_divider(ui);
                         if ui
                             .add(
-                                egui::Button::new(RichText::new("Ctrl+C").size(12.0))
-                                    .fill(Color32::from_rgb(24, 30, 40))
-                                    .stroke(Stroke::new(1.0, theme::LINE))
-                                    .corner_radius(5.0)
-                                    .min_size(vec2(54.0, 28.0)),
+                                egui::Button::new(
+                                    RichText::new("Ctrl+C").size(12.0).color(p.text),
+                                )
+                                .fill(p.surface)
+                                .stroke(Stroke::new(1.0, p.line))
+                                .corner_radius(theme::PILL_RADIUS)
+                                .min_size(vec2(58.0, 28.0)),
                             )
                             .on_hover_text("向当前终端发送中断信号 (SIGINT)")
                             .clicked()
@@ -618,11 +645,11 @@ impl TerminalWindow {
                         }
                         if ui
                             .add(
-                                egui::Button::new(RichText::new("清屏").size(12.0))
-                                    .fill(Color32::from_rgb(24, 30, 40))
-                                    .stroke(Stroke::new(1.0, theme::LINE))
-                                    .corner_radius(5.0)
-                                    .min_size(vec2(44.0, 28.0)),
+                                egui::Button::new(RichText::new("清屏").size(12.0).color(p.text))
+                                    .fill(p.surface)
+                                    .stroke(Stroke::new(1.0, p.line))
+                                    .corner_radius(theme::PILL_RADIUS)
+                                    .min_size(vec2(48.0, 28.0)),
                             )
                             .on_hover_text("清空当前终端显示区域")
                             .clicked()
@@ -644,8 +671,9 @@ impl TerminalWindow {
     }
 
     fn draw_tab_pill(&mut self, ui: &mut egui::Ui, tab: &TabInfo, active: bool) {
+        let p = theme::live();
         let font_id = FontId::proportional(12.5);
-        let text_color = if active { theme::TEXT } else { theme::MUTED };
+        let text_color = if active { p.on_selected } else { p.muted };
         let measured_w = ui
             .painter()
             .layout_no_wrap(tab.name.clone(), font_id.clone(), text_color)
@@ -653,7 +681,7 @@ impl TerminalWindow {
             .x;
         let label_w = measured_w.clamp(38.0, 124.0);
         // Left pad(10) + dot(6) + gap(6) + label + gap(6) + close(18) + right pad(6)
-        let tab_w = (label_w + 52.0).clamp(92.0, 182.0);
+        let tab_w = (label_w + 54.0).clamp(96.0, 184.0);
         let (tab_rect, _) = ui.allocate_exact_size(vec2(tab_w, 28.0), Sense::hover());
 
         let close_rect = Rect::from_center_size(
@@ -665,31 +693,36 @@ impl TerminalWindow {
             Pos2::new(close_rect.left() - 2.0, tab_rect.max.y),
         );
 
-        let body_resp = ui.interact(
-            body_rect,
-            ui.id().with(("term-tab-body", tab.session_id)),
-            Sense::click(),
-        );
-        let close_resp = ui.interact(
-            close_rect,
-            ui.id().with(("term-tab-close", tab.session_id)),
-            Sense::click(),
-        );
+        let body_resp = ui
+            .interact(
+                body_rect,
+                ui.id().with(("term-tab-body", tab.session_id)),
+                Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let close_resp = ui
+            .interact(
+                close_rect,
+                ui.id().with(("term-tab-close", tab.session_id)),
+                Sense::click(),
+            )
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
 
+        let hovered = body_resp.hovered() || close_resp.hovered();
         let fill = if active {
-            rgb(DEFAULT_BG)
-        } else if body_resp.hovered() || close_resp.hovered() {
-            Color32::from_rgb(28, 34, 45)
+            if hovered { p.active } else { p.selected }
+        } else if hovered {
+            p.hover
         } else {
-            Color32::from_rgb(21, 26, 34)
+            p.surface
         };
         let stroke = if active {
-            Stroke::new(1.0, Color32::from_rgb(64, 98, 142))
+            Stroke::new(1.0, p.accent.gamma_multiply(0.55))
         } else {
-            Stroke::new(1.0, theme::LINE)
+            Stroke::new(1.0, p.line)
         };
         let dot_color = if tab.exited.is_some() {
-            theme::MUTED
+            p.muted
         } else if tab.unread {
             theme::AMBER
         } else {
@@ -697,23 +730,22 @@ impl TerminalWindow {
         };
 
         let painter = ui.painter();
-        painter.rect(tab_rect, 5.0, fill, stroke, StrokeKind::Inside);
-        if active {
-            painter.hline(
-                (tab_rect.left() + 5.0)..=(tab_rect.right() - 5.0),
-                tab_rect.top() + 1.0,
-                Stroke::new(2.0, theme::ACCENT),
-            );
-        }
+        painter.rect(
+            tab_rect,
+            tab_rect.height() / 2.0,
+            fill,
+            stroke,
+            StrokeKind::Inside,
+        );
         // Vertically centered crisp vector dot.
         painter.circle_filled(
-            Pos2::new(tab_rect.left() + 12.0, tab_rect.center().y),
+            Pos2::new(tab_rect.left() + 13.0, tab_rect.center().y),
             3.0,
             dot_color,
         );
         // Clipped vertically centered label.
         let text_clip = Rect::from_min_max(
-            Pos2::new(tab_rect.left() + 20.0, tab_rect.top()),
+            Pos2::new(tab_rect.left() + 21.0, tab_rect.top()),
             Pos2::new(close_rect.left() - 3.0, tab_rect.bottom()),
         );
         ui.painter_at(text_clip).text(
@@ -724,22 +756,20 @@ impl TerminalWindow {
             text_color,
         );
 
-        // Vector 'x' close button with hover background.
+        // Circular vector 'x' close button with hover background.
         if close_resp.hovered() {
-            painter.rect_filled(
-                close_rect,
-                3.0,
-                Color32::from_rgba_unmultiplied(255, 255, 255, 22),
-            );
+            painter.circle_filled(close_rect.center(), close_rect.height() / 2.0, p.hover);
         }
         paint_cross_icon(
             painter,
             close_rect.center(),
             3.5,
             if close_resp.hovered() {
-                theme::TEXT
+                p.text
+            } else if active {
+                p.on_selected.gamma_multiply(0.85)
             } else {
-                theme::MUTED
+                p.muted
             },
         );
 
@@ -800,28 +830,29 @@ impl TerminalWindow {
     }
 
     fn draw_sidebar(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot) {
+        let p = theme::live();
         let ready = matches!(snapshot.phase, Phase::Ready);
         let (cols, rows) = self.last_grid;
         let shells = self.shell_choices(snapshot);
         ui.spacing_mut().interact_size = vec2(24.0, 24.0);
         ui.spacing_mut().button_padding = vec2(8.0, 3.0);
 
-        // Header row (vertically centered title + compact 24px Refresh button).
+        // Header row (vertically centered title + compact MD3 pill Refresh button).
         ui.allocate_ui_with_layout(
             vec2(ui.available_width(), 26.0),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
-                ui.label(RichText::new("远端会话").strong().size(13.5));
+                ui.label(RichText::new("远端会话").color(p.text).strong().size(13.5));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().button_padding = vec2(8.0, 2.0);
                     if ui
                         .add_enabled(
                             ready,
-                            egui::Button::new(RichText::new("刷新").size(11.5))
-                                .fill(Color32::from_rgb(26, 32, 42))
-                                .stroke(Stroke::new(1.0, theme::LINE))
-                                .corner_radius(4.0)
-                                .min_size(vec2(42.0, 24.0)),
+                            egui::Button::new(RichText::new("刷新").size(11.5).color(p.text))
+                                .fill(p.surface)
+                                .stroke(Stroke::new(1.0, p.line))
+                                .corner_radius(theme::PILL_RADIUS)
+                                .min_size(vec2(46.0, 24.0)),
                         )
                         .clicked()
                     {
@@ -843,11 +874,13 @@ impl TerminalWindow {
                         let short = short_shell_button_label(opt);
                         if ui
                             .add(
-                                egui::Button::new(RichText::new(format!("+ {short}")).size(12.0))
-                                    .fill(Color32::from_rgb(26, 33, 44))
-                                    .stroke(Stroke::new(1.0, theme::LINE))
-                                    .corner_radius(5.0)
-                                    .min_size(vec2(half, 28.0)),
+                                egui::Button::new(
+                                    RichText::new(format!("+ {short}")).size(12.0).color(p.text),
+                                )
+                                .fill(p.surface)
+                                .stroke(Stroke::new(1.0, p.line))
+                                .corner_radius(theme::PILL_RADIUS)
+                                .min_size(vec2(half, 28.0)),
                             )
                             .on_hover_text(format!("新建 {}", opt.label))
                             .clicked()
@@ -871,11 +904,12 @@ impl TerminalWindow {
                         .add(
                             egui::Button::new(
                                 RichText::new(format!("+ {}", short_shell_button_label(def)))
-                                    .size(12.0),
+                                    .size(12.0)
+                                    .color(p.on_selected),
                             )
-                            .fill(Color32::from_rgb(28, 38, 52))
-                            .stroke(Stroke::new(1.0, Color32::from_rgb(56, 86, 126)))
-                            .corner_radius(5.0)
+                            .fill(p.selected)
+                            .stroke(Stroke::new(1.0, p.accent.gamma_multiply(0.55)))
+                            .corner_radius(theme::PILL_RADIUS)
                             .min_size(vec2(main_w, 28.0)),
                         )
                         .on_hover_text(format!("新建默认 {}", def.label))
@@ -891,31 +925,28 @@ impl TerminalWindow {
                     let (more_rect, more_btn) =
                         ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
                     let more_fill = if more_btn.hovered() {
-                        Color32::from_rgb(36, 44, 58)
+                        p.hover
                     } else {
-                        Color32::from_rgb(26, 33, 44)
+                        p.surface
                     };
                     ui.painter().rect(
                         more_rect,
-                        5.0,
+                        more_rect.height() / 2.0,
                         more_fill,
-                        Stroke::new(1.0, theme::LINE),
+                        Stroke::new(1.0, p.line),
                         StrokeKind::Inside,
                     );
-                    paint_chevron_down(ui.painter(), more_rect.center(), theme::TEXT);
-                    let more_btn = more_btn.on_hover_text("选择其他已检测 Shell");
+                    paint_chevron_down(ui.painter(), more_rect.center(), p.text);
+                    let more_btn = more_btn
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("选择其他已检测 Shell");
                     egui::Popup::from_toggle_button_response(&more_btn)
                         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                         .show(|ui| {
-                            ui.set_min_width(185.0);
+                            ui.set_min_width(192.0);
                             ui.spacing_mut().item_spacing.y = 3.0;
                             for opt in &shells {
-                                if ui
-                                    .add(
-                                        egui::Button::new(RichText::new(&opt.label).size(12.5))
-                                            .frame(false)
-                                            .min_size(vec2(175.0, 24.0)),
-                                    )
+                                if controls::menu_row(ui, &opt.label, "", None, true, false)
                                     .clicked()
                                 {
                                     let _ = self.handle.send(Command::OpenNew {
@@ -932,11 +963,13 @@ impl TerminalWindow {
             } else if let Some(opt) = shells.first() {
                 if ui
                     .add(
-                        egui::Button::new(RichText::new("+ 新建会话").size(12.0))
-                            .fill(Color32::from_rgb(26, 33, 44))
-                            .stroke(Stroke::new(1.0, theme::LINE))
-                            .corner_radius(5.0)
-                            .min_size(vec2(full_w, 26.0)),
+                        egui::Button::new(
+                            RichText::new("+ 新建会话").size(12.0).color(p.on_selected),
+                        )
+                        .fill(p.selected)
+                        .stroke(Stroke::new(1.0, p.accent.gamma_multiply(0.55)))
+                        .corner_radius(theme::PILL_RADIUS)
+                        .min_size(vec2(full_w, 28.0)),
                     )
                     .clicked()
                 {
@@ -970,7 +1003,7 @@ impl TerminalWindow {
                             "连接就绪后将显示远端会话"
                         })
                         .small()
-                        .color(theme::MUTED),
+                        .color(p.muted),
                     );
                     return;
                 }
@@ -993,15 +1026,11 @@ impl TerminalWindow {
                             && !is_redundant_shell_path_title(t)
                     });
 
-                    let row_fill = if is_active {
-                        Color32::from_rgb(29, 43, 62)
-                    } else {
-                        Color32::from_rgb(23, 28, 37)
-                    };
+                    let row_fill = if is_active { p.selected } else { p.surface };
                     let row_stroke = if is_active {
-                        Stroke::new(1.0, theme::ACCENT)
+                        Stroke::new(1.0, p.accent.gamma_multiply(0.65))
                     } else {
-                        Stroke::new(1.0, theme::LINE)
+                        Stroke::new(1.0, p.line)
                     };
 
                     // IMPORTANT: No outer `.interact(Sense::click())` overlay so action buttons
@@ -1009,13 +1038,13 @@ impl TerminalWindow {
                     egui::Frame::new()
                         .fill(row_fill)
                         .stroke(row_stroke)
-                        .corner_radius(6.0)
-                        .inner_margin(egui::Margin::symmetric(9, 7))
+                        .corner_radius(theme::CONTROL_RADIUS)
+                        .inner_margin(egui::Margin::symmetric(10, 8))
                         .show(ui, |ui| {
                             let inner_w = ui.available_width();
 
                             // Row 1: vertically centered status dot + title (left) + Rename & Kill buttons (right).
-                            let actions_w = if running { 82.0 } else { 40.0 };
+                            let actions_w = if running { 86.0 } else { 42.0 };
                             let name_w = (inner_w - actions_w - 6.0).max(56.0);
                             ui.allocate_ui_with_layout(
                                 vec2(inner_w, 24.0),
@@ -1035,7 +1064,7 @@ impl TerminalWindow {
                                             ui.painter().circle_filled(
                                                 dot_rect.center(),
                                                 3.2,
-                                                if running { theme::GREEN } else { theme::MUTED },
+                                                if running { theme::GREEN } else { p.muted },
                                             );
                                             let title_btn = ui
                                                 .add(
@@ -1043,10 +1072,12 @@ impl TerminalWindow {
                                                         RichText::new(&session.name)
                                                             .size(13.0)
                                                             .strong()
-                                                            .color(if running {
-                                                                theme::TEXT
+                                                            .color(if is_active {
+                                                                p.on_selected
+                                                            } else if running {
+                                                                p.text
                                                             } else {
-                                                                theme::MUTED
+                                                                p.muted
                                                             }),
                                                     )
                                                     .truncate()
@@ -1078,28 +1109,25 @@ impl TerminalWindow {
                                         },
                                     );
 
-                                    // Independent right-aligned compact action buttons (22px height, flush right).
+                                    // Independent right-aligned compact MD3 pill action buttons.
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
                                             ui.spacing_mut().item_spacing.x = 4.0;
                                             ui.spacing_mut().interact_size = vec2(22.0, 22.0);
-                                            ui.spacing_mut().button_padding = vec2(7.0, 2.0);
+                                            ui.spacing_mut().button_padding = vec2(8.0, 2.0);
                                             let kill_btn = ui
                                                 .add_enabled(
                                                     ready,
                                                     egui::Button::new(
                                                         RichText::new("终止")
                                                             .size(11.0)
-                                                            .color(theme::RED),
+                                                            .color(p.on_danger),
                                                     )
-                                                    .fill(Color32::from_rgb(48, 25, 30))
-                                                    .stroke(Stroke::new(
-                                                        1.0,
-                                                        Color32::from_rgb(94, 42, 49),
-                                                    ))
-                                                    .corner_radius(4.0)
-                                                    .min_size(vec2(38.0, 22.0)),
+                                                    .fill(p.danger_fill)
+                                                    .stroke(Stroke::NONE)
+                                                    .corner_radius(theme::PILL_RADIUS)
+                                                    .min_size(vec2(40.0, 22.0)),
                                                 )
                                                 .on_hover_text("终止远端进程并移除会话");
                                             if kill_btn.clicked() {
@@ -1115,12 +1143,12 @@ impl TerminalWindow {
                                                         egui::Button::new(
                                                             RichText::new("改名")
                                                                 .size(11.0)
-                                                                .color(theme::TEXT),
+                                                                .color(p.text),
                                                         )
-                                                        .fill(Color32::from_rgb(31, 38, 49))
-                                                        .stroke(Stroke::new(1.0, theme::LINE))
-                                                        .corner_radius(4.0)
-                                                        .min_size(vec2(38.0, 22.0)),
+                                                        .fill(p.surface_high)
+                                                        .stroke(Stroke::new(1.0, p.line))
+                                                        .corner_radius(theme::PILL_RADIUS)
+                                                        .min_size(vec2(40.0, 22.0)),
                                                     )
                                                     .on_hover_text("重命名会话");
                                                 if rename_btn.clicked() {
@@ -1149,11 +1177,16 @@ impl TerminalWindow {
                             } else {
                                 "已退出"
                             };
+                            let meta_color = if is_active {
+                                p.on_selected.gamma_multiply(0.82)
+                            } else {
+                                p.muted
+                            };
                             let meta_resp = ui.add(
                                 egui::Label::new(
                                     RichText::new(format!("{shell_text} · {state_label}"))
                                         .size(11.0)
-                                        .color(theme::MUTED),
+                                        .color(meta_color),
                                 )
                                 .truncate()
                                 .sense(Sense::click()),
@@ -1171,7 +1204,7 @@ impl TerminalWindow {
                                     egui::Label::new(
                                         RichText::new(title)
                                             .size(10.5)
-                                            .color(theme::MUTED.gamma_multiply(0.8)),
+                                            .color(meta_color.gamma_multiply(0.85)),
                                     )
                                     .truncate(),
                                 );
@@ -1194,7 +1227,7 @@ impl TerminalWindow {
                                 snapshot.sessions.len()
                             ))
                             .size(11.0)
-                            .color(theme::MUTED),
+                            .color(p.muted),
                         )
                         .truncate(),
                     );
@@ -1205,6 +1238,7 @@ impl TerminalWindow {
     }
 
     fn draw_center(&mut self, ui: &mut egui::Ui, snapshot: &Snapshot) {
+        let p = theme::live();
         // Measure real canvas grid on every frame (including Connecting / CheckingEnv)
         // so initial auto-Open gets the exact window dimensions instead of hardcoded 120x40.
         let avail_rect = ui.available_rect_before_wrap();
@@ -1217,7 +1251,7 @@ impl TerminalWindow {
                 ui.centered_and_justified(|ui| {
                     ui.vertical_centered(|ui| {
                         ui.add_space(120.0);
-                        ui.spinner();
+                        ui.add(egui::Spinner::new().size(28.0).color(p.accent));
                         ui.add_space(12.0);
                         ui.label(
                             RichText::new(if matches!(snapshot.phase, Phase::Connecting) {
@@ -1225,7 +1259,8 @@ impl TerminalWindow {
                             } else {
                                 "正在检查被控端终端环境…".into()
                             })
-                            .size(15.0),
+                            .size(15.0)
+                            .color(Color32::from_rgb(226, 226, 233)),
                         );
                     });
                 });
@@ -1235,9 +1270,16 @@ impl TerminalWindow {
                 ui.centered_and_justified(|ui| {
                     ui.vertical_centered(|ui| {
                         ui.add_space(120.0);
-                        ui.label(RichText::new("远程终端未连接").size(17.0).strong());
+                        ui.label(
+                            RichText::new("远程终端未连接")
+                                .size(17.0)
+                                .color(Color32::from_rgb(226, 226, 233))
+                                .strong(),
+                        );
                         ui.add_space(8.0);
-                        ui.label(RichText::new(reason).color(theme::MUTED));
+                        ui.label(
+                            RichText::new(reason).color(Color32::from_rgb(176, 182, 194)),
+                        );
                         ui.add_space(16.0);
                         if ui.add(controls::primary("重新连接")).clicked() {
                             let _ = self.handle.send(Command::Retry);
@@ -1250,7 +1292,7 @@ impl TerminalWindow {
                 ui.centered_and_justified(|ui| {
                     ui.label(
                         RichText::new("被控端处于锁屏状态，请先验证登录密码以继续…")
-                            .color(theme::MUTED),
+                            .color(Color32::from_rgb(176, 182, 194)),
                     );
                 });
                 return;
@@ -1263,11 +1305,16 @@ impl TerminalWindow {
             ui.centered_and_justified(|ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(120.0);
-                    ui.label(RichText::new("未打开终端标签页").size(16.0).strong());
+                    ui.label(
+                        RichText::new("未打开终端标签页")
+                            .size(16.0)
+                            .color(Color32::from_rgb(226, 226, 233))
+                            .strong(),
+                    );
                     ui.add_space(8.0);
                     ui.label(
                         RichText::new("可在左侧选择已有后台会话，或新建一个远程终端")
-                            .color(theme::MUTED),
+                            .color(Color32::from_rgb(176, 182, 194)),
                     );
                     ui.add_space(14.0);
                     if ui.add(controls::primary("新建终端")).clicked() {
@@ -1799,20 +1846,24 @@ impl TerminalWindow {
             scrollbar_active,
         );
 
-        // Scrollback indicator + Jump-to-bottom button.
+        // Scrollback indicator + Jump-to-bottom MD3 tonal pill.
+        let p = theme::live();
         if frame.display_offset > 0 {
             let pill_rect = Rect::from_min_size(
-                Pos2::new(canvas.right() - 130.0, canvas.bottom() - 32.0),
-                vec2(122.0, 26.0),
+                Pos2::new(canvas.right() - 134.0, canvas.bottom() - 34.0),
+                vec2(126.0, 28.0),
             );
             let mut pill_ui = ui.new_child(egui::UiBuilder::new().max_rect(pill_rect));
             if pill_ui
                 .add(
                     egui::Button::new(
-                        RichText::new(format!("回到底部 ({})", frame.display_offset)).small(),
+                        RichText::new(format!("回到底部 ({})", frame.display_offset))
+                            .small()
+                            .color(p.on_selected),
                     )
-                    .fill(theme::SURFACE)
-                    .stroke(Stroke::new(1.0, theme::ACCENT)),
+                    .fill(p.selected)
+                    .stroke(Stroke::new(1.0, p.accent.gamma_multiply(0.65)))
+                    .corner_radius(theme::PILL_RADIUS),
                 )
                 .clicked()
             {
@@ -1830,32 +1881,36 @@ impl TerminalWindow {
                 Rect::from_min_max(Pos2::new(outer_rect.min.x, full_rect.max.y), outer_rect.max);
             let mut bar_ui = ui.new_child(egui::UiBuilder::new().max_rect(bar_rect));
             egui::Frame::new()
-                .fill(Color32::from_rgb(24, 29, 38))
-                .stroke(Stroke::new(1.0, theme::LINE))
+                .fill(p.sidebar)
+                .stroke(Stroke::new(1.0, p.line))
                 .inner_margin(egui::Margin::symmetric(12, 4))
                 .show(&mut bar_ui, |ui| {
                     ui.horizontal_centered(|ui| {
                         ui.label(
                             RichText::new(format!("远端 Shell 已退出（退出码 {code}）"))
                                 .size(12.5)
-                                .color(theme::MUTED),
+                                .color(p.muted),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
                             if ui
                                 .add(
-                                    egui::Button::new(
-                                        RichText::new("终止并移除").size(12.0).color(theme::RED),
-                                    )
-                                    .fill(Color32::from_rgb(48, 25, 30))
-                                    .stroke(Stroke::new(1.0, Color32::from_rgb(94, 42, 49)))
-                                    .corner_radius(4.0),
+                                    controls::danger("终止并移除")
+                                        .min_size(vec2(82.0, 26.0))
+                                        .text_size(12.0),
                                 )
                                 .clicked()
                             {
                                 let _ = self.handle.send(Command::KillSession(tab.session_id));
                             }
-                            if ui.add(controls::primary("重新启动")).clicked() {
+                            if ui
+                                .add(
+                                    controls::primary("重新启动")
+                                        .min_size(vec2(76.0, 26.0))
+                                        .text_size(12.0),
+                                )
+                                .clicked()
+                            {
                                 let _ = self.handle.send(Command::RestartTab {
                                     session_id: tab.session_id,
                                     cols,
@@ -2204,20 +2259,21 @@ impl TerminalWindow {
             }
         }
 
+        let live = theme::live();
         // Pass 4: inline IME preedit overlay at cursor position.
         if focused && !self.ime_preedit.is_empty() {
             let cx = canvas.left() + (frame.cursor.col as f32) * cell_w;
             let cy = canvas.top() + (frame.cursor.line as f32) * cell_h;
             let galley =
-                painter.layout_no_wrap(self.ime_preedit.clone(), font_id.clone(), Color32::WHITE);
+                painter.layout_no_wrap(self.ime_preedit.clone(), font_id.clone(), live.on_selected);
             let pre_rect =
                 Rect::from_min_size(Pos2::new(cx, cy), Vec2::new(galley.size().x + 4.0, cell_h));
-            painter.rect_filled(pre_rect, 2.0, theme::SELECTED);
-            painter.galley(Pos2::new(cx + 2.0, cy + 1.0), galley, Color32::WHITE);
+            painter.rect_filled(pre_rect, 2.0, live.selected);
+            painter.galley(Pos2::new(cx + 2.0, cy + 1.0), galley, live.on_selected);
             painter.hline(
                 pre_rect.left()..=pre_rect.right(),
                 pre_rect.bottom() - 1.0,
-                Stroke::new(1.0, theme::ACCENT),
+                Stroke::new(1.0, live.accent),
             );
         }
 
@@ -2244,17 +2300,18 @@ impl TerminalWindow {
             let thumb_x = scrollbar_rect.right() - thumb_w - 3.0;
             let bar_rect = Rect::from_min_size(Pos2::new(thumb_x, top), Vec2::new(thumb_w, bar_h));
             let thumb_color = if scrollbar_active {
-                theme::ACCENT
+                live.accent
             } else if scrollbar_hovered {
-                theme::MUTED.gamma_multiply(0.85)
+                live.muted.gamma_multiply(0.85)
             } else {
-                theme::MUTED.gamma_multiply(0.48)
+                live.muted.gamma_multiply(0.48)
             };
             bar_painter.rect_filled(bar_rect, thumb_w * 0.5, thumb_color);
         }
     }
 
     fn draw_unlock_modal(&mut self, ctx: &egui::Context, error: Option<&str>, pending: bool) {
+        let p = theme::live();
         if self.was_unlock_pending && !pending {
             self.password_focus = true;
         }
@@ -2265,21 +2322,23 @@ impl TerminalWindow {
             .frame(controls::dialog_frame())
             .show(ctx, |ui| {
                 ui.set_width(380.0);
-                ui.label(
-                    RichText::new("验证被控端系统密码")
-                        .size(theme::DIALOG_HEADING)
-                        .strong(),
-                );
-                ui.add_space(6.0);
+                if controls::dialog_header(
+                    ui,
+                    "验证被控端系统密码",
+                    controls::DialogIcon::Info,
+                    true,
+                ) {
+                    close_win = true;
+                }
                 ui.label(
                     RichText::new("被控端当前处于锁屏状态。验证系统登录密码仅用于授权本次远程终端会话，不会解锁被控端物理屏幕，也不会保存密码。")
-                        .color(theme::MUTED)
+                        .color(p.muted)
                         .size(13.0),
                 );
                 ui.add_space(12.0);
                 let input = ui.add_enabled(
                     !pending,
-                    egui::TextEdit::singleline(&mut self.password)
+                    controls::singleline(&mut self.password, theme::CONTROL_HEIGHT)
                         .password(true)
                         .hint_text("输入 Windows 登录密码")
                         .desired_width(f32::INFINITY),
@@ -2298,21 +2357,21 @@ impl TerminalWindow {
                     ui.add_space(6.0);
                     ui.label(RichText::new(err).color(theme::RED).small());
                 }
-                ui.add_space(16.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add_enabled(
-                            !pending && !self.password.is_empty(),
-                            controls::primary(if pending { "验证中…" } else { "验证并进入" }),
-                        )
-                        .clicked()
-                    {
-                        submit = true;
-                    }
-                    if ui.add(controls::secondary("关闭")).clicked() {
-                        close_win = true;
-                    }
-                });
+                let can_submit = !pending && !self.password.is_empty();
+                let (accept, dismiss) = controls::dialog_actions(
+                    ui,
+                    Some(
+                        controls::DialogAction::new(if pending {
+                            "验证中…"
+                        } else {
+                            "验证并进入"
+                        })
+                        .enabled(can_submit),
+                    ),
+                    Some("关闭"),
+                );
+                submit |= accept;
+                close_win |= dismiss;
             });
 
         if submit && !self.password.is_empty() {
@@ -2329,22 +2388,28 @@ impl TerminalWindow {
         let Some(dialog) = self.rename_target.as_mut() else {
             return;
         };
+        let p = theme::live();
         let mut save = false;
         let mut cancel = false;
-        egui::Modal::new(egui::Id::new("terminal-rename-modal"))
+        let response = egui::Modal::new(egui::Id::new("terminal-rename-modal"))
             .frame(controls::dialog_frame())
             .show(ctx, |ui| {
-                ui.set_width(340.0);
+                ui.set_width(360.0);
+                if controls::dialog_header(ui, "重命名终端会话", controls::DialogIcon::Edit, true)
+                {
+                    cancel = true;
+                }
                 ui.label(
-                    RichText::new("重命名终端会话")
-                        .size(theme::DIALOG_HEADING)
-                        .strong(),
+                    RichText::new("会话名称")
+                        .size(theme::COMPACT_TEXT)
+                        .color(p.muted),
                 );
-                ui.add_space(10.0);
-                let resp = ui.add(
-                    egui::TextEdit::singleline(&mut dialog.name)
+                ui.add_space(4.0);
+                let resp = ui.add_sized(
+                    [ui.available_width(), theme::CONTROL_HEIGHT],
+                    controls::singleline(&mut dialog.name, theme::CONTROL_HEIGHT)
                         .char_limit(64)
-                        .desired_width(f32::INFINITY),
+                        .hint_text("输入新的会话名称"),
                 );
                 if dialog.focus {
                     resp.request_focus();
@@ -2356,19 +2421,22 @@ impl TerminalWindow {
                 if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                     cancel = true;
                 }
-                ui.add_space(14.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .add_enabled(!dialog.name.trim().is_empty(), controls::primary("保存"))
-                        .clicked()
-                    {
-                        save = true;
-                    }
-                    if ui.add(controls::secondary("取消")).clicked() {
-                        cancel = true;
-                    }
-                });
+                let valid = !dialog.name.trim().is_empty();
+                let (accept, dismiss) = controls::dialog_actions(
+                    ui,
+                    Some(
+                        controls::DialogAction::new("保存")
+                            .enabled(valid)
+                            .disabled_hint((!valid).then_some("请输入名称")),
+                    ),
+                    Some("取消"),
+                );
+                save |= accept;
+                cancel |= dismiss;
             });
+        if response.should_close() {
+            cancel = true;
+        }
 
         if save {
             if let Some(d) = self.rename_target.take() {
@@ -2452,26 +2520,34 @@ fn paint_bar_divider(ui: &mut egui::Ui) {
     ui.painter().vline(
         rect.center().x,
         (rect.top() + 1.0)..=(rect.bottom() - 1.0),
-        Stroke::new(1.0, theme::LINE),
+        Stroke::new(1.0, theme::live().line),
     );
 }
 
 fn draw_status_badge(ui: &mut egui::Ui, dot: Color32, text: &str) -> egui::Response {
+    let p = theme::live();
     let font_id = FontId::proportional(11.5);
     let text_w = ui
         .painter()
-        .layout_no_wrap(text.to_owned(), font_id.clone(), dot)
+        .layout_no_wrap(text.to_owned(), font_id.clone(), p.text)
         .size()
         .x;
-    let (rect, resp) = ui.allocate_exact_size(vec2(text_w + 14.0, 24.0), Sense::hover());
+    let (rect, resp) = ui.allocate_exact_size(vec2(text_w + 24.0, 26.0), Sense::hover());
     let painter = ui.painter();
-    painter.circle_filled(Pos2::new(rect.left() + 4.0, rect.center().y), 3.2, dot);
+    painter.rect(
+        rect,
+        rect.height() / 2.0,
+        p.surface,
+        Stroke::new(1.0, p.line),
+        StrokeKind::Inside,
+    );
+    painter.circle_filled(Pos2::new(rect.left() + 10.0, rect.center().y), 3.2, dot);
     painter.text(
-        Pos2::new(rect.left() + 12.0, rect.center().y),
+        Pos2::new(rect.left() + 18.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
         text,
         font_id,
-        dot,
+        p.text,
     );
     resp
 }

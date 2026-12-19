@@ -3,7 +3,7 @@ use super::*;
 use egui::{Align2, FontId, Rect, Sense, pos2};
 
 pub(crate) fn metric_pair(ui: &mut egui::Ui, label: &str, value: impl Into<String>) {
-    metric_pair_colored(ui, label, value, TEXT);
+    metric_pair_colored(ui, label, value, theme::live().text);
 }
 
 pub(crate) fn metric_pair_colored(
@@ -12,6 +12,7 @@ pub(crate) fn metric_pair_colored(
     value: impl Into<String>,
     color: Color32,
 ) {
+    let p = theme::live();
     let value = value.into();
     ui.horizontal_top(|ui| {
         ui.allocate_ui_with_layout(
@@ -19,7 +20,7 @@ pub(crate) fn metric_pair_colored(
             egui::Layout::top_down(egui::Align::Min),
             |ui| {
                 ui.set_min_width(116.0);
-                ui.label(RichText::new(label).size(theme::SMALL).color(MUTED));
+                ui.label(RichText::new(label).size(theme::SMALL).color(p.muted));
             },
         );
         ui.add(egui::Label::new(RichText::new(&value).size(theme::SMALL).color(color)).wrap());
@@ -46,6 +47,7 @@ fn columns(rect: Rect) -> ([f32; 3], Rect) {
 }
 
 pub(crate) fn performance_header(ui: &mut egui::Ui) {
+    let p = theme::live();
     let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::hover());
     let (columns, plot) = columns(rect);
     let font = FontId::proportional(theme::TINY);
@@ -54,7 +56,7 @@ pub(crate) fn performance_header(ui: &mut egui::Ui) {
         Align2::LEFT_CENTER,
         "指标",
         font.clone(),
-        MUTED,
+        p.muted,
     );
     for (x, label) in columns.into_iter().zip(["当前", "均值", "峰值"]) {
         ui.painter().text(
@@ -62,7 +64,7 @@ pub(crate) fn performance_header(ui: &mut egui::Ui) {
             Align2::RIGHT_CENTER,
             label,
             font.clone(),
-            MUTED,
+            p.muted,
         );
     }
     ui.painter().text(
@@ -70,11 +72,11 @@ pub(crate) fn performance_header(ui: &mut egui::Ui) {
         Align2::RIGHT_CENTER,
         "30 秒趋势",
         font,
-        MUTED,
+        p.muted,
     );
     ui.painter().line_segment(
         [rect.left_bottom(), rect.right_bottom()],
-        Stroke::new(1.0, LINE),
+        Stroke::new(1.0, p.line),
     );
     response.on_hover_text("均值与峰值来自近 30 秒的可见采样，不是逐帧统计。每行趋势独立刻度，下沿为 0；悬停可查看读数与刻度。");
 }
@@ -91,6 +93,7 @@ pub(crate) struct PerformanceTrace<'a> {
 }
 
 pub(crate) fn performance_trace(ui: &mut egui::Ui, now: f64, trace: PerformanceTrace<'_>) {
+    let p = theme::live();
     let (rect, response) = ui.allocate_exact_size(
         vec2(ui.available_width(), theme::PERFORMANCE_ROW_HEIGHT),
         Sense::hover(),
@@ -98,21 +101,21 @@ pub(crate) fn performance_trace(ui: &mut egui::Ui, now: f64, trace: PerformanceT
     let (columns, plot) = columns(rect);
     let painter = ui.painter_at(rect);
     if response.hovered() {
-        painter.rect_filled(rect, theme::CONTROL_RADIUS, theme::SURFACE);
+        painter.rect_filled(rect, theme::CONTROL_RADIUS, p.hover);
     }
     painter.text(
         rect.left_top() + vec2(0.0, 8.0),
         Align2::LEFT_TOP,
         trace.label,
         FontId::proportional(theme::SMALL),
-        TEXT,
+        p.text,
     );
     painter.text(
         rect.left_bottom() - vec2(0.0, 6.0),
         Align2::LEFT_BOTTOM,
         trace.unit,
         FontId::monospace(theme::MICRO),
-        MUTED,
+        p.muted,
     );
     let valid = |v: f64| v.is_finite() && v >= 0.0;
     let values: Vec<_> = trace
@@ -140,24 +143,24 @@ pub(crate) fn performance_trace(ui: &mut egui::Ui, now: f64, trace: PerformanceT
             if index == 0 {
                 trace.current_color
             } else {
-                MUTED
+                p.muted
             },
         );
     }
     let maximum = peak.unwrap_or_default().max(trace.minimum_scale).max(0.001);
     let exponent = 10.0f64.powf(maximum.log10().floor());
     let top = (maximum / exponent).ceil() * exponent;
-    painter.rect_filled(plot, 2.0, theme::SIDEBAR);
+    painter.rect_filled(plot, 4.0, p.surface);
     for fraction in [0.0, 0.5, 1.0] {
         let x = plot.left() + plot.width() * fraction;
         painter.line_segment(
             [pos2(x, plot.top()), pos2(x, plot.bottom())],
-            Stroke::new(0.5, LINE),
+            Stroke::new(0.5, p.line),
         );
     }
     painter.line_segment(
         [plot.left_bottom(), plot.right_bottom()],
-        Stroke::new(0.5, LINE),
+        Stroke::new(0.5, p.line),
     );
     let mut previous = None;
     for &(at, value) in trace.points {
@@ -174,17 +177,17 @@ pub(crate) fn performance_trace(ui: &mut egui::Ui, now: f64, trace: PerformanceT
             plot.bottom() - (value / top).clamp(0.0, 1.0) as f32 * plot.height(),
         );
         if let Some((_, last)) = previous.filter(|(time, _)| at - time <= 1.0) {
-            painter.line_segment([last, point], Stroke::new(1.25, theme::ACCENT));
+            painter.line_segment([last, point], Stroke::new(1.35, p.accent));
         } else {
-            painter.circle_filled(point, 1.25, theme::ACCENT);
+            painter.circle_filled(point, 1.35, p.accent);
         }
         previous = Some((at, point));
     }
-    let hovered = response.hover_pos().filter(|p| plot.contains(*p));
+    let hovered = response.hover_pos().filter(|pt| plot.contains(*pt));
     if let Some(pos) = hovered {
         painter.line_segment(
             [pos2(pos.x, plot.top()), pos2(pos.x, plot.bottom())],
-            Stroke::new(1.0, TEXT),
+            Stroke::new(1.0, p.text),
         );
     }
     response.on_hover_ui(|ui| {

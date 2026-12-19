@@ -118,9 +118,13 @@ pub const ON_DANGER: Color32 = Color32::from_rgb(255, 218, 214);
 pub const CONTROLLED_TITLE_BG: Color32 = Color32::from_rgb(94, 27, 36);
 pub const CONTROLLED_TITLE_LINE: Color32 = Color32::from_rgb(147, 45, 59);
 pub const CONTROLLED_TITLE_TEXT: Color32 = Color32::from_rgb(255, 218, 214);
+#[allow(dead_code)]
 pub const ACCENT_HOVER: Color32 = Color32::from_rgb(95, 152, 242);
+#[allow(dead_code)]
 pub const ACCENT_ACTIVE: Color32 = Color32::from_rgb(61, 118, 212);
+#[allow(dead_code)]
 pub const DANGER_HOVER: Color32 = Color32::from_rgb(184, 67, 79);
+#[allow(dead_code)]
 pub const DANGER_ACTIVE: Color32 = Color32::from_rgb(138, 46, 56);
 pub const CONTROLLED_TITLE_BRAND_MAX: f32 = 210.0;
 pub const CONTROLLED_TITLE_GAP: f32 = 12.0;

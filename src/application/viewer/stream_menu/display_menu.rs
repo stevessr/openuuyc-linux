@@ -347,7 +347,11 @@ impl DisplayMenu {
         let name = screen.label(&snapshot.screens);
         ui.horizontal(|ui| {
             ui.add_space(10.0);
-            ui.label(RichText::new(name).size(theme::SMALL).color(MUTED));
+            ui.label(
+                RichText::new(name)
+                    .size(theme::SMALL)
+                    .color(theme::live().muted),
+            );
         });
         ui.add_space(theme::MENU_GROUP_GAP);
         let has_resolutions = !info.modes.is_empty()
@@ -585,7 +589,7 @@ fn resolution_options(
                     ui.label(
                         RichText::new(format!("{}:{}", ratio.0, ratio.1))
                             .size(theme::SMALL)
-                            .color(MUTED),
+                            .color(theme::live().muted),
                     );
                 });
                 for mode in modes {

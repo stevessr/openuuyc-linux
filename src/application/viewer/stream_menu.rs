@@ -13,8 +13,6 @@ use crate::features::stream_control::{
 use crate::media::FrameRateChoice;
 use crate::ui::controls::{menu_row, menu_row_highlighted};
 use crate::ui::theme;
-#[allow(unused_imports)]
-use crate::ui::theme::MUTED;
 
 mod display_menu;
 pub(super) mod topology_menu;

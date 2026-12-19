@@ -28,11 +28,12 @@ pub(super) fn show_simulated_devices_section(
     ui: &mut egui::Ui,
     info: &SimulatedDevicesMenu,
 ) -> Option<SimulatedDeviceAction> {
+    let p = crate::ui::theme::live();
     let mut action = None;
     ui.label(
         egui::RichText::new("当前主机 · 模拟设备分离")
             .size(crate::ui::theme::TINY)
-            .color(crate::ui::theme::MUTED),
+            .color(p.muted),
     );
     ui.add_space(4.0);
     let row_gap = crate::ui::theme::DEVICE_MENU_ROW_GAP;
@@ -61,7 +62,7 @@ pub(super) fn show_simulated_devices_section(
                     if count > 0 {
                         crate::ui::theme::GREEN
                     } else {
-                        crate::ui::theme::MUTED
+                        p.muted
                     },
                     selected,
                     !selected && count > 0,
@@ -340,7 +341,7 @@ impl DeviceSwitcher {
                             ui.add(
                                 egui::Spinner::new()
                                     .size(14.0)
-                                    .color(crate::ui::theme::ACCENT),
+                                    .color(crate::ui::theme::live().accent),
                             );
                             ui.weak("正在加载在线设备…");
                         });

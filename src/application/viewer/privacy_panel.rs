@@ -8,10 +8,7 @@ use crate::{
     features::stream_control::{PrivacyScreenMode, StreamControlHandle},
     ui::{
         controls::menu_row,
-        theme::{
-            ACCENT, AMBER, BG, COMPACT_TEXT, GREEN, HOVER, LINE, MUTED, PANEL_RADIUS, RED, SMALL,
-            SURFACE, TEXT, TINY,
-        },
+        theme::{self, AMBER, COMPACT_TEXT, GREEN, PANEL_RADIUS, RED, SMALL, TINY},
     },
 };
 use egui::{
@@ -570,6 +567,12 @@ pub(in crate::application::viewer) fn show_privacy_panel_window(
         }
     }
 
+    let p = theme::live();
+    let egui_theme = if p.dark {
+        egui::Theme::Dark
+    } else {
+        egui::Theme::Light
+    };
     let mut open = state.open;
     let mut close = false;
     egui::Window::new("隐私与安全")
@@ -582,9 +585,10 @@ pub(in crate::application::viewer) fn show_privacy_panel_window(
         .default_width(PANEL_WIDTH + 24.0)
         .frame(
             egui::Frame::new()
-                .fill(BG)
-                .stroke(Stroke::new(1.0, LINE))
+                .fill(p.surface_high)
+                .stroke(Stroke::new(1.0, p.line))
                 .corner_radius(PANEL_RADIUS)
+                .shadow(ctx.style_of(egui_theme).visuals.popup_shadow)
                 .inner_margin(egui::Margin::symmetric(12, 8)),
         )
         .show(ctx, |ui| {
@@ -611,6 +615,7 @@ pub(in crate::application::viewer) fn show_privacy_panel_window(
                         "隐私与安全"
                     })
                     .size(COMPACT_TEXT)
+                    .color(p.text)
                     .strong(),
                 );
                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
@@ -678,18 +683,19 @@ fn draw_main_privacy_page(
     snapshot: &crate::features::stream_control::StreamControlSnapshot,
     state: &mut PrivacyPanelUi,
 ) {
+    let p = theme::live();
     let privacy = &snapshot.privacy;
     let busy = privacy.pending.is_some();
 
     ui.horizontal(|ui| {
-        ui.label(RichText::new("隐私屏模式").size(SMALL).color(MUTED));
+        ui.label(RichText::new("隐私屏模式").size(SMALL).color(p.muted));
         if let Some(pending) = privacy.pending {
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                 ui.spinner();
                 ui.label(
                     RichText::new(format!("正在切换到{}…", pending.label()))
                         .size(TINY)
-                        .color(ACCENT),
+                        .color(p.accent),
                 );
             });
         } else if privacy.mode.is_active() {
@@ -795,7 +801,7 @@ fn draw_main_privacy_page(
             egui::Label::new(
                 RichText::new("被控端已屏蔽本机键鼠；按 Ctrl+Alt+Shift+P 可立即退出并锁屏。")
                     .size(TINY)
-                    .color(MUTED),
+                    .color(p.muted),
             )
             .wrap(),
         );
@@ -850,7 +856,7 @@ fn draw_main_privacy_page(
         ui.add_space(6.0);
         separator(ui);
         ui.add_space(6.0);
-        ui.label(RichText::new("声音与锁屏保护").size(SMALL).color(MUTED));
+        ui.label(RichText::new("声音与锁屏保护").size(SMALL).color(p.muted));
         ui.add_space(2.0);
         let can_sys = snapshot.ready;
         let can_sys_reason = "正在等待连接就绪";
@@ -902,20 +908,21 @@ fn draw_screensaver_page(
     state: &mut PrivacyPanelUi,
     owner_hwnd: Option<usize>,
 ) {
+    let p = theme::live();
     if state.loading_detail {
         ui.horizontal(|ui| {
             ui.spinner();
             ui.label(
                 RichText::new("正在加载云端屏保配置…")
                     .size(SMALL)
-                    .color(MUTED),
+                    .color(p.muted),
             );
         });
         return;
     }
 
     let Some(detail) = state.detail.clone() else {
-        ui.label(RichText::new("未能获取屏保配置。").size(SMALL).color(MUTED));
+        ui.label(RichText::new("未能获取屏保配置。").size(SMALL).color(p.muted));
         if let Some(err) = state.local_error.as_deref().or(privacy.error.as_deref()) {
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
@@ -978,7 +985,7 @@ fn draw_screensaver_page(
             separator(ui);
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("自定义屏保").size(SMALL).color(MUTED));
+                ui.label(RichText::new("自定义屏保").size(SMALL).color(p.muted));
                 if let Some((url, status)) = &state.review_status
                     && *url == detail.custom_image
                 {
@@ -986,7 +993,7 @@ fn draw_screensaver_page(
                         ReviewStatus::Approved => GREEN,
                         ReviewStatus::Rejected => RED,
                         ReviewStatus::Reviewing => AMBER,
-                        ReviewStatus::Other(_) => MUTED,
+                        ReviewStatus::Other(_) => p.muted,
                     };
                     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
                         ui.label(RichText::new(status.label()).size(TINY).color(color));
@@ -1040,7 +1047,7 @@ fn draw_screensaver_page(
             ui.label(
                 RichText::new("格式：JPG / PNG · 大小 ≤ 2 MB · 分辨率 ≥ 1920×1080")
                     .size(TINY)
-                    .color(MUTED),
+                    .color(p.muted),
             );
         });
 
@@ -1090,6 +1097,7 @@ fn screensaver_card(
     selected: bool,
     enabled: bool,
 ) -> egui::Response {
+    let p = theme::live();
     let (rect, response) = ui.allocate_exact_size(
         vec2(ui.available_width(), 54.0),
         if enabled {
@@ -1107,25 +1115,33 @@ fn screensaver_card(
         egui::WidgetInfo::selected(egui::WidgetType::Button, enabled, selected, title)
     });
     let fill = if selected {
-        crate::ui::theme::SELECTED
+        if enabled && response.hovered() {
+            p.active
+        } else {
+            p.selected
+        }
     } else if enabled && response.hovered() {
-        HOVER
+        p.hover
     } else {
-        SURFACE
+        p.surface
     };
-    let border = if selected { ACCENT } else { LINE };
+    let border = if selected {
+        p.accent.gamma_multiply(0.65)
+    } else {
+        p.line
+    };
     ui.painter()
-        .rect_filled(rect, crate::ui::theme::CONTROL_RADIUS, fill);
+        .rect_filled(rect, theme::CONTROL_RADIUS, fill);
     ui.painter().rect_stroke(
         rect,
-        crate::ui::theme::CONTROL_RADIUS,
+        theme::CONTROL_RADIUS,
         Stroke::new(1.0, border),
         egui::StrokeKind::Inside,
     );
 
     // Thumbnail preview box (16:9, 72x40)
     let thumb = egui::Rect::from_min_size(rect.min + vec2(7.0, 7.0), vec2(72.0, 40.0));
-    let thumb_radius = crate::ui::theme::CONTROL_RADIUS.saturating_sub(1);
+    let thumb_radius = theme::CONTROL_RADIUS.saturating_sub(2);
     match thumb_state {
         ThumbState::PureBlack => {
             ui.painter()
@@ -1146,41 +1162,45 @@ fn screensaver_card(
         }
         ThumbState::Loading => {
             ui.painter()
-                .rect_filled(thumb, thumb_radius, crate::ui::theme::SIDEBAR);
+                .rect_filled(thumb, thumb_radius, p.sidebar);
             ui.put(
                 egui::Rect::from_center_size(thumb.center(), vec2(16.0, 16.0)),
-                egui::Spinner::new().size(14.0).color(MUTED),
+                egui::Spinner::new().size(14.0).color(p.accent),
             );
         }
         ThumbState::Failed => {
             ui.painter()
-                .rect_filled(thumb, thumb_radius, crate::ui::theme::SIDEBAR);
+                .rect_filled(thumb, thumb_radius, p.sidebar);
             crate::ui::controls::paint_close(
                 ui.painter(),
                 egui::Rect::from_center_size(thumb.center(), vec2(14.0, 14.0)),
-                crate::ui::theme::DISABLED,
+                p.disabled,
             );
         }
     }
     ui.painter().rect_stroke(
         thumb,
         thumb_radius,
-        Stroke::new(0.5, LINE),
+        Stroke::new(0.5, p.line),
         egui::StrokeKind::Inside,
     );
 
     // Labels truncated cleanly to stay clear of the right-side checkmark
     let text_left = thumb.right() + 10.0;
     let text_max_width = (rect.right() - text_left - if selected { 28.0 } else { 10.0 }).max(0.0);
-    let title_color = if enabled || selected {
-        TEXT
+    let title_color = if selected {
+        p.on_selected
+    } else if enabled {
+        p.text
     } else {
-        crate::ui::theme::DISABLED
+        p.disabled
     };
-    let sub_color = if enabled || selected {
-        MUTED
+    let sub_color = if selected {
+        p.on_selected.gamma_multiply(0.82)
+    } else if enabled {
+        p.muted
     } else {
-        crate::ui::theme::DISABLED
+        p.disabled
     };
     let mut title_job = egui::text::LayoutJob::simple_singleline(
         title.to_owned(),
@@ -1220,7 +1240,7 @@ fn screensaver_card(
                 c + vec2(-1.0, 3.0),
                 c + vec2(4.5, -3.5),
             ],
-            Stroke::new(1.6, ACCENT),
+            Stroke::new(1.6, p.accent),
         ));
     }
     response
@@ -1230,7 +1250,7 @@ fn separator(ui: &mut egui::Ui) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
     ui.painter().line_segment(
         [rect.left_center(), rect.right_center()],
-        Stroke::new(1.0, LINE),
+        Stroke::new(1.0, theme::live().line),
     );
 }
 
