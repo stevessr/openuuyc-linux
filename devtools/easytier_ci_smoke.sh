@@ -137,11 +137,14 @@ for side in a b; do
   docker exec "$node" python3 /opt/overlay_pairing_probe.py --pairing "/handoff/$side.json" \
     --selected-device-id=ci-peer || status=1
 done
+uid_gid="$(id -u):$(id -g)"
+# A non-root process shares the runner's UID/GID on the temporary handoff mount.
+# EasyTier retains NET_ADMIN only inside its own namespace; the media probe does not need it.
 for round in 1 2 3; do
   mkdir "$handoff/$round"
-  timeout 25 docker exec "$a" /usr/local/bin/uuyc-container-probe host "/handoff/$round" \
+  timeout 25 docker exec --user "$uid_gid" "$a" /usr/local/bin/uuyc-container-probe host "/handoff/$round" \
     10.252.66.10 10.252.66.11 >"$scratch/host.log" 2>&1 & host=$!
-  timeout 25 docker exec "$b" /usr/local/bin/uuyc-container-probe viewer "/handoff/$round" \
+  timeout 25 docker exec --user "$uid_gid" "$b" /usr/local/bin/uuyc-container-probe viewer "/handoff/$round" \
     10.252.66.11 10.252.66.10 >"$scratch/viewer.log" 2>&1 & viewer=$!
   round_status=0
   wait "$host" || round_status=1
@@ -153,7 +156,7 @@ done
 mkdir "$handoff/mismatch"
 sed -E '/^a=candidate:/s/10\.252\.66\.10/172.28.96.10/g' "$handoff/1/offer" >"$handoff/mismatch/offer"
 reject=0
-timeout 25 docker exec "$b" /usr/local/bin/uuyc-container-probe viewer /handoff/mismatch \
+timeout 25 docker exec --user "$uid_gid" "$b" /usr/local/bin/uuyc-container-probe viewer /handoff/mismatch \
   10.252.66.11 10.252.66.10 >"$scratch/reject.log" 2>&1 || reject=$?
 [[ "$reject" == 1 && ! -e "$handoff/mismatch/answer" ]]
 grep -q 'unexpected candidate outside the approved overlay IP' "$scratch/reject.log"
