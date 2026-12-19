@@ -361,6 +361,8 @@ pub(super) struct ControlCenter {
     pub(super) remove_target: Option<(String, String)>,
     pub(super) power_target: Option<(String, String, PowerAction)>,
     pub(super) qr_cache: Option<(String, Arc<gpui_kit::Image>)>,
+    pub(super) overlay_pending: bool,
+    pub(super) overlay_lines: Vec<String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -434,6 +436,8 @@ impl ControlCenter {
             remove_target: None,
             power_target: None,
             qr_cache: None,
+            overlay_pending: false,
+            overlay_lines: Vec::new(),
             _subscriptions: subscriptions,
         };
         this.sync_qr_cache();

@@ -82,6 +82,13 @@ enum PicoVrCommand {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// 查询本地 EasyTier / Tailscale 节点状态，不修改网络
+    #[cfg(any(target_os = "linux", windows))]
+    OverlayStatus {
+        /// 输出标准化的 JSON，而不是摘要
+        #[arg(long)]
+        json: bool,
+    },
     #[cfg(windows)]
     #[command(hide = true)]
     WolConfigure {
@@ -441,6 +448,27 @@ fn main() -> Result<()> {
         other => other,
     };
 
+    #[cfg(any(target_os = "linux", windows))]
+    if let Commands::OverlayStatus { json } = &command {
+        let snapshot = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(openuuyc::diagnostics::overlay::snapshot());
+        if *json {
+            serde_json::to_writer_pretty(std::io::stdout().lock(), &snapshot)?;
+            println!();
+        } else {
+            println!("本地组网节点路径，不代表当前 UU 串流路径。");
+            for status in snapshot {
+                println!("{}", status.label());
+                for peer in status.peers {
+                    println!("  {} · {}", peer.label(), peer.path.label());
+                }
+            }
+        }
+        return Ok(());
+    }
+
     #[cfg(windows)]
     if let Commands::Notification { uri } = &command {
         return app::notification_activation(uri);
@@ -621,6 +649,8 @@ fn main() -> Result<()> {
         }
         #[cfg(windows)]
         Commands::Update { .. } => unreachable!(),
+        #[cfg(any(target_os = "linux", windows))]
+        Commands::OverlayStatus { .. } => unreachable!(),
         #[cfg(windows)]
         Commands::ApplyServiceUpdate { .. } => unreachable!(),
         #[cfg(windows)]

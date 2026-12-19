@@ -15,6 +15,8 @@ mod device_details;
 mod device_visuals;
 mod devices;
 mod diagnostic_export;
+#[cfg(any(target_os = "linux", windows))]
+mod overlay;
 mod diagnostics_panel;
 mod host_assist;
 mod host_settings;
@@ -93,6 +95,8 @@ pub(super) struct CenterUi {
     stream_easter_egg: crate::features::stream_control::easter_egg::Unlock,
     logs: logs::LogUi,
     diagnostics: diagnostics_panel::ViewState,
+    #[cfg(any(target_os = "linux", windows))]
+    overlay: overlay::Panel,
     wol_setup: wol_setup::ViewState,
     startup: startup::ViewState,
     #[cfg(target_os = "linux")]
@@ -1412,6 +1416,8 @@ impl DeviceCenterApp {
             self.startup_settings(ui);
             self.host_settings(ui);
             self.notification_settings(ui);
+            #[cfg(any(target_os = "linux", windows))]
+            self.center_ui.overlay.draw(ui);
             section(ui, "本机作为主控");
             // Linux opens each device in its own window, so there is nothing
             // to choose there (see `ViewerWindowMode::SHARED_AVAILABLE`).

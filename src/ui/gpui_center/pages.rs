@@ -966,6 +966,30 @@ impl ControlCenter {
                     ),
             ))
             .child(m3_card(
+                "set-overlay-card",
+                CardVariant::Elevated,
+                RADIUS_LARGE,
+                div()
+                    .p(px(20.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(section_title("set-overlay-title", "本地组网"))
+                    .child("EasyTier / Tailscale 节点路径，不代表当前 UU 串流路径。")
+                    .child(
+                        material_button("set-overlay-refresh", ButtonVariant::Outlined)
+                            .disabled(self.overlay_pending)
+                            .loading(self.overlay_pending, "查询中…")
+                            .child("刷新组网状态")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.refresh_overlay(cx);
+                            })),
+                    )
+                    .children(self.overlay_lines.iter().cloned().map(|line| {
+                        div().text_size(TEXT_AUX).child(line)
+                    })),
+            ))
+            .child(m3_card(
                 "set-controller-card",
                 CardVariant::Elevated,
                 RADIUS_LARGE,
@@ -1055,6 +1079,32 @@ impl ControlCenter {
                             )),
                     ),
             ))
+    }
+
+    fn refresh_overlay(&mut self, cx: &mut Context<Self>) {
+        use crate::diagnostics::overlay::{request, view_lines};
+
+        if self.overlay_pending {
+            return;
+        }
+        match request() {
+            Ok(rx) => {
+                self.overlay_pending = true;
+                self.overlay_lines.clear();
+                cx.spawn(async move |weak, cx| {
+                    let lines = rx.await.map(|snap| view_lines(&snap))
+                        .unwrap_or_else(|_| vec!["无法启动组网查询".into()]);
+                    let _ = weak.update(cx, |this, cx| {
+                        this.overlay_pending = false;
+                        this.overlay_lines = lines;
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            Err(_) => self.overlay_lines = vec!["无法启动组网查询".into()],
+        }
+        cx.notify();
     }
 
     fn render_settings_host(&self, cx: &mut Context<Self>) -> impl IntoElement {

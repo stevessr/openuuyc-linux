@@ -5,3 +5,5 @@ pub mod performance;
 
 pub(crate) mod bundle;
 pub(crate) mod remote;
+
+pub mod overlay;
