@@ -11,7 +11,9 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, BufRead, BufReader};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+#[cfg(target_os = "linux")]
+use std::net::IpAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -1263,16 +1265,25 @@ pub async fn fetch_snapshot(rpc_portal_raw: &str) -> EasyTierSnapshot {
         .and_then(|b| parse_port_forwards(&b).ok())
         .unwrap_or_default();
 
-    let mut interface = None;
-    #[cfg(target_os = "linux")]
-    if let Some(local_ip) = node
-        .as_ref()
-        .and_then(|n| n.ipv4.parse::<Ipv4Addr>().ok())
-        && let Some(ip_bin) = trusted_system_binary("ip")
-        && let Ok(addr_body) = run_bounded(&ip_bin, &["-j", "address", "show", "up"]).await
-    {
-        interface = find_unique_active_interface(local_ip, &addr_body).ok();
-    }
+    let interface = {
+        #[cfg(target_os = "linux")]
+        {
+            if let Some(local_ip) = node
+                .as_ref()
+                .and_then(|n| n.ipv4.parse::<Ipv4Addr>().ok())
+                && let Some(ip_bin) = trusted_system_binary("ip")
+                && let Ok(addr_body) = run_bounded(&ip_bin, &["-j", "address", "show", "up"]).await
+            {
+                find_unique_active_interface(local_ip, &addr_body).ok()
+            } else {
+                None
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    };
 
     let state = if node.is_some() || !peers.is_empty() {
         EasyTierState::Ready
