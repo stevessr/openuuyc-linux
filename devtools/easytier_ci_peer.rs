@@ -57,6 +57,35 @@ fn check_overlay_sdp(sdp: &str, expected: Ipv4Addr) -> Result<()> {
     Ok(())
 }
 
+// Vendored WebRTC expands the same host socket into RTP and RTCP SDP lines
+// even with rtcp-mux. Accept only exact overlay UDP socket mirrors locally,
+// then send the strict component-1-only offer/answer expected by the probe.
+fn normalize_local_rtcp_copy(sdp: &str, local: Ipv4Addr) -> Result<String> {
+    ensure!(sdp.lines().any(|line| line == "a=rtcp-mux"), "expected RTCP mux");
+    let candidates = sdp.lines().filter_map(|line| line.strip_prefix("a=candidate:"))
+        .map(|line| line.split_whitespace().collect::<Vec<_>>()).collect::<Vec<_>>();
+    let mut normalized = String::new();
+    for line in sdp.lines() {
+        if let Some(candidate) = line.strip_prefix("a=candidate:") {
+            let fields = candidate.split_whitespace().collect::<Vec<_>>();
+            if fields.get(1) == Some(&"2") {
+                ensure!(fields.len() >= 8 && fields[2].eq_ignore_ascii_case("udp")
+                    && fields[4].parse::<Ipv4Addr>().ok() == Some(local)
+                    && fields[6..8] == ["typ", "host"]
+                    && candidates.iter().any(|other| other.len() >= 8 && other[1] == "1"
+                        && other[0] == fields[0] && other[2] == fields[2]
+                        && other[4..8] == fields[4..8]),
+                    "generated RTCP candidate does not mirror the authorized RTP socket");
+                continue;
+            }
+        }
+        normalized.push_str(line);
+        normalized.push_str("\r\n");
+    }
+    check_overlay_sdp(&normalized, local)?;
+    Ok(normalized)
+}
+
 async fn gather(
     peer: &RTCPeerConnection,
     description: RTCSessionDescription,
@@ -65,11 +94,11 @@ async fn gather(
     let mut done = peer.gathering_complete_promise().await;
     peer.set_local_description(description).await?;
     done.recv().await;
-    let description = peer
+    let mut description = peer
         .local_description()
         .await
         .context("missing local SDP")?;
-    check_overlay_sdp(&description.sdp, local)?;
+    description.sdp = normalize_local_rtcp_copy(&description.sdp, local)?;
     Ok(description)
 }
 
