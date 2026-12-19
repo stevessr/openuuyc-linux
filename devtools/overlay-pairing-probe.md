@@ -36,12 +36,24 @@ Example values only (create the record from the two endpoints you control):
 The data source is the system-installed CLI; Tailscale uses the stable `ID`
 from `Self` and the peer entry, not display names or rotating map keys.
 For `"provider":"easytier"`, IDs are the CLI's current node/peer IDs,
-which can change and are not cryptographic identity. An ID or address change
-invalidates the selected pair; confirm both sides again. EasyTier targets
-only its default explicitly local CLI RPC endpoint; custom endpoints and
-nonstandard executable paths are not inferred. Only the chosen peer's
-address is checked with a local `ip route get` lookup, which sends no
-network packet. Relayed overlay routes are not asserted to be direct.
+which can change and are not cryptographic identity, and only IPv4 overlay
+addresses are supported. An ID or address change invalidates the selected
+pair; confirm both sides again. EasyTier targets only its default explicitly
+local CLI RPC endpoint; custom endpoints and nonstandard executable paths are
+not inferred. Local interface, route, and SDP address comparisons use
+canonical IP equality (excluding `tentative`, `dadfailed`, and `deprecated`
+local addresses). Only the chosen peer's address is checked with a local
+`ip route get` lookup, which sends no network packet. The probe reports the
+provider's lower-layer overlay path (`p2p`/`relay(N)` for EasyTier;
+`direct`/`relay`/`unknown` for Tailscale) so relayed overlay routes are not
+mistaken for direct links.
+
+Note on vendored WebRTC SDP candidates: even with `a=rtcp-mux`, the vendored
+`webrtc` crate emits a mirror `component=2` RTCP host candidate alongside
+`component=1`. Transport glue targeting this probe's component-1-only
+candidate predicate must verify that any locally generated `component=2` line
+strictly mirrors an authorized `component=1` host socket and strip it before
+sending (see `examples/local_p2p_loopback.rs`).
 
 Fixture test:
 

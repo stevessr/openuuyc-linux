@@ -135,6 +135,7 @@ class Endpoint:
     interface: str
     local_ip: str
     remote_ip: str
+    overlay_path: str = "unknown"
 
 
 def aliases(row):
@@ -157,6 +158,13 @@ def tailscale_candidates(snapshot, pairing, local, remote):
     if (peer.get("ID") != pairing.remote_id or remote not in aliases(peer)
             or peer.get("Online") is not True):
         raise Reject("Tailscale peer identity/address changed or is offline")
+    cur_addr = peer.get("CurAddr")
+    relay = peer.get("Relay")
+    if isinstance(cur_addr, str) and cur_addr.strip():
+        return "direct"
+    if isinstance(relay, str) and relay.strip():
+        return "relay"
+    return "unknown"
 
 
 def easy_instances(snapshot):
@@ -171,6 +179,8 @@ def easy_instances(snapshot):
 
 
 def easytier_candidates(snapshot, pairing, local, remote):
+    if local.version != 4 or remote.version != 4:
+        raise Reject("EasyTier pairing probe only supports IPv4 overlay addresses")
     scopes = easy_instances(snapshot)
     scope = only(
         [
@@ -193,6 +203,7 @@ def easytier_candidates(snapshot, pairing, local, remote):
     relay = re.fullmatch(r"relay\(([1-9][0-9]{0,8})\)", cost or "") if isinstance(cost, str) else None
     if cost != "p2p" and not (relay and int(relay[1]) > 1):
         raise Reject("EasyTier has no usable route to that peer")
+    return cost
 
 
 def select_endpoint(pairing, selected_device_id, snapshot, interfaces):
@@ -206,20 +217,28 @@ def select_endpoint(pairing, selected_device_id, snapshot, interfaces):
     if local == remote or local.version != remote.version:
         raise Reject("local/remote IPs must differ and use the same family")
     if pairing.provider == "tailscale":
-        tailscale_candidates(snapshot, pairing, local, remote)
+        overlay_path = tailscale_candidates(snapshot, pairing, local, remote)
     elif pairing.provider == "easytier":
-        easytier_candidates(snapshot, pairing, local, remote)
+        overlay_path = easytier_candidates(snapshot, pairing, local, remote)
     else:
         raise Reject("unsupported provider")
     index, name = active_interface(local, interfaces)
-    return Endpoint(pairing.provider, index, name, str(local), str(remote))
+    return Endpoint(pairing.provider, index, name, str(local), str(remote), overlay_path)
+
+
+def same_ip(raw, expected):
+    try:
+        return address(raw) == expected
+    except (ValueError, TypeError):
+        return False
 
 
 def active_interface(local, interfaces):
     interface = only(
         [link for link in interfaces if "UP" in link.get("flags", []) and
-         any(a.get("local") == str(local) and not a.get("tentative") and not a.get("dadfailed")
-             and not {"tentative", "dadfailed"}.intersection(a.get("flags", []))
+         any(same_ip(a.get("local"), local)
+             and not a.get("tentative") and not a.get("dadfailed") and not a.get("deprecated")
+             and not {"tentative", "dadfailed", "deprecated"}.intersection(a.get("flags", []))
              and a.get("preferred_life_time", 1) not in (0, "0")
              for a in link.get("addr_info", []))],
         "overlay IP is not assigned to exactly one active interface",
@@ -257,8 +276,11 @@ def discover_adapters(snapshots, interfaces):
 
 def verify_route(endpoint, routes):
     route = only(routes, "no unique local route for the approved peer")
-    if (route.get("dst") != endpoint.remote_ip or route.get("dev") != endpoint.interface
-            or route.get("from", route.get("prefsrc")) != endpoint.local_ip
+    expected_local = address(endpoint.local_ip)
+    expected_remote = address(endpoint.remote_ip)
+    if (not same_ip(route.get("dst"), expected_remote)
+            or route.get("dev") != endpoint.interface
+            or not same_ip(route.get("from", route.get("prefsrc")), expected_local)
             or route.get("type", "unicast") != "unicast"):
         raise Reject("the approved peer is not routed through the selected overlay interface")
     return endpoint
@@ -268,13 +290,14 @@ def verify_remote_candidates(endpoint, sdp):
     """Preflight only. Future WebRTC glue must also verify the nominated pair."""
     if len(sdp) > 32768 or any(line.startswith("m=application") for line in sdp.splitlines()):
         raise Reject("expected a bounded media-only SDP")
+    expected_remote = address(endpoint.remote_ip)
     candidates = 0
     for line in sdp.splitlines():
         if not line.startswith("a=candidate:"):
             continue
         fields = line.removeprefix("a=candidate:").split()
         if (len(fields) < 8 or fields[1] != "1" or fields[2].lower() != "udp"
-                or fields[4] != endpoint.remote_ip or fields[6:8] != ["typ", "host"]
+                or not same_ip(fields[4], expected_remote) or fields[6:8] != ["typ", "host"]
                 or not fields[5].isascii() or not fields[5].isdecimal()
                 or not 1 <= int(fields[5]) <= 65535):
             raise Reject("SDP candidate is outside the approved peer endpoint")
@@ -329,7 +352,10 @@ def main():
         # Do not dump stderr, account/device ID, raw CLI JSON or SDP.
         detail = str(exc) if isinstance(exc, Reject) else "invalid local status or pairing"
         parser.exit(1, f"Pairing not usable: {detail}\n")
-    print(f"{endpoint.provider}: exact enrolled peer route via {endpoint.interface} verified; no network session started")
+    print(
+        f"{endpoint.provider}: exact enrolled peer route via {endpoint.interface} verified "
+        f"(overlay path: {endpoint.overlay_path}); no network session started"
+    )
 
 
 if __name__ == "__main__":

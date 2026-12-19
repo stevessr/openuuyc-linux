@@ -39,19 +39,73 @@ fn check_loopback_sdp(sdp: &str) -> Result<()> {
         let fields: Vec<_> = candidate.split_whitespace().collect();
         ensure!(
             fields.len() >= 8
+                && fields[1] == "1"
                 && fields[2].eq_ignore_ascii_case("udp")
                 && fields[4] == "127.0.0.1"
+                && fields[5].parse::<u16>().is_ok_and(|port| port != 0)
                 && fields[6..8] == ["typ", "host"],
-            "unexpected non-loopback candidate in test SDP",
+            "unexpected non-loopback candidate in test SDP: component={:?} protocol={:?} address={:?} port={:?} type={:?}",
+            fields.get(1),
+            fields.get(2),
+            fields.get(4),
+            fields.get(5),
+            fields.get(7),
         );
         candidates += 1;
     }
-    ensure!(candidates > 0, "gathering produced no loopback candidates");
+    ensure!(
+        (1..=16).contains(&candidates),
+        "gathering produced an invalid loopback candidate count ({candidates})"
+    );
     ensure!(
         !sdp.lines().any(|line| line.starts_with("m=application")),
         "media-only fixture must not negotiate a data channel"
     );
     Ok(())
+}
+
+// Vendored WebRTC duplicates each host socket into RTP (component 1) and RTCP
+// (component 2) SDP lines even with a=rtcp-mux. Verify any component-2 line
+// strictly mirrors an authorized component-1 loopback UDP host candidate and
+// strip it so emitted SDP matches the probe's component-1-only contract.
+fn normalize_local_rtcp_copy(sdp: &str) -> Result<String> {
+    ensure!(
+        sdp.lines().any(|line| line == "a=rtcp-mux"),
+        "expected RTCP mux in generated SDP"
+    );
+    let candidates: Vec<Vec<&str>> = sdp
+        .lines()
+        .filter_map(|line| line.strip_prefix("a=candidate:"))
+        .map(|line| line.split_whitespace().collect())
+        .collect();
+    let mut normalized = String::with_capacity(sdp.len());
+    for line in sdp.lines() {
+        if let Some(candidate) = line.strip_prefix("a=candidate:") {
+            let fields: Vec<&str> = candidate.split_whitespace().collect();
+            if fields.get(1) == Some(&"2") {
+                ensure!(
+                    fields.len() >= 8
+                        && fields[2].eq_ignore_ascii_case("udp")
+                        && fields[4] == "127.0.0.1"
+                        && fields[5].parse::<u16>().is_ok_and(|port| port != 0)
+                        && fields[6..8] == ["typ", "host"]
+                        && candidates.iter().any(|other| {
+                            other.len() >= 8
+                                && other[1] == "1"
+                                && other[0] == fields[0]
+                                && other[2].eq_ignore_ascii_case(fields[2])
+                                && other[4..8] == fields[4..8]
+                        }),
+                    "generated RTCP candidate does not mirror the authorized RTP loopback socket"
+                );
+                continue;
+            }
+        }
+        normalized.push_str(line);
+        normalized.push_str("\r\n");
+    }
+    check_loopback_sdp(&normalized)?;
+    Ok(normalized)
 }
 
 async fn gather(
@@ -61,12 +115,29 @@ async fn gather(
     let mut done = peer.gathering_complete_promise().await;
     peer.set_local_description(description).await?;
     done.recv().await;
-    let description = peer
+    let mut description = peer
         .local_description()
         .await
         .context("missing local SDP")?;
-    check_loopback_sdp(&description.sdp)?;
+    description.sdp = normalize_local_rtcp_copy(&description.sdp)?;
     Ok(description)
+}
+
+async fn verify_selected_loopback_pair(peer: &RTCPeerConnection, role: &str) -> Result<()> {
+    let pair = peer
+        .sctp()
+        .transport()
+        .ice_transport()
+        .get_selected_candidate_pair()
+        .await
+        .with_context(|| format!("{role} missing selected ICE candidate pair"))?;
+    for candidate in [pair.local, pair.remote] {
+        ensure!(
+            candidate.typ == RTCIceCandidateType::Host && candidate.address == "127.0.0.1",
+            "{role} negotiated unexpected selected ICE path",
+        );
+    }
+    Ok(())
 }
 
 async fn exercise(host: &RTCPeerConnection, viewer: &RTCPeerConnection) -> Result<()> {
@@ -91,8 +162,10 @@ async fn exercise(host: &RTCPeerConnection, viewer: &RTCPeerConnection) -> Resul
     // Manual/non-trickle signaling: these are two trusted in-memory messages,
     // not an example of accepting unauthenticated SDP from a remote party.
     let offer = gather(host, host.create_offer(None).await?).await?;
+    check_loopback_sdp(&offer.sdp)?;
     viewer.set_remote_description(offer).await?;
     let answer = gather(viewer, viewer.create_answer(None).await?).await?;
+    check_loopback_sdp(&answer.sdp)?;
     host.set_remote_description(answer).await?;
 
     let mut ticker = time::interval(Duration::from_millis(40));
@@ -123,19 +196,8 @@ async fn exercise(host: &RTCPeerConnection, viewer: &RTCPeerConnection) -> Resul
         "received video payload differs"
     );
 
-    let pair = host
-        .sctp()
-        .transport()
-        .ice_transport()
-        .get_selected_candidate_pair()
-        .await
-        .context("missing selected ICE candidate pair")?;
-    for candidate in [pair.local, pair.remote] {
-        ensure!(
-            candidate.typ == RTCIceCandidateType::Host && candidate.address == "127.0.0.1",
-            "unexpected selected ICE path",
-        );
-    }
+    verify_selected_loopback_pair(host, "host").await?;
+    verify_selected_loopback_pair(viewer, "viewer").await?;
     drop(sender);
     Ok(())
 }

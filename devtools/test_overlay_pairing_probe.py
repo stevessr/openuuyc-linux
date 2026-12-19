@@ -73,6 +73,7 @@ class PairingTests(unittest.TestCase):
         for links in (
             [], iplink() * 2, [{**iplink()[0], "flags": []}],
             [{**iplink()[0], "addr_info": [{"local": "100.90.0.2", "flags": ["tentative"]}]}],
+            [{**iplink()[0], "addr_info": [{"local": "100.90.0.2", "deprecated": True}]}],
         ):
             with self.subTest(links=links):
                 with self.assertRaises(Reject):
@@ -127,6 +128,7 @@ class PairingTests(unittest.TestCase):
         verify_remote_candidates(endpoint, sdp + candidate)
         for edit in (
             sdp, sdp + candidate.replace("100.90.0.3", "100.90.0.4"),
+            sdp + candidate.replace("1 1 udp", "1 2 udp"),
             sdp + candidate.replace("typ host", "typ relay"),
             sdp + candidate.replace("54321", "65536"),
             sdp + candidate + "\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n",
@@ -135,6 +137,37 @@ class PairingTests(unittest.TestCase):
             with self.subTest(edit=edit):
                 with self.assertRaises(Reject):
                     verify_remote_candidates(endpoint, edit)
+
+    def test_reports_lower_layer_overlay_path(self):
+        p = replace(self.pair, provider="easytier", local_id="2187", remote_id="2188")
+        self.assertEqual(select_endpoint(p, "UU-ref", self.easy, iplink()).overlay_path, "relay(2)")
+        direct_easy = [self.easy[0], {**self.easy[1], "cost": "p2p"}]
+        self.assertEqual(select_endpoint(p, "UU-ref", direct_easy, iplink()).overlay_path, "p2p")
+
+        self.assertEqual(select_endpoint(self.pair, "UU-ref", self.ts, iplink()).overlay_path, "unknown")
+        ts_relay = copy.deepcopy(self.ts)
+        ts_relay["Peer"]["key-can-change"]["Relay"] = "hkg"
+        self.assertEqual(select_endpoint(self.pair, "UU-ref", ts_relay, iplink()).overlay_path, "relay")
+        ts_direct = copy.deepcopy(ts_relay)
+        ts_direct["Peer"]["key-can-change"]["CurAddr"] = "203.0.113.5:41641"
+        self.assertEqual(select_endpoint(self.pair, "UU-ref", ts_direct, iplink()).overlay_path, "direct")
+
+    def test_ipv6_canonical_matching_and_easytier_ipv4_only(self):
+        p6 = replace(self.pair, local_ip="FD7A:115C:A1E0::0002", remote_ip="FD7A:115C:A1E0::0003")
+        ts6 = copy.deepcopy(self.ts)
+        ts6["Self"]["TailscaleIPs"] = ["fd7a:115c:a1e0::2"]
+        ts6["Peer"]["key-can-change"]["TailscaleIPs"] = ["fd7a:115c:a1e0::3"]
+        links6 = [{**iplink()[0], "addr_info": [{"local": "fd7a:115c:a1e0::2"}]}]
+        endpoint = select_endpoint(p6, "UU-ref", ts6, links6)
+        self.assertEqual((endpoint.local_ip, endpoint.remote_ip), ("fd7a:115c:a1e0::2", "fd7a:115c:a1e0::3"))
+        verify_route(endpoint, [{"dst": "FD7A:115C:A1E0::0003", "dev": "odd-tun", "from": "FD7A:115C:A1E0::0002"}])
+        sdp6 = (
+            "v=0\r\nm=video 54321 UDP/TLS/RTP/SAVPF 96\r\n"
+            "a=candidate:1 1 udp 2130706431 FD7A:115C:A1E0::0003 54321 typ host\r\n"
+        )
+        verify_remote_candidates(endpoint, sdp6)
+        with self.assertRaisesRegex(Reject, "IPv4"):
+            select_endpoint(replace(p6, provider="easytier", local_id="2187", remote_id="2188"), "UU-ref", self.easy, links6)
 
     def test_duplicate_json_key_invalid(self):
         with self.assertRaises(Reject):
