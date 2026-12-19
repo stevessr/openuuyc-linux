@@ -44,7 +44,8 @@ fn check_overlay_sdp(sdp: &str, expected: Ipv4Addr) -> Result<()> {
                 && fields[4].parse::<Ipv4Addr>().ok() == Some(expected)
                 && fields[5].parse::<u16>().is_ok_and(|port| port != 0)
                 && fields[6..8] == ["typ", "host"],
-            "unexpected candidate outside the approved overlay IP",
+            "unexpected candidate outside the approved overlay IP: expected={expected}; component={:?} protocol={:?} address={:?} port={:?} type={:?}",
+            fields.get(1), fields.get(2), fields.get(4), fields.get(5), fields.get(7),
         );
         candidates += 1;
     }
