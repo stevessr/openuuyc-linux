@@ -64,9 +64,10 @@ if [[ ! -c /dev/net/tun ]]; then
 fi
 a=uuyc-easytier-a
 b=uuyc-easytier-b
+c=uuyc-easytier-c
 net=uuyc-easytier-private
 cleanup() {
-  docker rm -f "$a" "$b" >/dev/null 2>&1 || true
+  docker rm -f "$a" "$b" "$c" >/dev/null 2>&1 || true
   docker network rm "$net" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
@@ -161,4 +162,111 @@ timeout 25 docker exec --user "$uid_gid" "$b" /usr/local/bin/uuyc-container-prob
 [[ "$reject" == 1 && ! -e "$handoff/mismatch/answer" ]]
 grep -q 'unexpected candidate outside the approved overlay IP' "$scratch/reject.log"
 echo "PASS rejected non-overlay candidate without answering (no underlay fallback)"
-exit "$status"
+[[ "$status" == 0 ]]
+
+# Incorrect saved identity and wrong selected device must be rejected against live provider status.
+python3 - "$handoff" <<'PY'
+import json, pathlib, sys
+home = pathlib.Path(sys.argv[1])
+bad = json.loads((home / 'a.json').read_text())
+bad['remote_id'] = 'wrong-test-identity'
+(home / 'wrong-id.json').write_text(json.dumps(bad))
+PY
+if docker exec "$a" python3 /opt/overlay_pairing_probe.py --pairing /handoff/wrong-id.json \
+  --selected-device-id=ci-peer >"$scratch/wrong-id.log" 2>&1; then
+  echo "expected wrong overlay identity to fail"; exit 1
+fi
+grep -q 'EasyTier peer identity/address changed' "$scratch/wrong-id.log"
+if docker exec "$a" python3 /opt/overlay_pairing_probe.py --pairing /handoff/a.json \
+  --selected-device-id=other-ci-device >"$scratch/wrong-device.log" 2>&1; then
+  echo "expected wrong device selection to fail"; exit 1
+fi
+grep -q 'pairing belongs to a different UU device' "$scratch/wrong-device.log"
+echo "PASS stale overlay identity and mismatched UU device rejected using live EasyTier status"
+
+boot "$c" 172.28.96.12 10.252.66.12 -p tcp://172.28.96.10:11010 tcp://172.28.96.11:11010
+[[ $(for node in "$a" "$b" "$c"; do docker exec "$node" readlink /proc/self/ns/net; done | sort -u | wc -l) == 3 ]]
+live_p2p() {
+  docker exec "$1" easytier-cli --rpc-portal 127.0.0.1:15888 --output json peer list | \
+  python3 -c 'import sys, json
+rows = json.load(sys.stdin)
+if rows and all("result" in r for r in rows):
+    rows = [r for v in rows for r in v["result"]]
+want = set(sys.argv[1:])
+online = {r.get("ipv4") for r in rows if r.get("cost") == "p2p"}
+sys.exit(0 if want <= online else 1)' "${@:2}"
+}
+ready3=false
+for _ in $(seq 1 25); do
+  if live_p2p "$a" 10.252.66.11 10.252.66.12 &&
+     live_p2p "$b" 10.252.66.10 10.252.66.12 &&
+     live_p2p "$c" 10.252.66.10 10.252.66.11; then ready3=true; break; fi
+  sleep 1
+done
+[[ "$ready3" == true ]]
+echo "PASS three independent EasyTier containers with P2P across all three edges"
+
+start_edge() {
+  local name=$1 host=$2 viewer=$3 local_ip=$4 remote_ip=$5
+  timeout 25 docker exec --user "$uid_gid" "$host" /usr/local/bin/uuyc-container-probe host "/handoff/$name" \
+    "$local_ip" "$remote_ip" >"$scratch/$name-host.log" 2>&1 &
+  tx=$!
+  timeout 25 docker exec --user "$uid_gid" "$viewer" /usr/local/bin/uuyc-container-probe viewer "/handoff/$name" \
+    "$remote_ip" "$local_ip" >"$scratch/$name-viewer.log" 2>&1 &
+  rx=$!
+}
+finish_edge() {
+  local name=$1 host=$2 viewer=$3 host_ret=0 viewer_ret=0
+  wait "$host" || host_ret=$?
+  wait "$viewer" || viewer_ret=$?
+  cat "$scratch/$name-host.log" "$scratch/$name-viewer.log"
+  [[ "$host_ret" == 0 && "$viewer_ret" == 0 && -f "$handoff/$name/received" ]]
+}
+for edge in ab ac bc; do mkdir "$handoff/$edge"; touch "$handoff/$edge/hold"; done
+start_edge ab "$a" "$b" 10.252.66.10 10.252.66.11; abtx=$tx; abrx=$rx
+start_edge ac "$a" "$c" 10.252.66.10 10.252.66.12; actx=$tx; acrx=$rx
+start_edge bc "$b" "$c" 10.252.66.11 10.252.66.12; bctx=$tx; bcrx=$rx
+group_ready=false
+for _ in $(seq 1 80); do
+  if [[ -f "$handoff/ab/verified" && -f "$handoff/ac/verified" && -f "$handoff/bc/verified" ]]; then
+    group_ready=true
+    break
+  fi
+  sleep 0.1
+done
+for edge in ab ac bc; do printf release >"$handoff/$edge/release.tmp"; mv "$handoff/$edge/"{release.tmp,release}; done
+edge_errors=0
+finish_edge ab "$abtx" "$abrx" || edge_errors=1
+finish_edge ac "$actx" "$acrx" || edge_errors=1
+finish_edge bc "$bctx" "$bcrx" || edge_errors=1
+[[ "$group_ready" == true && "$edge_errors" == 0 ]]
+echo "PASS three overlapping verified VP8 sessions (AB, AC and BC)"
+
+# Remove B's real Ethernet link inside its namespace only. A/C must still stream.
+docker exec "$b" ip link set dev eth0 down
+docker exec "$b" ip -j link show dev eth0 | python3 -c 'import json,sys; assert "UP" not in json.load(sys.stdin)[0]["flags"]'
+mkdir "$handoff/isolated" "$handoff/healthy"
+start_edge isolated "$a" "$b" 10.252.66.10 10.252.66.11; itx=$tx; irx=$rx
+start_edge healthy "$a" "$c" 10.252.66.10 10.252.66.12
+finish_edge healthy "$tx" "$rx"
+bad_host=0; bad_viewer=0
+wait "$itx" || bad_host=$?
+wait "$irx" || bad_viewer=$?
+cat "$scratch/isolated-host.log" "$scratch/isolated-viewer.log"
+[[ "$bad_host" == 1 && "$bad_viewer" == 1 && ! -e "$handoff/isolated/received" && ! -e "$handoff/isolated/verified" ]]
+grep -q 'container media test timed out' "$scratch/isolated-host.log"
+echo "PASS isolated B cannot receive or fall back; independent A-C session still works"
+
+# Bring back the same link, with no EasyTier daemon restart. This verifies a new session,
+# not migration or automatic recovery of the original interrupted WebRTC session.
+docker exec "$b" ip link set dev eth0 up
+joined=false
+for _ in $(seq 1 30); do
+  if live_p2p "$a" 10.252.66.11 && live_p2p "$b" 10.252.66.10; then joined=true; break; fi
+  sleep 1
+done
+[[ "$joined" == true ]]
+mkdir "$handoff/restored"
+start_edge restored "$a" "$b" 10.252.66.10 10.252.66.11
+finish_edge restored "$tx" "$rx"
+echo "PASS fresh A-B session after link restore, without restarting EasyTier"

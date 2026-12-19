@@ -171,6 +171,10 @@ async fn exercise(peer: &RTCPeerConnection, role: &str, dir: &Path, local: Ipv4A
         use webrtc::rtp::{codecs::vp8::Vp8Packet, packetizer::Depacketizer};
         ensure!(Vp8Packet::default().depacketize(&packet.payload)?.as_ref() == FRAME, "video payload differs");
         selected_pair(peer, local, remote_ip).await?;
+        publish(dir, "verified", "verified-vp8")?;
+        if dir.join("hold").is_file() {
+            ensure!(wait_message(dir, "release").await? == "release", "bad group barrier");
+        }
         publish(dir, "received", "verified-vp8")?;
         println!("PASS viewer: verified {} VP8 bytes, on a host-only overlay ICE pair {local} -> {remote_ip}", FRAME.len());
     }
