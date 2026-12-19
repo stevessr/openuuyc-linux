@@ -812,18 +812,25 @@ impl ControlCenter {
                             .flex_wrap()
                             .items_center()
                             .gap(px(8.0))
-                            .child(if managed_running {
-                                material_button("et-hdr-stop-managed", ButtonVariant::Outlined)
-                                    .tone(ButtonTone::Danger)
-                                    .button_size(ButtonSize::Medium)
-                                    .icon(sym("stop"))
-                                    .disabled(busy)
-                                    .child("停止内置实例")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.stop_managed_easytier(cx);
-                                    }))
-                            } else {
-                                material_button("et-hdr-start-managed", ButtonVariant::Outlined)
+                            .when(managed_running, |el| {
+                                el.child(
+                                    material_button("et-hdr-stop-managed", ButtonVariant::Outlined)
+                                        .tone(ButtonTone::Danger)
+                                        .button_size(ButtonSize::Medium)
+                                        .icon(sym("stop"))
+                                        .disabled(busy)
+                                        .child("停止内置实例")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.stop_managed_easytier(cx);
+                                        })),
+                                )
+                            })
+                            .when(snap.show_header_launch_button(), |el| {
+                                el.child(
+                                    material_button(
+                                        "et-hdr-start-managed",
+                                        ButtonVariant::Outlined,
+                                    )
                                     .button_size(ButtonSize::Medium)
                                     .icon(sym("play_arrow"))
                                     .disabled(busy || !snap.managed_status.core_installed)
@@ -841,7 +848,8 @@ impl ControlCenter {
                                         } else {
                                             this.start_managed_easytier(false, cx);
                                         }
-                                    }))
+                                    })),
+                                )
                             })
                             .child(
                                 material_button("et-refresh-btn", ButtonVariant::Tonal)
@@ -2152,6 +2160,21 @@ impl ControlCenter {
                             cx.notify();
                         }),
                     ))
+                    .when(
+                        !st.running
+                            && snap.external_reachable
+                            && et.config.mode != EasyTierSourceMode::ManagedOnly,
+                        |el| {
+                            el.child(notice_banner(
+                                "et-mgd-ext-running-note",
+                                NoticeKind::Info,
+                                format!(
+                                    "检测到本地已有 EasyTier 正在运行（{}），已优先使用本地实例，无需重复拉起内置实例；如需强制改用内置实例，请先在顶部手动切换为「内置拉起」。",
+                                    snap.external_rpc
+                                ),
+                            ))
+                        },
+                    )
                     .child(
                         div()
                             .flex()
@@ -2176,21 +2199,23 @@ impl ControlCenter {
                                         }
                                     })),
                             )
-                            .child(
-                                material_button("et-mgd-start-btn", ButtonVariant::Filled)
-                                    .button_size(ButtonSize::Medium)
-                                    .icon(sym("rocket_launch"))
-                                    .disabled(busy || !st.core_installed)
-                                    .loading(et.mutating, "启动中…")
-                                    .child(if st.running {
-                                        "按当前配置重启并切至内置"
-                                    } else {
-                                        "保存并启动内置实例"
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.start_managed_easytier(true, cx);
-                                    })),
-                            )
+                            .when(snap.show_managed_tab_launch_button(), |el| {
+                                el.child(
+                                    material_button("et-mgd-start-btn", ButtonVariant::Filled)
+                                        .button_size(ButtonSize::Medium)
+                                        .icon(sym("rocket_launch"))
+                                        .disabled(busy || !st.core_installed)
+                                        .loading(et.mutating, "启动中…")
+                                        .child(if st.running {
+                                            "按当前配置重启并切至内置"
+                                        } else {
+                                            "保存并启动内置实例"
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.start_managed_easytier(true, cx);
+                                        })),
+                                )
+                            })
                             .when(st.running, |el| {
                                 el.child(
                                     material_button("et-mgd-stop-btn", ButtonVariant::Outlined)

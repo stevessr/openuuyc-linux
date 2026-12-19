@@ -340,6 +340,29 @@ impl EasyTierSnapshot {
             .filter(|c| c.status == ConnectorStatus::Connected)
             .count()
     }
+
+    /// Hide the top-bar launch button whenever a local external EasyTier
+    /// instance is detected as running, while the initial probe is still idle,
+    /// when a managed instance is already running, or in `ExternalOnly` mode.
+    pub fn show_header_launch_button(&self) -> bool {
+        !self.managed_status.running
+            && !self.external_reachable
+            && self.state != EasyTierState::Idle
+            && self.mode != EasyTierSourceMode::ExternalOnly
+    }
+
+    /// In the Managed tab, hide the launch button while a local external
+    /// instance is running unless the operator explicitly switched to
+    /// `ManagedOnly` (or the managed instance is already running and can be restarted).
+    pub fn show_managed_tab_launch_button(&self) -> bool {
+        if self.managed_status.running {
+            return true;
+        }
+        if self.state == EasyTierState::Idle || self.mode == EasyTierSourceMode::ExternalOnly {
+            return false;
+        }
+        !self.external_reachable || self.mode == EasyTierSourceMode::ManagedOnly
+    }
 }
 
 /// Operator-confirmed local pairing record, schema-compatible with
@@ -1699,6 +1722,7 @@ fn build_managed_launch_spec(config: &EasyTierConfig) -> Result<ManagedLaunchSpe
 struct ManagedSupervisor {
     child: Option<std::process::Child>,
     rpc_portal: String,
+    launch_spec: Option<ManagedLaunchSpec>,
     last_error: Option<String>,
     logs: Arc<Mutex<VecDeque<String>>>,
 }
@@ -1708,6 +1732,7 @@ impl Default for ManagedSupervisor {
         Self {
             child: None,
             rpc_portal: DEFAULT_MANAGED_RPC_PORTAL.to_owned(),
+            launch_spec: None,
             last_error: None,
             logs: Arc::new(Mutex::new(VecDeque::with_capacity(MANAGED_LOG_CAPACITY))),
         }
@@ -1771,6 +1796,7 @@ impl ManagedSupervisor {
             let _ = child.kill();
             let _ = child.wait();
         }
+        self.launch_spec = None;
     }
 }
 
@@ -1841,7 +1867,7 @@ pub fn start_managed(config: &EasyTierConfig) -> Result<ManagedStatus> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.refresh_exit_state();
-        if guard.child.is_some() && guard.rpc_portal == spec.rpc_portal {
+        if guard.child.is_some() && guard.launch_spec.as_ref() == Some(&spec) {
             return Ok(guard.status(config));
         }
         guard.stop();
@@ -1885,6 +1911,7 @@ pub fn start_managed(config: &EasyTierConfig) -> Result<ManagedStatus> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.rpc_portal = spec.rpc_portal.clone();
+        guard.launch_spec = Some(spec.clone());
         guard.child = Some(child);
         guard.logs.clone()
     };
@@ -2251,6 +2278,62 @@ mod tests {
         assert_eq!(stored.len(), 1);
         assert!(!stored[0].contains("MY_SECRET_123"));
         assert!(stored[0].contains("***"));
+    }
+
+    #[test]
+    fn launch_button_hidden_when_local_external_instance_is_running() {
+        // Initial idle state before first probe finishes: never flash launch button.
+        let idle = EasyTierSnapshot {
+            mode: EasyTierSourceMode::Auto,
+            state: EasyTierState::Idle,
+            external_reachable: false,
+            ..Default::default()
+        };
+        assert!(!idle.show_header_launch_button());
+        assert!(!idle.show_managed_tab_launch_button());
+
+        // Local external daemon running in Auto mode: hide both header and tab launch buttons.
+        let ext_running_auto = EasyTierSnapshot {
+            mode: EasyTierSourceMode::Auto,
+            active_source: ActiveSource::External,
+            state: EasyTierState::Ready,
+            external_reachable: true,
+            ..Default::default()
+        };
+        assert!(!ext_running_auto.show_header_launch_button());
+        assert!(!ext_running_auto.show_managed_tab_launch_button());
+
+        // Local external daemon NOT running in Auto mode: show launch buttons.
+        let ext_down_auto = EasyTierSnapshot {
+            mode: EasyTierSourceMode::Auto,
+            active_source: ActiveSource::None,
+            state: EasyTierState::Unreachable,
+            external_reachable: false,
+            ..Default::default()
+        };
+        assert!(ext_down_auto.show_header_launch_button());
+        assert!(ext_down_auto.show_managed_tab_launch_button());
+
+        // ExternalOnly mode never shows launch buttons even when local daemon is down.
+        let ext_down_only = EasyTierSnapshot {
+            mode: EasyTierSourceMode::ExternalOnly,
+            state: EasyTierState::Unreachable,
+            external_reachable: false,
+            ..Default::default()
+        };
+        assert!(!ext_down_only.show_header_launch_button());
+        assert!(!ext_down_only.show_managed_tab_launch_button());
+
+        // ManagedOnly manual override while local daemon is running: header stays clean,
+        // while Managed tab still permits explicit start.
+        let manual_managed = EasyTierSnapshot {
+            mode: EasyTierSourceMode::ManagedOnly,
+            state: EasyTierState::Inactive,
+            external_reachable: true,
+            ..Default::default()
+        };
+        assert!(!manual_managed.show_header_launch_button());
+        assert!(manual_managed.show_managed_tab_launch_button());
     }
 
     #[test]
