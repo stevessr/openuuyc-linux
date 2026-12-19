@@ -1,0 +1,24 @@
+name: EasyTier two-container smoke test
+on:
+  push:
+    branches: ['experiment/easytier-two-container-ci']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: easytier-two-container-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  isolated-overlay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Pairing fixture regression tests
+        run: python3 -m unittest discover -s devtools -p test_overlay_pairing_probe.py -v
+      - name: Build test-only VP8 endpoint
+        run: bash devtools/easytier_ci_smoke.sh build
+      - name: EasyTier TUN discovery, route and synthetic VP8 transmission
+        run: bash devtools/easytier_ci_smoke.sh exercise
