@@ -1887,6 +1887,8 @@ impl ControlCenter {
             );
         }
 
+        out.extend(self.render_easytier_dialogs(cx));
+
         out
     }
 }
