@@ -373,7 +373,9 @@ impl ControlCenter {
                                                 gpui_bridge::dispatch(Action::FocusViewer(idx));
                                             })),
                                     )
-                                    .child(
+                                    .child(tip(
+                                        ("tip-close-viewer", idx),
+                                        "断开此窗口",
                                         IconButton::new(
                                             ("close-viewer", idx),
                                             sym("close"),
@@ -384,7 +386,7 @@ impl ControlCenter {
                                         .on_click(cx.listener(move |_, _, _, _| {
                                             gpui_bridge::dispatch(Action::CloseViewer(idx));
                                         })),
-                                    ),
+                                    )),
                             ),
                     );
                 }
@@ -583,7 +585,12 @@ impl ControlCenter {
                                 .gap(px(8.0))
                                 .flex_shrink_0()
                                 .when(device.viewing, |el| {
-                                    el.child(
+                                    el.child(tip(
+                                        SharedString::from(format!(
+                                            "tip-audio-btn-{}",
+                                            device.id
+                                        )),
+                                        "仅音频连接",
                                         IconButton::new(
                                             SharedString::from(format!(
                                                 "audio-btn-{}",
@@ -601,7 +608,7 @@ impl ControlCenter {
                                                 audio_only: true,
                                             });
                                         })),
-                                    )
+                                    ))
                                     .child(
                                         material_button(
                                             SharedString::from(format!(
@@ -627,7 +634,9 @@ impl ControlCenter {
                                         })),
                                     )
                                 })
-                                .child(
+                                .child(tip(
+                                    SharedString::from(format!("tip-detail-btn-{}", device.id)),
+                                    "查看设备详情",
                                     IconButton::new(
                                         SharedString::from(format!("detail-btn-{}", device.id)),
                                         sym("chevron_right"),
@@ -637,7 +646,7 @@ impl ControlCenter {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.open_detail(id_btn_detail.clone(), cx);
                                     })),
-                                ),
+                                )),
                         ),
                 ),
             )

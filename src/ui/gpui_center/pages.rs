@@ -183,7 +183,9 @@ impl ControlCenter {
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .child(host_id),
                                             )
-                                            .child(
+                                            .child(tip(
+                                                "tip-copy-host-id",
+                                                "复制设备 ID",
                                                 IconButton::new(
                                                     "copy-host-id-btn",
                                                     sym("content_copy"),
@@ -201,7 +203,7 @@ impl ControlCenter {
                                                         );
                                                     })
                                                 }),
-                                            ),
+                                            )),
                                     ),
                             )
                             .child(
@@ -226,24 +228,35 @@ impl ControlCenter {
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .child(host_code_display),
                                             )
-                                            .child(
-                                                IconButton::new(
-                                                    "toggle-host-code-btn",
-                                                    sym(if self.show_host_code {
-                                                        "visibility_off"
-                                                    } else {
-                                                        "visibility"
-                                                    }),
-                                                    "显示或隐藏验证码",
+                                            .child({
+                                                let toggle_label = if self.show_host_code {
+                                                    "隐藏验证码"
+                                                } else {
+                                                    "显示验证码"
+                                                };
+                                                tip(
+                                                    "tip-toggle-host-code",
+                                                    toggle_label,
+                                                    IconButton::new(
+                                                        "toggle-host-code-btn",
+                                                        sym(if self.show_host_code {
+                                                            "visibility_off"
+                                                        } else {
+                                                            "visibility"
+                                                        }),
+                                                        toggle_label,
+                                                    )
+                                                    .button_size(ButtonSize::ExtraSmall)
+                                                    .disabled(!a.host_assist_enabled)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.show_host_code = !this.show_host_code;
+                                                        cx.notify();
+                                                    })),
                                                 )
-                                                .button_size(ButtonSize::ExtraSmall)
-                                                .disabled(!a.host_assist_enabled)
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.show_host_code = !this.show_host_code;
-                                                    cx.notify();
-                                                })),
-                                            )
-                                            .child(
+                                            })
+                                            .child(tip(
+                                                "tip-copy-host-code",
+                                                "复制验证码",
                                                 IconButton::new(
                                                     "copy-host-code-btn",
                                                     sym("content_copy"),
@@ -264,8 +277,10 @@ impl ControlCenter {
                                                         );
                                                     })
                                                 }),
-                                            )
-                                            .child(
+                                            ))
+                                            .child(tip(
+                                                "tip-refresh-host-code",
+                                                "刷新验证码",
                                                 IconButton::new(
                                                     "refresh-host-code-btn",
                                                     sym("refresh"),
@@ -278,7 +293,7 @@ impl ControlCenter {
                                                         Action::AssistRefreshCode,
                                                     );
                                                 })),
-                                            ),
+                                            )),
                                     ),
                             ),
                     ),
@@ -426,7 +441,9 @@ impl ControlCenter {
                                         });
                                     })),
                                 )
-                                .child(
+                                .child(tip(
+                                    SharedString::from(format!("tip-{id_prefix}-del-{idx}")),
+                                    "移除记录",
                                     IconButton::new(
                                         SharedString::from(format!("{id_prefix}-del-{idx}")),
                                         sym("delete"),
@@ -440,7 +457,7 @@ impl ControlCenter {
                                             publisher_id: pid.clone(),
                                         });
                                     })),
-                                ),
+                                )),
                         ),
                 ));
             }
@@ -609,7 +626,9 @@ impl ControlCenter {
                                             this.open_embedded_terminal(handle, window, cx);
                                         })),
                                     )
-                                    .child(
+                                    .child(tip(
+                                        ("tip-term-ext", handle as usize),
+                                        "在系统终端中弹出",
                                         IconButton::new(
                                             ("term-ext", handle as usize),
                                             sym("open_in_new"),
@@ -622,7 +641,7 @@ impl ControlCenter {
                                                 handle,
                                             ));
                                         })),
-                                    )
+                                    ))
                                 })
                                 .child(
                                     material_button(

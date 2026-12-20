@@ -25,6 +25,7 @@ mod pages;
 mod terminal;
 
 const TITLE_BAR_HEIGHT: f32 = 46.0;
+const TOOLTIP_SHOW_DELAY: Duration = Duration::from_millis(250);
 
 const PALETTES: [(ThemeId, &str); 6] = [
     (ThemeId::Baseline, "默认紫蓝"),
@@ -82,6 +83,29 @@ pub(super) fn m3_card(
         .w_full()
         .rounded(radius)
         .child(body.w_full())
+}
+
+/// Wrap an icon-only or compact button with a Material 3 plain hover tooltip.
+pub(super) fn tip(
+    id: impl Into<ElementId>,
+    text: impl Into<SharedString>,
+    trigger: impl IntoElement,
+) -> MaterialTooltip {
+    MaterialTooltip::plain(id, text)
+        .show_delay(TOOLTIP_SHOW_DELAY)
+        .trigger(trigger)
+}
+
+/// Wrap a top-edge control (such as a title-bar button) with a bottom-placed tooltip.
+pub(super) fn tip_below(
+    id: impl Into<ElementId>,
+    text: impl Into<SharedString>,
+    trigger: impl IntoElement,
+) -> MaterialTooltip {
+    MaterialTooltip::plain(id, text)
+        .placement(gpui_kit::base::Placement::Bottom)
+        .show_delay(TOOLTIP_SHOW_DELAY)
+        .trigger(trigger)
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -803,25 +827,29 @@ impl ControlCenter {
                                 0.72 * (1.0 - curve.ease()(t))
                             })
                             .unwrap_or(0.0);
-                        material_button("theme-palette-btn", ButtonVariant::Text)
-                            .button_size(ButtonSize::ExtraSmall)
-                            .icon(sym("palette").rotate(palette_angle))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .size(px(8.0))
-                                            .rounded_full()
-                                            .bg(color(ColorRole::PRIMARY)),
-                                    )
-                                    .child(palette_name),
-                            )
-                            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
-                                this.next_palette(event.position(), window, cx);
-                            }))
+                        tip_below(
+                            "tip-theme-palette",
+                            format!("切换主题色板（当前：{palette_name}）"),
+                            material_button("theme-palette-btn", ButtonVariant::Text)
+                                .button_size(ButtonSize::ExtraSmall)
+                                .icon(sym("palette").rotate(palette_angle))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .size(px(8.0))
+                                                .rounded_full()
+                                                .bg(color(ColorRole::PRIMARY)),
+                                        )
+                                        .child(palette_name),
+                                )
+                                .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                                    this.next_palette(event.position(), window, cx);
+                                })),
+                        )
                     })
                     .child({
                         let mode_angle = self
@@ -838,20 +866,25 @@ impl ControlCenter {
                                 dir * std::f32::consts::PI * (1.0 - curve.ease()(t))
                             })
                             .unwrap_or(0.0);
-                        IconButton::new(
-                            "theme-mode-btn",
-                            sym(if is_dark { "light_mode" } else { "dark_mode" })
-                                .rotate(mode_angle),
-                            if is_dark {
-                                "切换为浅色主题"
-                            } else {
-                                "切换为深色主题"
-                            },
+                        let mode_label = if is_dark {
+                            "切换为浅色主题"
+                        } else {
+                            "切换为深色主题"
+                        };
+                        tip_below(
+                            "tip-theme-mode",
+                            mode_label,
+                            IconButton::new(
+                                "theme-mode-btn",
+                                sym(if is_dark { "light_mode" } else { "dark_mode" })
+                                    .rotate(mode_angle),
+                                mode_label,
+                            )
+                            .button_size(ButtonSize::ExtraSmall)
+                            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                                this.toggle_mode(event.position(), window, cx);
+                            })),
                         )
-                        .button_size(ButtonSize::ExtraSmall)
-                        .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
-                            this.toggle_mode(event.position(), window, cx);
-                        }))
                     }),
             ),
         )
@@ -1003,7 +1036,9 @@ impl ControlCenter {
                                             )),
                                     ),
                             )
-                            .child(
+                            .child(tip(
+                                "tip-sidebar-logout",
+                                "退出账号",
                                 IconButton::new("sidebar-logout-btn", sym("logout"), "退出账号")
                                     .button_size(ButtonSize::Small)
                                     .disabled(self.snap.logout_pending)
@@ -1011,7 +1046,7 @@ impl ControlCenter {
                                         this.logout_dialog = true;
                                         cx.notify();
                                     })),
-                            ),
+                            )),
                     )
                     .child(
                         div()

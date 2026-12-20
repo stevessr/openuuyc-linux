@@ -6,6 +6,9 @@
 //! - Restricts `--rpc-portal` strictly to loopback addresses.
 //! - Strips `network_secret` when parsing `node` configuration.
 //! - Never auto-pairs UU devices or modifies official UU signaling/transport.
+// Windows currently uses the egui control center and only wires shutdown cleanup
+// plus unit tests until the Windows UI exposes the EasyTier panel.
+#![cfg_attr(windows, allow(dead_code))]
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
