@@ -6,9 +6,6 @@
 //! - Restricts `--rpc-portal` strictly to loopback addresses.
 //! - Strips `network_secret` when parsing `node` configuration.
 //! - Never auto-pairs UU devices or modifies official UU signaling/transport.
-// Windows currently uses the egui control center and only wires shutdown cleanup
-// plus unit tests until the Windows UI exposes the EasyTier panel.
-#![cfg_attr(windows, allow(dead_code))]
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -539,6 +536,34 @@ fn validate_token(raw: &str) -> Result<&str> {
         "标识仅允许 1..128 位字母、数字及 _ . : -"
     );
     Ok(trimmed)
+}
+
+pub fn trusted_binary_location_hint() -> &'static str {
+    #[cfg(windows)]
+    {
+        r"Program Files\EasyTier"
+    }
+    #[cfg(not(windows))]
+    {
+        "/usr/bin 或 /usr/sbin"
+    }
+}
+
+fn missing_binary_message(name: &str) -> String {
+    #[cfg(windows)]
+    {
+        format!(
+            "系统受信任目录（{}）未找到 {name}.exe",
+            trusted_binary_location_hint()
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        format!(
+            "系统受信任目录（{}）未找到 {name}",
+            trusted_binary_location_hint()
+        )
+    }
 }
 
 fn trusted_system_binary(name: &str) -> Option<PathBuf> {
@@ -1122,7 +1147,7 @@ pub async fn fetch_snapshot(rpc_portal_raw: &str) -> EasyTierSnapshot {
         return EasyTierSnapshot {
             rpc_portal,
             state: EasyTierState::Unavailable,
-            error: Some("系统受信任目录（/usr/bin 或 /usr/sbin）未找到 easytier-cli".into()),
+            error: Some(missing_binary_message("easytier-cli")),
             fetched_epoch_secs: now,
             ..Default::default()
         };
@@ -1885,7 +1910,7 @@ pub fn current_managed_status(config: &EasyTierConfig) -> ManagedStatus {
 pub fn start_managed(config: &EasyTierConfig) -> Result<ManagedStatus> {
     let spec = build_managed_launch_spec(config)?;
     let core_bin = trusted_system_binary("easytier-core")
-        .context("系统受信任目录（/usr/bin 或 /usr/sbin）未找到 easytier-core")?;
+        .with_context(|| missing_binary_message("easytier-core"))?;
 
     {
         let mut guard = supervisor()
@@ -2183,7 +2208,7 @@ pub fn request_connector_mutation(
         let rpc = validate_rpc_portal(&rpc_portal)?;
         let clean_url = validate_connector_url(&url)?;
         let cli = trusted_system_binary("easytier-cli")
-            .context("系统受信任目录未找到 easytier-cli")?;
+            .with_context(|| missing_binary_message("easytier-cli"))?;
         let verb = if add { "add" } else { "remove" };
         run_bounded(&cli, &["--rpc-portal", &rpc, "connector", verb, &clean_url]).await?;
         Ok(if add {
@@ -2205,7 +2230,7 @@ pub fn request_port_forward_mutation(
         let rpc = validate_rpc_portal(&rpc_portal)?;
         let (p, bind, dst) = validate_port_forward_args(&proto, &bind_addr, &dst_addr)?;
         let cli = trusted_system_binary("easytier-cli")
-            .context("系统受信任目录未找到 easytier-cli")?;
+            .with_context(|| missing_binary_message("easytier-cli"))?;
         if add {
             run_bounded(
                 &cli,
