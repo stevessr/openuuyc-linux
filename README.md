@@ -502,6 +502,24 @@ sudo pacman -S --needed xdg-desktop-portal-gnome   # KDE 为 xdg-desktop-portal-
 
 经门户采集时，首次被控会弹出一次共享授权，之后记在 `~/.local/share/OpenUUYC/screencast-restore-token`。
 
+KDE 的授权对话框除各块显示器外还会列出「共享完整工作区」「共享区域」「共享虚拟屏」；
+OpenUUYC 按显示器采集，请直接勾选要共享的显示器（可多选）。只授权工作区或区域时，
+画面尺寸与所选显示器对不上的会被明确报错拒绝，不会把整张桌面错当成某一块屏。
+
+如果 KDE 上日志或诊断报 `Portal request didn't succeed with no information`，
+多半是 `~/.config/xdg-desktop-portal/portals.conf` 里的通用 `[preferred]`
+（例如以前为 niri/GNOME 写的 `default = gnome;gtk`）盖过了系统的
+`kde-portals.conf`，把 ScreenCast 分给了没有该接口的 GNOME 后端。给 KDE 单独写一份
+`~/.config/xdg-desktop-portal/kde-portals.conf` 再重启 `xdg-desktop-portal.service`：
+
+```ini
+[preferred]
+default=kde
+org.freedesktop.impl.portal.Settings=kde;gtk;
+org.freedesktop.impl.portal.Secret=kwallet
+org.freedesktop.impl.portal.Notification=plasmanotify
+```
+
 #### 硬件解码 / 编码
 
 - **解码**：H.264 走 VA-API。AMD 用 `mesa`，Intel 用 `intel-media-driver`，NVIDIA 用 `libva-nvidia-driver`（Ubuntu 为 `nvidia-vaapi-driver`；并设 `NVD_BACKEND=direct`）；libva 2.15 以前认不出 NVIDIA 显卡对应的驱动，程序会自行指定，无需设置 `LIBVA_DRIVER_NAME`。

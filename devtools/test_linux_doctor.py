@@ -44,6 +44,18 @@ class DoctorTests(unittest.TestCase):
              patch.object(doctor.subprocess, 'run', side_effect=subprocess.TimeoutExpired('tool', 3)):
             self.assertEqual(doctor.probe(['tool']), 'timeout')
 
+    def test_kde_portal_routing_reports_a_generic_override(self):
+        with tempfile.TemporaryDirectory() as root:
+            config = Path(root) / 'xdg-desktop-portal'
+            config.mkdir()
+            env = {'XDG_CURRENT_DESKTOP': 'KDE'}
+            self.assertEqual(doctor.portal_checks(env, config)[0]['status'], 'ok')
+            (config / 'portals.conf').write_text('[preferred]\ndefault = gnome;gtk\n')
+            self.assertEqual(doctor.portal_checks(env, config)[0]['status'], 'warning')
+            (config / 'kde-portals.conf').write_text('[preferred]\ndefault=kde\n')
+            self.assertEqual(doctor.portal_checks(env, config)[0]['status'], 'ok')
+            self.assertEqual(doctor.portal_checks({'XDG_CURRENT_DESKTOP': 'GNOME'}, config), [])
+
 
 if __name__ == '__main__':
     unittest.main()

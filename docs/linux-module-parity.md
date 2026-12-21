@@ -233,8 +233,9 @@ identifier，同名窗口不会认错）。IPC 给出窗口在其工作区视图
 
 边界：需要应用开启无障碍（GTK/Qt 通常受桌面无障碍开关控制）；AT-SPI 与
 XFixes 的坐标空间在分数缩放、多屏混合缩放下可能不一致；只读文档或未暴露
-EDITABLE 的控件按非输入框处理；KWin 的属性由 Plasma 虚拟键盘驱动，未启用
-虚拟键盘的桌面上它只会给出 false，因此只把 true 当正向信号；Wayland 的
+EDITABLE 的控件按非输入框处理；KWin 6.8 实测即使未启用虚拟键盘
+（`available=false`），`active` 仍随聚焦文本输入变为 true；更老版本若只给
+false，代码也只把 true 当正向信号；Wayland 的
 “聚焦即文本光标”是保守启发式，
 可能在被观看屏幕上没有输入框时仍报文本光标。真实 GTK/Qt 应用与 PICO 智能
 输入法仍待桌面验收。

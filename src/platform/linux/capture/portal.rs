@@ -22,6 +22,7 @@ use super::pipewire::Stream;
 use crate::platform::CompositorLayout;
 use anyhow::{Context, Result, anyhow, bail};
 use ashpd::desktop::PersistMode;
+use ashpd::desktop::ResponseError;
 use ashpd::desktop::screencast::{
     CursorMode, OpenPipeWireRemoteOptions, Screencast, SelectSourcesOptions, SourceType,
     StartCastOptions,
@@ -35,6 +36,13 @@ struct Source {
     node: u32,
     position: Option<(i32, i32)>,
     size: Option<(i32, i32)>,
+    /// The compositor's own name for the output, when the portal provides
+    /// one. KDE sets it to the connector name (`eDP-1`), which is more stable
+    /// than a rectangle on scaled or rotated layouts; synthetic streams
+    /// (`Virtual-…`) carry one too and must not match a physical monitor.
+    mapping_id: Option<String>,
+    /// KDE's "Share virtual screen" source: never a physical monitor.
+    virtual_source: bool,
 }
 
 struct Session {
@@ -85,7 +93,10 @@ impl Session {
             let proxy = Screencast::new()
                 .await
                 .context("桌面没有提供 ScreenCast 门户")?;
-            let session = proxy.create_session(Default::default()).await?;
+            let session = proxy
+                .create_session(Default::default())
+                .await
+                .map_err(|error| portal_failed("创建屏幕共享会话", error))?;
             proxy
                 .select_sources(
                     &session,
@@ -100,15 +111,23 @@ impl Session {
                         .set_persist_mode(PersistMode::ExplicitlyRevoked)
                         .set_restore_token(token.as_deref()),
                 )
-                .await?
-                .response()?;
+                .await
+                .map_err(|error| portal_failed("选择共享屏幕", error))?
+                .response()
+                .map_err(|error| portal_failed("选择共享屏幕", error))?;
             // Without a usable restore token this shows the sharing dialog on
             // this machine and waits for the local user.
             let streams = proxy
                 .start(&session, None, StartCastOptions::default())
-                .await?
+                .await
+                .map_err(|error| portal_failed("开始屏幕共享", error))?
                 .response()
-                .context("本机用户没有同意屏幕共享")?;
+                .map_err(|error| match &error {
+                    ashpd::Error::Response(ResponseError::Cancelled) => {
+                        anyhow!("本机用户没有同意屏幕共享")
+                    }
+                    _ => portal_failed("开始屏幕共享", error),
+                })?;
             let sources = streams
                 .streams()
                 .iter()
@@ -116,6 +135,10 @@ impl Session {
                     node: stream.pipe_wire_node_id(),
                     position: stream.position(),
                     size: stream.size(),
+                    mapping_id: stream.mapping_id().map(str::to_owned),
+                    virtual_source: stream
+                        .source_type()
+                        .is_some_and(|kind| kind == SourceType::Virtual),
                 })
                 .collect::<Vec<_>>();
             let restore = streams.restore_token().map(str::to_owned);
@@ -192,6 +215,32 @@ impl Session {
     }
 }
 
+/// Make a failed portal call say what to check when the backend itself refused.
+/// `ResponseError::Other` is what xdg-desktop-portal reports when the configured
+/// backend lacks the ScreenCast interface (for example a stale user-wide
+/// `portals.conf` routing KDE to the GNOME backend): the raw error is only
+/// "Portal request didn't succeed with no information".
+fn portal_failed(step: &str, error: ashpd::Error) -> anyhow::Error {
+    if !matches!(&error, ashpd::Error::Response(ResponseError::Other)) {
+        return anyhow!("{step}失败：{error}");
+    }
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    if desktop.to_ascii_uppercase().contains("KDE") {
+        anyhow!(
+            "{step}失败：{error}；屏幕共享门户后端没有完成请求。\
+             KDE 需要 xdg-desktop-portal-kde，且 ~/.config/xdg-desktop-portal/portals.conf \
+             不能把 ScreenCast 交给别的后端：可写一份 \
+             ~/.config/xdg-desktop-portal/kde-portals.conf（[preferred] default=kde）\
+             后重启 xdg-desktop-portal.service"
+        )
+    } else {
+        anyhow!(
+            "{step}失败：{error}；屏幕共享门户后端没有完成请求，\
+             请检查 xdg-desktop-portal 的后端配置"
+        )
+    }
+}
+
 /// Why `pick` found no stream for `screen`, in words the user can act on.
 ///
 /// On a scaled desktop a miss is rarely a monitor left out of the grant, and
@@ -203,6 +252,31 @@ fn unmatched(
     layout: Option<&CompositorLayout>,
     wayland: bool,
 ) -> String {
+    if let [only] = sources {
+        let output = layout.and_then(|layout| layout.output(&screen.device_name));
+        let named_for_screen = only.mapping_id.as_deref().is_some_and(|id| {
+            id == screen.device_name
+                || output.is_some_and(|output| output.name.as_deref() == Some(id))
+        });
+        if let Some(id) = only.mapping_id.as_deref()
+            && !named_for_screen
+        {
+            return format!("门户共享的是 {id}，不是所选显示器 {}", screen.device_name);
+        }
+        if let Some(output) = output
+            && only.mapping_id.is_none()
+            && !only.virtual_source
+            && only.position.is_none()
+            && let Some(size) = only.size
+            && !size_close(size, (output.width, output.height))
+        {
+            return format!(
+                "门户共享的画面为 {}×{}，与所选显示器 {} 的 {}×{} 不一致\
+                 （可能选择了完整工作区或区域）；请重新授权并直接选择这块显示器",
+                size.0, size.1, screen.device_name, output.width, output.height
+            );
+        }
+    }
     if sources.len() > 1 && sources.iter().all(|s| s.position.is_none()) {
         return "门户没有给出共享屏幕的位置，无法区分共享的多块屏".to_owned();
     }
@@ -237,25 +311,50 @@ fn unmatched(
 /// rectangle is not the layout's, leaves the screen unmatched, and the caller
 /// reports that rather than capturing a monitor nobody asked for.
 fn pick(sources: &[Source], screen: &Screen, layout: Option<&CompositorLayout>) -> Option<usize> {
+    let output = layout.and_then(|layout| layout.output(&screen.device_name));
+    // A stream that names its output (KDE's `mapping_id`) is paired by that
+    // name directly: the name is the connector both XWayland and the compositor
+    // know, unaffected by scaling or rotation. A stream naming something else
+    // (KDE's virtual screen) is never one of the physical monitors.
+    if let Some(index) = sources.iter().position(|source| {
+        source.mapping_id.as_deref().is_some_and(|id| {
+            id == screen.device_name
+                || output.is_some_and(|output| output.name.as_deref() == Some(id))
+        })
+    }) {
+        return Some(index);
+    }
+    let unnamed = |source: &Source| source.mapping_id.is_none() && !source.virtual_source;
     // A layout that names the monitor is the only thing it is paired by. The
     // display server's rectangle lives in another space on a scaled desktop and
     // can be exactly another monitor's portal rectangle: XWayland on Mutter
     // scales a whole desktop of 200% and 100% monitors by 2, so the second of
     // two 200% monitors sits where the portal puts a 100% third one.
-    if let Some(output) = layout.and_then(|layout| layout.output(&screen.device_name)) {
+    if let Some(output) = output {
         if let Some(index) = sources.iter().position(|s| {
-            s.position == Some((output.left, output.top))
+            unnamed(s)
+                && s.position == Some((output.left, output.top))
                 // The portal and xdg-output each make a whole number of a
                 // fractional logical size, and not always the same way (niri's
                 // portal truncates, smithay's xdg-output rounds), so a size may
                 // be a unit off; a position is a whole layout coordinate and is
                 // never rounded.
-                && s.size.is_some_and(|(width, height)| {
-                    (i64::from(width) - i64::from(output.width)).abs() <= 1
-                        && (i64::from(height) - i64::from(output.height)).abs() <= 1
-                })
+                && s.size
+                    .is_some_and(|size| size_close(size, (output.width, output.height)))
         }) {
             return Some(index);
+        }
+        // One unnamed stream without a position (KDE's full-workspace or
+        // region choice) can only be this monitor when its size really is this
+        // monitor's; a workspace rectangle spanning several screens is not.
+        if let [only] = sources
+            && unnamed(only)
+            && only.position.is_none()
+            && only
+                .size
+                .is_none_or(|size| size_close(size, (output.width, output.height)))
+        {
+            return Some(0);
         }
     } else {
         // No layout to ask (an X11 session) or none that knows the name: the
@@ -264,18 +363,29 @@ fn pick(sources: &[Source], screen: &Screen, layout: Option<&CompositorLayout>) 
             (screen.left, screen.top),
             (screen.width as i32, screen.height as i32),
         );
-        if let Some(index) = sources
-            .iter()
-            .position(|s| s.position == Some(rectangle.0) && s.size == Some(rectangle.1))
-        {
+        if let Some(index) = sources.iter().position(|s| {
+            unnamed(s) && s.position == Some(rectangle.0) && s.size == Some(rectangle.1)
+        }) {
             return Some(index);
         }
-    }
-    match sources {
         // A single shared monitor without geometry can only be this one.
-        [only] if only.position.is_none() => Some(0),
-        _ => None,
+        if let [only] = sources
+            && unnamed(only)
+            && only.position.is_none()
+        {
+            return Some(0);
+        }
     }
+    None
+}
+
+/// Whether a portal rectangle is the monitor's logical geometry. The portal
+/// and xdg-output each make a whole number of a fractional logical size, and
+/// not always the same way (niri's portal truncates, smithay's xdg-output
+/// rounds), so a size may be a unit off; positions are not rounded.
+fn size_close(size: (i32, i32), expected: (u32, u32)) -> bool {
+    (i64::from(size.0) - i64::from(expected.0)).abs() <= 1
+        && (i64::from(size.1) - i64::from(expected.1)).abs() <= 1
 }
 
 impl Drop for Session {
@@ -351,6 +461,28 @@ mod tests {
             node: 0,
             position: Some((x, y)),
             size: Some((width, height)),
+            mapping_id: None,
+            virtual_source: false,
+        }
+    }
+
+    /// A stream KDE named after its output (`eDP-1`).
+    fn named_stream(mapping_id: &str, width: i32, height: i32) -> Source {
+        Source {
+            mapping_id: Some(mapping_id.to_owned()),
+            ..stream(0, 0, width, height)
+        }
+    }
+
+    /// KDE's "Share full Workspace" or "Share region" stream: a rectangle
+    /// with no output name and no layout position.
+    fn region_stream(width: i32, height: i32) -> Source {
+        Source {
+            node: 0,
+            position: None,
+            size: Some((width, height)),
+            mapping_id: None,
+            virtual_source: false,
         }
     }
 
@@ -540,6 +672,8 @@ mod tests {
             node: 0,
             position: None,
             size: None,
+            mapping_id: None,
+            virtual_source: false,
         }];
         assert_eq!(pick(&only, &wanted, None), Some(0));
         let two = [
@@ -547,11 +681,15 @@ mod tests {
                 node: 0,
                 position: None,
                 size: None,
+                mapping_id: None,
+                virtual_source: false,
             },
             Source {
                 node: 1,
                 position: None,
                 size: None,
+                mapping_id: None,
+                virtual_source: false,
             },
         ];
         assert_eq!(pick(&two, &wanted, None), None);
@@ -583,13 +721,87 @@ mod tests {
                 node: 0,
                 position: None,
                 size: None,
+                mapping_id: None,
+                virtual_source: false,
             },
             Source {
                 node: 1,
                 position: None,
                 size: None,
+                mapping_id: None,
+                virtual_source: false,
             },
         ];
         assert!(unmatched(&blind, &wanted, Some(&knows), true).contains("没有给出共享屏幕的位置"));
+    }
+
+    /// KDE names each monitor stream after its output (`mapping_id`). That name
+    /// survives scaling and rotation, so it pairs even when the portal's
+    /// rectangle and the compositor layout disagree.
+    #[test]
+    fn kde_monitor_streams_pair_by_their_output_name() {
+        let sources = [
+            named_stream("DP-1", 1200, 1920),
+            named_stream("HDMI-A-1", 1707, 1067),
+            named_stream("eDP-1", 1707, 1067),
+        ];
+        let layout = layout(vec![
+            output("DP-1", 0, 0, 1200, 1920),
+            output("HDMI-A-1", 1200, 0, 1707, 1067),
+            output("eDP-1", 1200, 1067, 1707, 1067),
+        ]);
+        let wanted = screen("eDP-1", 1800, 1600, 2560, 1600);
+        assert_eq!(pick(&sources, &wanted, Some(&layout)), Some(2));
+        assert_eq!(
+            pick(&sources, &screen("DP-1", 0, 0, 1200, 1920), Some(&layout)),
+            Some(0)
+        );
+        // No layout needed: the connector name is the same identifier the
+        // screen entry carries.
+        assert_eq!(pick(&sources, &wanted, None), Some(2));
+    }
+
+    /// KDE offers "Share full Workspace" and "Share region" in the same
+    /// dialog as the monitors. Their single stream has no position; accepting
+    /// it blindly would capture the whole desktop as if it were the requested
+    /// monitor (and hand the same frames to every screen on a multi-monitor
+    /// desktop). Its size has to match the monitor's logical geometry.
+    #[test]
+    fn kde_workspace_and_region_streams_do_not_impersonate_a_monitor() {
+        let desktop_layout = layout(vec![
+            output("DP-1", 0, 0, 1200, 1920),
+            output("HDMI-A-1", 1200, 0, 1707, 1067),
+            output("eDP-1", 1200, 1067, 1707, 1067),
+        ]);
+        let wanted = screen("eDP-1", 1800, 1600, 2560, 1600);
+        let workspace = [region_stream(2907, 2134)];
+        assert_eq!(pick(&workspace, &wanted, Some(&desktop_layout)), None);
+        let miss = unmatched(&workspace, &wanted, Some(&desktop_layout), true);
+        assert!(miss.contains("完整工作区"), "{miss}");
+        // A region smaller than the monitor is not it either.
+        let region = [region_stream(800, 600)];
+        assert_eq!(pick(&region, &wanted, Some(&desktop_layout)), None);
+        // A single monitor's full workspace is exactly that monitor, so the
+        // KDE choice remains usable on a one-screen desktop.
+        let single_layout = layout(vec![output("eDP-1", 0, 0, 1707, 1067)]);
+        let same_size = [region_stream(1707, 1067)];
+        assert_eq!(pick(&same_size, &wanted, Some(&single_layout)), Some(0));
+    }
+
+    /// KDE's "Share virtual screen" stream carries a `Virtual-…` mapping id
+    /// and must never be taken for a physical monitor even when its size
+    /// happens to match one.
+    #[test]
+    fn kde_virtual_screen_is_not_a_physical_monitor() {
+        let layout = layout(vec![output("eDP-1", 0, 0, 1707, 1067)]);
+        let wanted = screen("eDP-1", 0, 0, 1707, 1067);
+        let source = Source {
+            node: 0,
+            position: None,
+            size: Some((1707, 1067)),
+            mapping_id: Some("Virtual-Virtual".to_owned()),
+            virtual_source: true,
+        };
+        assert_eq!(pick(&[source], &wanted, Some(&layout)), None);
     }
 }

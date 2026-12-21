@@ -69,9 +69,53 @@ def display_checks(env, candidates, run=probe):
     return checks
 
 
+def portal_checks(env, config_dir=None):
+    """KDE routes ScreenCast through the portal frontend's backend config."""
+    if 'KDE' not in env.get('XDG_CURRENT_DESKTOP', '').upper():
+        return []
+    if config_dir is None:
+        base = env.get('XDG_CONFIG_HOME') or (str(Path(env['HOME']) / '.config') if env.get('HOME') else None)
+        config_dir = Path(base) / 'xdg-desktop-portal' if base else None
+    else:
+        config_dir = Path(config_dir)
+    name = 'KDE portal ScreenCast routing'
+    if config_dir is None:
+        return [dict(name=name, status='unavailable', hint='无法确定用户配置目录')]
+    if (config_dir / 'kde-portals.conf').is_file():
+        return [dict(name=name, status='ok')]
+    generic = config_dir / 'portals.conf'
+    if not generic.is_file():
+        return [dict(name=name, status='ok')]
+    try:
+        text = generic.read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return [dict(name=name, status='unavailable', hint='无法读取 ' + str(generic))]
+    section = ''
+    preferred = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith(('#', ';')):
+            continue
+        if line.startswith('[') and line.endswith(']'):
+            section = line[1:-1].strip().lower()
+            continue
+        if section == 'preferred' and '=' in line:
+            key, value = line.split('=', 1)
+            preferred[key.strip()] = value.strip()
+    chosen = preferred.get('org.freedesktop.impl.portal.ScreenCast', preferred.get('default', ''))
+    backends = [item.strip().lower() for item in chosen.split(';') if item.strip()]
+    if 'kde' in backends:
+        return [dict(name=name, status='ok')]
+    return [dict(name=name, status='warning',
+                 hint='~/.config/xdg-desktop-portal/portals.conf 的 [preferred] 覆盖了系统的 kde-portals.conf，'
+                      'ScreenCast 会被交给别的后端；写一份 ~/.config/xdg-desktop-portal/kde-portals.conf'
+                      '（[preferred] default=kde）后重启 xdg-desktop-portal.service')]
+
+
 def inventory(env=None):
     env = dict(os.environ if env is None else env)
     checks = display_checks(env, local_candidates())
+    checks.extend(portal_checks(env))
     for name, argv in [('Wayland connection', ['wayland-info']),
                        ('PipeWire connection', ['pw-cli', 'info', '0']),
                        ('audio server', ['pactl', 'info'])]:
