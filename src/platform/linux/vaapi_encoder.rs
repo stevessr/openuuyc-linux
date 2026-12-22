@@ -18,11 +18,11 @@ use std::rc::Rc;
 
 use cros_libva::{
     BufferType, Context, Display, EncCodedBuffer, EncMiscParameter,
-    EncMiscParameterBufferMaxFrameSize, EncMiscParameterFrameRate, EncMiscParameterRateControl,
-    EncPackedHeaderParameter, EncPictureParameterBufferH264, EncSequenceParameterBufferH264,
-    EncSliceParameterBufferH264, H264EncPicFields, H264EncSeqFields, H264VuiFields,
-    MappedCodedBuffer, Picture, PictureH264, RcFlags, Surface, UsageHint, VAConfigAttrib,
-    VAConfigAttribType, VAEntrypoint, VAProfile,
+    EncMiscParameterBufferMaxFrameSize, EncMiscParameterBufferQualityLevel,
+    EncMiscParameterFrameRate, EncMiscParameterRateControl, EncPackedHeaderParameter,
+    EncPictureParameterBufferH264, EncSequenceParameterBufferH264, EncSliceParameterBufferH264,
+    H264EncPicFields, H264EncSeqFields, H264VuiFields, MappedCodedBuffer, Picture, PictureH264,
+    RcFlags, Surface, UsageHint, VAConfigAttrib, VAConfigAttribType, VAEntrypoint, VAProfile,
 };
 
 use crate::media::encoding::{Encoded, Format, Rate};
@@ -95,6 +95,8 @@ pub(crate) struct Encoder {
     rc_dirty: bool,
     /// The sequence header is re-sent after every IDR.
     sequence_dirty: bool,
+    /// Driver-reported fastest quality level (submitted once with sequence params).
+    quality_level: Option<u32>,
     /// Annex B SPS and PPS, submitted as a raw packed header with the sequence
     /// parameter buffer. Built once, since the driver rejects generating them.
     parameter_sets: Vec<u8>,
@@ -135,8 +137,17 @@ impl Encoder {
                 size.0, size.1
             )));
         }
-        let config = display
-            .create_config(
+        let mut chosen = None;
+        let mut last_error = None;
+        for entrypoint in encode_entrypoints(display) {
+            let headers = match packed_headers(display, entrypoint) {
+                Ok(headers) => headers,
+                Err(error) => {
+                    last_error = Some(error);
+                    continue;
+                }
+            };
+            match display.create_config(
                 vec![
                     // Without an explicit mode i965 defaults to CQP and ignores
                     // the congestion controller's requested bit rate. VBR spends
@@ -158,13 +169,34 @@ impl Encoder {
                     // it up.
                     VAConfigAttrib {
                         type_: VAConfigAttribType::VAConfigAttribEncPackedHeaders,
-                        value: packed_headers(display)?,
+                        value: headers,
                     },
                 ],
                 VAProfile::VAProfileH264High,
-                VAEntrypoint::VAEntrypointEncSlice,
-            )
-            .map_err(|error| EncodeError::Unsupported(error.to_string()))?;
+                entrypoint,
+            ) {
+                Ok(config) => {
+                    let level = quality_level(display, entrypoint);
+                    tracing::info!(
+                        low_power = (entrypoint == VAEntrypoint::VAEntrypointEncSliceLP),
+                        quality_level = ?level,
+                        "VA-API H.264 encode entrypoint selected"
+                    );
+                    chosen = Some((config, level));
+                    break;
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        low_power = (entrypoint == VAEntrypoint::VAEntrypointEncSliceLP),
+                        %error,
+                        "VA-API encode entrypoint rejected"
+                    );
+                    last_error = Some(EncodeError::Unsupported(error.to_string()));
+                }
+            }
+        }
+        let (config, quality_level) = chosen
+            .ok_or_else(|| last_error.unwrap_or_else(|| EncodeError::Unsupported("无可用编码入口".into())))?;
         let mut surfaces = display
             .create_surfaces(
                 RT_FORMAT_YUV420,
@@ -205,6 +237,7 @@ impl Encoder {
             idr_pic_id: 0,
             rc_dirty: true,
             sequence_dirty: true,
+            quality_level,
             parameter_sets,
             upload_time: std::time::Duration::ZERO,
             encode_time: std::time::Duration::ZERO,
@@ -479,6 +512,11 @@ impl Encoder {
                 ),
             ));
             buffers.push(BufferType::EncPackedHeaderData(self.parameter_sets.clone()));
+            if let Some(level) = self.quality_level {
+                buffers.push(BufferType::EncMiscParameter(EncMiscParameter::QualityLevel(
+                    EncMiscParameterBufferQualityLevel::new(level),
+                )));
+            }
             self.sequence_dirty = false;
         }
         if self.rc_dirty {
@@ -639,19 +677,21 @@ impl Encoder {
 /// radeonsi (Mesa 26, VCN) emits packed non-slice headers only when a packed
 /// slice header is submitted as well, so its IDRs carry no SPS. Its slices
 /// follow the packed SPS/PPS it parsed, so these are the right ones to send.
-fn include_parameter_sets(mut encoded: Vec<u8>, parameter_sets: &[u8], idr: bool) -> Vec<u8> {
+fn include_parameter_sets(encoded: Vec<u8>, parameter_sets: &[u8], idr: bool) -> Vec<u8> {
     if !idr {
         return encoded;
     }
-    // A start code followed by an SPS header. Emulation prevention keeps
-    // `00 00 01` out of NAL payloads. No `media::video_format` here: the GPU
-    // conversion probes include this file with a media module of their own.
-    let has_sps = encoded
+    // A start code followed by an SPS header. SPS precedes the IDR slice near
+    // the front of the access unit, so bound the scan instead of walking the
+    // whole multi-megabyte IDR payload on drivers (radeonsi) that omit SPS.
+    let prefix = &encoded[..encoded.len().min(256)];
+    let has_sps = prefix
         .windows(4)
         .any(|window| window[..3] == [0, 0, 1] && window[3] & 0x1f == 7);
     if !has_sps {
-        let mut complete = parameter_sets.to_vec();
-        complete.append(&mut encoded);
+        let mut complete = Vec::with_capacity(parameter_sets.len() + encoded.len());
+        complete.extend_from_slice(parameter_sets);
+        complete.extend_from_slice(&encoded);
         complete
     } else {
         encoded
@@ -710,7 +750,7 @@ fn bgra_to_nv12(
         u32::try_from(pitch).map_err(|_| EncodeError::Backend("行距过大".into()))?,
         yuv::YuvRange::Limited,
         yuv::YuvStandardMatrix::Bt601,
-        yuv::YuvConversionMode::Balanced,
+        yuv::YuvConversionMode::Fast,
     )
     .map_err(|error| EncodeError::Backend(error.to_string()))
 }
@@ -727,21 +767,56 @@ fn invalid_picture() -> PictureH264 {
     )
 }
 
+/// Preferred H.264 encode entrypoints: Intel VDENC (`EncSliceLP`) first for
+/// Gen12+/Xe/Arc and lower EU contention, falling back to `EncSlice` for i965
+/// and AMD radeonsi.
+fn encode_entrypoints(display: &Rc<Display>) -> Vec<VAEntrypoint::Type> {
+    let Ok(available) = display.query_config_entrypoints(VAProfile::VAProfileH264High) else {
+        return vec![VAEntrypoint::VAEntrypointEncSlice];
+    };
+    let mut ordered = Vec::with_capacity(2);
+    for candidate in [
+        VAEntrypoint::VAEntrypointEncSliceLP,
+        VAEntrypoint::VAEntrypointEncSlice,
+    ] {
+        if available.contains(&candidate) {
+            ordered.push(candidate);
+        }
+    }
+    if ordered.is_empty() {
+        ordered.push(VAEntrypoint::VAEntrypointEncSlice);
+    }
+    ordered
+}
+
+/// Queries the driver's quality-level range and selects the fastest level
+/// (matching Windows QSV `TargetUsage: 7`) when more than one level exists.
+fn quality_level(display: &Rc<Display>, entrypoint: VAEntrypoint::Type) -> Option<u32> {
+    let mut attributes = [VAConfigAttrib {
+        type_: VAConfigAttribType::VAConfigAttribEncQualityRange,
+        value: 0,
+    }];
+    display
+        .get_config_attributes(VAProfile::VAProfileH264High, entrypoint, &mut attributes)
+        .ok()?;
+    let range = attributes[0].value;
+    (range != cros_libva::VA_ATTRIB_NOT_SUPPORTED && range > 1).then_some(range)
+}
+
 /// The packed-header modes the driver advertises for H.264 encode.
 ///
 /// `vaCreateConfig` must be told which of them to enable; the sequence mode is
 /// what makes the driver emit SPS/PPS of its own.
-fn packed_headers(display: &Rc<Display>) -> Result<u32, EncodeError> {
+fn packed_headers(
+    display: &Rc<Display>,
+    entrypoint: VAEntrypoint::Type,
+) -> Result<u32, EncodeError> {
     let mut attributes = [VAConfigAttrib {
         type_: VAConfigAttribType::VAConfigAttribEncPackedHeaders,
         value: 0,
     }];
     display
-        .get_config_attributes(
-            VAProfile::VAProfileH264High,
-            VAEntrypoint::VAEntrypointEncSlice,
-            &mut attributes,
-        )
+        .get_config_attributes(VAProfile::VAProfileH264High, entrypoint, &mut attributes)
         .map_err(|error| EncodeError::Unsupported(error.to_string()))?;
     let supported = attributes[0].value;
     if supported == cros_libva::VA_ATTRIB_NOT_SUPPORTED {
@@ -775,6 +850,15 @@ mod tests {
         );
         let p = vec![0, 0, 0, 1, 0x41, 4];
         assert_eq!(include_parameter_sets(p.clone(), &sets, false), p);
+        // Large IDR without SPS in the leading 256 bytes prepends once cleanly.
+        let mut large_idr = vec![0, 0, 0, 1, 0x65];
+        large_idr.resize(1024, 0xaa);
+        let prefixed = include_parameter_sets(large_idr.clone(), &sets, true);
+        assert_eq!(prefixed.len(), sets.len() + large_idr.len());
+        assert_eq!(&prefixed[..sets.len()], &sets);
+        assert_eq!(&prefixed[sets.len()..], &large_idr[..]);
+        // Large IDR that starts with SPS is left untouched.
+        assert_eq!(include_parameter_sets(prefixed.clone(), &sets, true), prefixed);
     }
 
     #[test]

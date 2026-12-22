@@ -64,8 +64,8 @@ pub(in crate::platform::linux::decoder) enum FrameData {
 pub(in crate::platform::linux::decoder) enum Decoded {
     Cpu(Vec<u8>),
     Dmabuf {
-        modifier: u64,
-        planes: [crate::platform::linux::dmabuf::Plane; 2],
+        export: super::display::CachedPrime,
+        is_new: bool,
     },
 }
 
@@ -258,7 +258,8 @@ impl Avc {
         );
         let matrix = iq_matrix(&sps, &pps);
         let mut slice_parameters = SliceParameterBufferH264::new_array();
-        let mut slice_data: Vec<u8> = Vec::new();
+        let total_slice_len: usize = slices.iter().map(|s| s.nal.len()).sum();
+        let mut slice_data: Vec<u8> = Vec::with_capacity(total_slice_len);
         for slice in &slices {
             let offset = u32::try_from(slice_data.len()).map_err(|_| DecodeError::InvalidInput)?;
             slice_data.extend_from_slice(slice.nal);
@@ -287,7 +288,15 @@ impl Avc {
             coded: (pool.width, pool.height),
             visible,
         };
-        let decoded = submit(&context, surface, buffers, self.timestamp, readback);
+        let cached_export = pool.cached_export(index);
+        let decoded = submit(
+            &context,
+            surface,
+            buffers,
+            self.timestamp,
+            readback,
+            cached_export,
+        );
         let (width, height, decoded, surface) = match decoded {
             Ok(decoded) => decoded,
             Err(error) => {
@@ -305,10 +314,18 @@ impl Avc {
                 pool.put(index, surface);
                 FrameData::Cpu(bytes)
             }
-            Decoded::Dmabuf { modifier, planes } => {
+            Decoded::Dmabuf { export, is_new } => {
+                if is_new {
+                    pool.cache_export(index, export.clone());
+                }
+                let pool_id = pool.pool_id;
                 let lease = pool.put_leased(index, surface);
                 FrameData::Dmabuf(crate::platform::linux::dmabuf::DmabufFrame::new(
-                    modifier, planes, lease,
+                    pool_id,
+                    index,
+                    export.modifier,
+                    export.planes,
+                    lease,
                 ))
             }
         };
@@ -607,18 +624,14 @@ fn picture_parameter(
 
 /// VA-API takes the scaling lists in zig-zag order; the parser hands them over
 /// in raster order, the same conversion the DXVA backend does.
+const SCAN_8X8: [usize; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20,
+    13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59,
+    52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+];
+
 fn iq_matrix(sps: &Sps, pps: &Pps) -> IQMatrixBufferH264 {
     const SCAN_4X4: [usize; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
-    let mut scan_8x8 = Vec::with_capacity(64);
-    for sum in 0usize..15 {
-        let mut diagonal: Vec<usize> = (0usize..8)
-            .filter_map(|x| sum.checked_sub(x).filter(|y| *y < 8).map(|y| y * 8 + x))
-            .collect();
-        if sum % 2 == 1 {
-            diagonal.reverse();
-        }
-        scan_8x8.extend(diagonal);
-    }
     let mut lists_4x4 = [[0u8; 16]; 6];
     for (index, list) in lists_4x4.iter_mut().enumerate() {
         let source = select_scaling_list_4x4(index, sps, pps);
@@ -629,8 +642,8 @@ fn iq_matrix(sps: &Sps, pps: &Pps) -> IQMatrixBufferH264 {
     let mut lists_8x8 = [[0u8; 64]; 2];
     for (index, list) in lists_8x8.iter_mut().enumerate() {
         let source = select_scaling_list_8x8(index, sps, pps);
-        for (target, scan) in list.iter_mut().zip(scan_8x8.iter()) {
-            *target = source[*scan] as u8;
+        for (target, scan) in list.iter_mut().zip(SCAN_8X8) {
+            *target = source[scan] as u8;
         }
     }
     IQMatrixBufferH264::new(lists_4x4, lists_8x8)
@@ -994,6 +1007,7 @@ fn submit(
     buffers: Vec<BufferType>,
     timestamp: u64,
     readback: Readback,
+    cached_export: Option<super::display::CachedPrime>,
 ) -> Result<(u32, u32, Decoded, Surface), DecodeError> {
     // A driver-level failure is not worth retrying on the next keyframe; the
     // pool switches decoders immediately on HardwareFailure.
@@ -1034,16 +1048,20 @@ fn submit(
     // does a picture cropped on the left or top: the renderer samples an
     // exported surface from its top-left corner.
     let exported = if crate::platform::linux::dmabuf::enabled() && (x, y) == (0, 0) {
-        let exported = export_nv12(picture.surface());
-        if exported.is_none() {
-            crate::platform::linux::dmabuf::mark_unsupported();
+        if let Some(export) = cached_export {
+            Some((export, false))
+        } else {
+            let exported = export_nv12(picture.surface());
+            if exported.is_none() {
+                crate::platform::linux::dmabuf::mark_unsupported();
+            }
+            exported.map(|export| (export, true))
         }
-        exported
     } else {
         None
     };
     let decoded = match exported {
-        Some((modifier, planes)) => Decoded::Dmabuf { modifier, planes },
+        Some((export, is_new)) => Decoded::Dmabuf { export, is_new },
         None => {
             // vaDeriveImage is optional and several drivers, including the
             // NVIDIA one, refuse it; vaCreateImage + vaGetImage is the
@@ -1067,7 +1085,7 @@ fn submit(
 /// single-buffer NV12 this renderer imports; the caller then reads back on the
 /// CPU. The handles are duplicated because the renderer's import consumes one
 /// per plane while the descriptor keeps the originals alive.
-fn export_nv12(surface: &Surface) -> Option<(u64, [crate::platform::linux::dmabuf::Plane; 2])> {
+fn export_nv12(surface: &Surface) -> Option<super::display::CachedPrime> {
     use crate::platform::linux::dmabuf::Plane;
     let descriptor = match surface.export_prime() {
         Ok(descriptor) => descriptor,
@@ -1097,18 +1115,41 @@ fn export_nv12(surface: &Surface) -> Option<(u64, [crate::platform::linux::dmabu
         return None;
     }
     let object = descriptor.objects.first()?;
+    let fd = std::sync::Arc::new(object.fd.try_clone().ok()?);
     let planes = [
         Plane {
-            fd: object.fd.try_clone().ok()?,
+            fd: std::sync::Arc::clone(&fd),
             offset: u64::from(layer.offset[0]),
             stride: u64::from(layer.pitch[0]),
         },
         Plane {
-            fd: object.fd.try_clone().ok()?,
+            fd,
             offset: u64::from(layer.offset[1]),
             stride: u64::from(layer.pitch[1]),
         },
     ];
-    // The descriptor closes the original fd on drop; the planes own their own.
-    Some((object.drm_format_modifier, planes))
+    Some(super::display::CachedPrime {
+        modifier: object.drm_format_modifier,
+        planes,
+    })
+}
+
+#[cfg(test)]
+mod scan_tests {
+    use super::SCAN_8X8;
+
+    #[test]
+    fn static_scan_8x8_matches_diagonal_traversal() {
+        let mut expected = Vec::with_capacity(64);
+        for sum in 0usize..15 {
+            let mut diagonal: Vec<usize> = (0usize..8)
+                .filter_map(|x| sum.checked_sub(x).filter(|y| *y < 8).map(|y| y * 8 + x))
+                .collect();
+            if sum % 2 == 1 {
+                diagonal.reverse();
+            }
+            expected.extend(diagonal);
+        }
+        assert_eq!(&SCAN_8X8[..], &expected[..]);
+    }
 }

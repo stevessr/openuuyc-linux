@@ -540,9 +540,6 @@ fn read_dmabuf_picture(
         chunk.stride > 0 && format.width > 0 && format.height > 0,
         "DMA-BUF 尺寸或 stride 无效"
     );
-    let size = unsafe { libc::lseek(data.fd as i32, 0, libc::SEEK_END) };
-    let size = u32::try_from(size).context("读取 DMA-BUF 真实大小失败")?;
-    ensure!(size > 0, "空 DMA-BUF");
     let (va_fourcc, drm_fourcc) = match format.format {
         VIDEO_BGRA => (cros_libva::VA_FOURCC_BGRA, u32::from_le_bytes(*b"AR24")),
         VIDEO_BGRX => (cros_libva::VA_FOURCC_BGRX, u32::from_le_bytes(*b"XR24")),
@@ -627,6 +624,9 @@ fn read_dmabuf_picture(
                 },
             }
         }
+        let size = unsafe { libc::lseek(data.fd as i32, 0, libc::SEEK_END) };
+        let size = u32::try_from(size).context("读取 DMA-BUF 真实大小失败")?;
+        ensure!(size > 0, "空 DMA-BUF");
         let descriptor = CaptureImport {
             va_fourcc,
             drm_fourcc,
@@ -989,7 +989,8 @@ impl MemFdMap {
         if size == 0 {
             return Err("MemFd 缓冲大小为 0".into());
         }
-        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(1) as u64;
+        static PAGE_SIZE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let page = *PAGE_SIZE.get_or_init(|| unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(1) as u64);
         let aligned = u64::from(offset) / page * page;
         let start = (u64::from(offset) - aligned) as usize;
         let length = start + size as usize;

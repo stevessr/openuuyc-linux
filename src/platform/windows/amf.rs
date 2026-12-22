@@ -953,38 +953,70 @@ impl Encoder {
                 if keyframe {
                     self.surface_forced_keyframe = true;
                 }
-                let settings: Vec<(&[u8], a::AMFVariantStruct)> =
+                let settings: [(&[u16], a::AMFVariantStruct); 3] =
                     if self.format.codec == Codec::H264 {
-                        vec![
-                            (b"ForcePictureType\0", integer(if keyframe { 2 } else { 0 })),
-                            (b"InsertSPS\0", boolean(keyframe)),
-                            (b"InsertPPS\0", boolean(keyframe)),
-                        ]
-                    } else if self.format.codec == Codec::Av1 {
-                        vec![
+                        static K_FORCE: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
+                        static K_SPS: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
+                        static K_PPS: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
+                        [
                             (
-                                a::AMF_VIDEO_ENCODER_AV1_FORCE_FRAME_TYPE,
-                                integer(if keyframe { 1 } else { 0 }),
+                                K_FORCE.get_or_init(|| wide(b"ForcePictureType\0")).as_slice(),
+                                integer(if keyframe { 2 } else { 0 }),
                             ),
                             (
-                                a::AMF_VIDEO_ENCODER_AV1_FORCE_INSERT_SEQUENCE_HEADER,
+                                K_SPS.get_or_init(|| wide(b"InsertSPS\0")).as_slice(),
+                                boolean(keyframe),
+                            ),
+                            (
+                                K_PPS.get_or_init(|| wide(b"InsertPPS\0")).as_slice(),
                                 boolean(keyframe),
                             ),
                         ]
-                    } else {
-                        vec![
+                    } else if self.format.codec == Codec::Av1 {
+                        static K_FORCE: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
+                        static K_HDR: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
+                        [
                             (
-                                b"HevcForcePictureType\0",
+                                K_FORCE
+                                    .get_or_init(|| wide(a::AMF_VIDEO_ENCODER_AV1_FORCE_FRAME_TYPE))
+                                    .as_slice(),
+                                integer(if keyframe { 1 } else { 0 }),
+                            ),
+                            (
+                                K_HDR
+                                    .get_or_init(|| {
+                                        wide(a::AMF_VIDEO_ENCODER_AV1_FORCE_INSERT_SEQUENCE_HEADER)
+                                    })
+                                    .as_slice(),
+                                boolean(keyframe),
+                            ),
+                            (&[], boolean(false)),
+                        ]
+                    } else {
+                        static K_FORCE: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
+                        static K_HDR: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
+                        [
+                            (
+                                K_FORCE
+                                    .get_or_init(|| wide(b"HevcForcePictureType\0"))
+                                    .as_slice(),
                                 integer(if keyframe { 2 } else { 0 }),
                             ),
-                            (b"HevcInsertHeader\0", boolean(keyframe)),
+                            (
+                                K_HDR.get_or_init(|| wide(b"HevcInsertHeader\0")).as_slice(),
+                                boolean(keyframe),
+                            ),
+                            (&[], boolean(false)),
                         ]
                     };
                 for (name, value) in settings {
+                    if name.is_empty() {
+                        continue;
+                    }
                     check(
                         vt.SetProperty.context("AMF surface SetProperty接口缺失")?(
                             surface.raw(),
-                            wide(name).as_ptr(),
+                            name.as_ptr(),
                             value,
                         ),
                         "force IDR",
@@ -1078,13 +1110,22 @@ impl Encoder {
                 "AMF输出码流无效"
             );
             let mut kind = a::AMFVariantStruct::default();
-            let name = wide(if self.format.codec == Codec::Av1 {
-                a::AMF_VIDEO_ENCODER_AV1_OUTPUT_FRAME_TYPE
+            static K_AV1_TYPE: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
+            static K_H264_TYPE: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
+            static K_HEVC_TYPE: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
+            let name = if self.format.codec == Codec::Av1 {
+                K_AV1_TYPE
+                    .get_or_init(|| wide(a::AMF_VIDEO_ENCODER_AV1_OUTPUT_FRAME_TYPE))
+                    .as_slice()
             } else if self.format.codec == Codec::H264 {
-                b"OutputDataType\0"
+                K_H264_TYPE
+                    .get_or_init(|| wide(b"OutputDataType\0"))
+                    .as_slice()
             } else {
-                b"HevcOutputDataType\0"
-            });
+                K_HEVC_TYPE
+                    .get_or_init(|| wide(b"HevcOutputDataType\0"))
+                    .as_slice()
+            };
             let status = buffer.vt().GetProperty.context("AMF GetProperty接口缺失")?(
                 buffer.raw(),
                 name.as_ptr(),

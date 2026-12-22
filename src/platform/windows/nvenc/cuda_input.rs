@@ -13,12 +13,16 @@ struct Api {
     push: unsafe extern "system" fn(Handle) -> Status,
     pop: unsafe extern "system" fn(*mut Handle) -> Status,
     destroy: unsafe extern "system" fn(Handle) -> Status,
+    set_limit: unsafe extern "system" fn(u32, usize) -> Status,
+    stream_create: unsafe extern "system" fn(*mut Handle, u32) -> Status,
+    stream_destroy: unsafe extern "system" fn(Handle) -> Status,
+    stream_sync: unsafe extern "system" fn(Handle) -> Status,
     free: unsafe extern "system" fn(u64) -> Status,
     unregister: unsafe extern "system" fn(Handle) -> Status,
     map: unsafe extern "system" fn(u32, *mut Handle, Handle) -> Status,
     unmap: unsafe extern "system" fn(u32, *mut Handle, Handle) -> Status,
     array: unsafe extern "system" fn(*mut Handle, Handle, u32, u32) -> Status,
-    copy: unsafe extern "system" fn(*const Copy2d) -> Status,
+    copy_async: unsafe extern "system" fn(*const Copy2d, Handle) -> Status,
     _library: libloading::os::windows::Library,
 }
 // CUDA_MEMCPY2D v2 ABI. Device pointers are 64-bit on supported Windows x64.
@@ -49,6 +53,7 @@ fn check(status: Status, operation: &str) -> Result<()> {
 pub(super) struct Input {
     api: Rc<Api>,
     pub context: Handle,
+    pub stream: Handle,
     pub pointer: u64,
     pub pitch: u32,
     resource: Handle,
@@ -92,12 +97,16 @@ impl Input {
                 push: *library.get(b"cuCtxPushCurrent_v2\0")?,
                 pop: *library.get(b"cuCtxPopCurrent_v2\0")?,
                 destroy: *library.get(b"cuCtxDestroy_v2\0")?,
+                set_limit: *library.get(b"cuCtxSetLimit\0")?,
+                stream_create: *library.get(b"cuStreamCreate\0")?,
+                stream_destroy: *library.get(b"cuStreamDestroy_v2\0")?,
+                stream_sync: *library.get(b"cuStreamSynchronize\0")?,
                 free: *library.get(b"cuMemFree_v2\0")?,
                 unregister: *library.get(b"cuGraphicsUnregisterResource\0")?,
                 map: *library.get(b"cuGraphicsMapResources\0")?,
                 unmap: *library.get(b"cuGraphicsUnmapResources\0")?,
                 array: *library.get(b"cuGraphicsSubResourceGetMappedArray\0")?,
-                copy: *library.get(b"cuMemcpy2D_v2\0")?,
+                copy_async: *library.get(b"cuMemcpy2DAsync_v2\0")?,
                 _library: library,
             });
             check(init(0), "Init")?;
@@ -110,6 +119,7 @@ impl Input {
             let mut input = Self {
                 api,
                 context: ptr::null_mut(),
+                stream: ptr::null_mut(),
                 pointer: 0,
                 pitch: 0,
                 resource: ptr::null_mut(),
@@ -118,8 +128,15 @@ impl Input {
             check(create(&mut input.context, 4, cuda_device), "CtxCreate")?;
             // Creation pushes the context. Pop even if registration/allocation fails.
             let _current = Current(input.api.clone());
+            // Release default stack/printf/heap reservations (~90-120 MiB VRAM).
+            for limit in [0u32, 1, 2] {
+                let _ = (input.api.set_limit)(limit, 0);
+            }
+            // CU_STREAM_NON_BLOCKING = 1
+            check((input.api.stream_create)(&mut input.stream, 1), "StreamCreate")?;
+            // CU_GRAPHICS_REGISTER_FLAGS_READ_ONLY = 1
             check(
-                register(&mut input.resource, texture.as_raw(), 0),
+                register(&mut input.resource, texture.as_raw(), 1),
                 "RegisterResource",
             )?;
             let mut pitch = 0;
@@ -143,13 +160,13 @@ impl Input {
         }
         Ok(Current(self.api.clone()))
     }
-    /// Mapping orders preceding D3D work before this synchronous GPU copy.
+    /// Mapping orders preceding D3D work before this async GPU copy on `self.stream`.
     /// Unmapping orders the next conversion after the copy; CPU pixels never participate.
-    pub fn copy(&self) -> Result<()> {
+    pub fn copy(&self, sync: bool) -> Result<()> {
         unsafe {
             let mut resource = self.resource;
             check(
-                (self.api.map)(1, &mut resource, ptr::null_mut()),
+                (self.api.map)(1, &mut resource, self.stream),
                 "MapResource",
             )?;
             let result = (|| {
@@ -159,24 +176,32 @@ impl Input {
                     "GetMappedArray",
                 )?;
                 check(
-                    (self.api.copy)(&Copy2d {
-                        src_type: 3,
-                        src_array: array,
-                        dst_type: 2,
-                        dst_device: self.pointer,
-                        dst_pitch: self.pitch as usize,
-                        width: self.size.0 as usize * 2,
-                        height: self.size.1 as usize * 3,
-                        ..Default::default()
-                    }),
-                    "Memcpy2D",
+                    (self.api.copy_async)(
+                        &Copy2d {
+                            src_type: 3,
+                            src_array: array,
+                            dst_type: 2,
+                            dst_device: self.pointer,
+                            dst_pitch: self.pitch as usize,
+                            width: self.size.0 as usize * 2,
+                            height: self.size.1 as usize * 3,
+                            ..Default::default()
+                        },
+                        self.stream,
+                    ),
+                    "Memcpy2DAsync",
                 )
             })();
             let unmap = check(
-                (self.api.unmap)(1, &mut resource, ptr::null_mut()),
+                (self.api.unmap)(1, &mut resource, self.stream),
                 "UnmapResource",
             );
-            result.and(unmap)
+            let synced = if sync {
+                check((self.api.stream_sync)(self.stream), "StreamSynchronize")
+            } else {
+                Ok(())
+            };
+            result.and(unmap).and(synced)
         }
     }
 }
@@ -192,6 +217,9 @@ impl Drop for Input {
                 }
                 if self.pointer != 0 {
                     (self.api.free)(self.pointer);
+                }
+                if !self.stream.is_null() {
+                    (self.api.stream_destroy)(self.stream);
                 }
             }
             (self.api.destroy)(self.context);

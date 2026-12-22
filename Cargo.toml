@@ -121,7 +121,7 @@ vt100 = "0.18.1"
 vt100-legacy = { package = "vt100", version = "0.16.2" }
 webrtc = { path = "vendor/webrtc" }
 webrtc-srtp = "0.17.2"
-yuv = "0.8.17"
+yuv = { version = "0.8.17", features = ["fast_mode"] }
 object = { version = "0.37.3", default-features = false, features = ["read_core", "std", "pe"] }
 openuuyc-plugin-api = { path = "plugins/sdk" }
 libloading = "0.8.9"

@@ -154,9 +154,10 @@ pub(super) fn supports_encode() -> bool {
     ]
     .iter()
     .any(|profile| {
-        display
-            .query_config_entrypoints(*profile)
-            .is_ok_and(|entrypoints| entrypoints.contains(&VAEntrypoint::VAEntrypointEncSlice))
+        display.query_config_entrypoints(*profile).is_ok_and(|entrypoints| {
+            entrypoints.contains(&VAEntrypoint::VAEntrypointEncSliceLP)
+                || entrypoints.contains(&VAEntrypoint::VAEntrypointEncSlice)
+        })
     })
 }
 
@@ -167,14 +168,24 @@ const fn attribute(kind: VAConfigAttribType::Type) -> VAConfigAttrib {
     }
 }
 
+static NEXT_POOL_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[derive(Clone)]
+pub(super) struct CachedPrime {
+    pub(super) modifier: u64,
+    pub(super) planes: [crate::platform::linux::dmabuf::Plane; 2],
+}
+
 /// A decode context plus the surfaces its pictures are written into.
 pub(super) struct Pool {
+    pub(super) pool_id: u64,
     pub(super) context: Rc<Context>,
     pub(super) width: u32,
     pub(super) height: u32,
     /// The NV12 image format used to copy pictures out of their surfaces.
     pub(super) nv12: VAImageFormat,
     surfaces: Vec<Option<Surface<()>>>,
+    exports: Vec<Option<CachedPrime>>,
     ids: Vec<VASurfaceID>,
     /// Surfaces still needed as references, by index.
     reserved: Vec<bool>,
@@ -240,18 +251,31 @@ impl Pool {
                 DecodeError::Unsupported
             })?;
         let ids = surfaces.iter().map(Surface::id).collect();
+        let count = surfaces.len();
         Ok(Self {
+            pool_id: NEXT_POOL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             context,
             width,
             height,
             nv12,
-            reserved: vec![false; surfaces.len()],
-            leased: vec![false; surfaces.len()],
+            reserved: vec![false; count],
+            leased: vec![false; count],
             returned: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            exports: vec![None; count],
             surfaces: surfaces.into_iter().map(Some).collect(),
             ids,
             config,
         })
+    }
+
+    pub(super) fn cached_export(&self, index: usize) -> Option<CachedPrime> {
+        self.exports.get(index).and_then(Clone::clone)
+    }
+
+    pub(super) fn cache_export(&mut self, index: usize, export: CachedPrime) {
+        if let Some(slot) = self.exports.get_mut(index) {
+            *slot = Some(export);
+        }
     }
 
     pub(super) fn id(&self, index: usize) -> VASurfaceID {

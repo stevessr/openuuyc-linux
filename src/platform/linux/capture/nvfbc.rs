@@ -210,6 +210,7 @@ pub(super) struct Grab {
     api: &'static Api,
     handle: Handle,
     context: Arc<Context>,
+    stream: cuda::Stream,
     size: (u32, u32),
     cursor: bool,
     /// Copies of the driver's buffer; a copy still held by the encoder or the
@@ -231,6 +232,7 @@ impl Grab {
         );
         let api = api()?;
         let context = cuda::display_context()?;
+        let stream = cuda::Stream::new(&context)?;
         let _current = context.enter()?;
         let mut handle = 0;
         let mut params = CreateHandleParams {
@@ -248,6 +250,7 @@ impl Grab {
             api,
             handle,
             context: context.clone(),
+            stream,
             size,
             cursor,
             pool: Vec::new(),
@@ -287,12 +290,25 @@ impl Grab {
                     h: size.1,
                 },
                 with_cursor: if cursor { TRUE } else { FALSE },
-                // Poll at up to 240 Hz; the grab waits for a new frame.
+                // Poll at up to 240 Hz; prefer event-driven push & direct capture
+                // for fullscreen games, falling back cleanly on older drivers.
                 sampling_rate_ms: 4,
+                push_model: TRUE,
+                allow_direct_capture: TRUE,
                 ..Default::default()
             };
-            let status =
+            let mut status =
                 unsafe { api.functions.create_capture_session.unwrap()(handle, &mut session) };
+            if status != SUCCESS {
+                tracing::debug!(
+                    status,
+                    "NvFBC push_model/allow_direct_capture rejected; retrying compatibility mode"
+                );
+                session.push_model = FALSE;
+                session.allow_direct_capture = FALSE;
+                status =
+                    unsafe { api.functions.create_capture_session.unwrap()(handle, &mut session) };
+            }
             check(api, handle, status, "CreateCaptureSession")?;
             let mut setup = ToCudaSetupParams {
                 version: structure::<ToCudaSetupParams>(1),
@@ -339,14 +355,14 @@ impl Grab {
     /// session's size. `None` when nothing changed.
     pub fn next(&mut self, timeout_ms: u32) -> Result<Option<Arc<Buffer>>> {
         let context = self.context.clone();
-        let _current = context.enter()?;
+        let current = context.enter()?;
         self.bind()?;
-        let result = self.grab(timeout_ms);
+        let result = self.grab(&current, timeout_ms);
         self.release();
         result
     }
 
-    fn grab(&mut self, timeout_ms: u32) -> Result<Option<Arc<Buffer>>> {
+    fn grab(&mut self, current: &cuda::Current<'_>, timeout_ms: u32) -> Result<Option<Arc<Buffer>>> {
         let mut device: DevicePtr = 0;
         let mut info = FrameGrabInfo::default();
         let mut params = ToCudaGrabFrameParams {
@@ -374,13 +390,20 @@ impl Grab {
             Some(buffer) => buffer.clone(),
             None => {
                 ensure!(self.pool.len() < 4, "NvFBC 画面缓冲全部被占用");
-                let buffer = Arc::new(cuda::Buffer::new(&self.context, width, height)?);
+                let buffer = Arc::new(cuda::Buffer::new_with_event(&self.context, width, height)?);
                 self.pool.push(buffer.clone());
                 buffer
             }
         };
-        // The driver reuses its buffer on the next grab; keep a copy.
-        buffer.copy_from_device(device, width as usize * 4)?;
+        // The driver reuses its buffer on the next grab; copy asynchronously on
+        // our dedicated stream and record the buffer's ready event so NVENC
+        // waits on the GPU instead of blocking both threads via cuCtxSynchronize.
+        buffer.copy_from_device_async_in_context(
+            current,
+            device,
+            width as usize * 4,
+            &self.stream,
+        )?;
         Ok(Some(buffer))
     }
 }

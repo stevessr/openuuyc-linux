@@ -214,12 +214,25 @@ impl Picture {
     }
 }
 
+struct CachedDmabuf {
+    luma: wgpu::Texture,
+    chroma: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
+    width: u32,
+    height: u32,
+    modifier: u64,
+    offsets: [u64; 2],
+    strides: [u64; 2],
+}
+
 pub(crate) struct VideoLayer {
     rgba: Program,
     nv12: Program,
     sampler: wgpu::Sampler,
     uniform: wgpu::Buffer,
     frame: Option<Frame>,
+    dmabuf_pool_id: Option<u64>,
+    dmabuf_cache: std::collections::HashMap<(u64, usize), CachedDmabuf>,
 }
 
 impl VideoLayer {
@@ -252,6 +265,8 @@ impl VideoLayer {
             sampler,
             uniform,
             frame: None,
+            dmabuf_pool_id: None,
+            dmabuf_cache: std::collections::HashMap::new(),
         }
     }
 
@@ -267,14 +282,12 @@ impl VideoLayer {
 
     pub(crate) fn clear(&mut self) {
         self.frame = None;
+        self.dmabuf_cache.clear();
+        self.dmabuf_pool_id = None;
     }
 
-    /// Binds an exported dmabuf as the current picture.
-    ///
-    /// The luma and chroma textures alias the decoder's surface, so their
-    /// lease rides along in the frame and is only released when the picture is
-    /// replaced or cleared. Returns `false` when the buffer could not be
-    /// imported, letting the caller fall back to the CPU upload.
+    /// Binds an exported dmabuf as the current picture, reusing cached Vulkan
+    /// imports keyed by `(pool_id, slot)` to eliminate per-frame VM_BIND churn.
     pub(crate) fn upload_dmabuf(
         &mut self,
         device: &wgpu::Device,
@@ -282,6 +295,32 @@ impl VideoLayer {
         width: u32,
         height: u32,
     ) -> bool {
+        let offsets = [frame.planes[0].offset, frame.planes[1].offset];
+        let strides = [frame.planes[0].stride, frame.planes[1].stride];
+        if self.dmabuf_pool_id != Some(frame.pool_id) {
+            self.dmabuf_cache.clear();
+            self.dmabuf_pool_id = Some(frame.pool_id);
+        }
+        let key = (frame.pool_id, frame.slot);
+        if let Some(cached) = self.dmabuf_cache.get(&key)
+            && cached.width == width
+            && cached.height == height
+            && cached.modifier == frame.modifier
+            && cached.offsets == offsets
+            && cached.strides == strides
+        {
+            self.frame = Some(Frame {
+                planes: Planes::Nv12 {
+                    luma: cached.luma.clone(),
+                    chroma: cached.chroma.clone(),
+                },
+                bind_group: cached.bind_group.clone(),
+                width,
+                height,
+                lease: Some(frame.lease()),
+            });
+            return true;
+        }
         let Some(planes) = DmabufPlanes::new(device, frame, width, height) else {
             return false;
         };
@@ -313,6 +352,19 @@ impl VideoLayer {
                 },
             ],
         });
+        self.dmabuf_cache.insert(
+            key,
+            CachedDmabuf {
+                luma: planes.luma.clone(),
+                chroma: planes.chroma.clone(),
+                bind_group: bind_group.clone(),
+                width,
+                height,
+                modifier: frame.modifier,
+                offsets,
+                strides,
+            },
+        );
         self.frame = Some(Frame {
             planes: Planes::Nv12 {
                 luma: planes.luma,
@@ -339,6 +391,10 @@ impl VideoLayer {
             width > 0 && height > 0 && pixels.len() >= (width as usize * height as usize * 4),
             "视频帧尺寸与数据不匹配"
         );
+        if !self.dmabuf_cache.is_empty() {
+            self.dmabuf_cache.clear();
+            self.dmabuf_pool_id = None;
+        }
         let reuse = self
             .frame
             .as_ref()
@@ -401,6 +457,10 @@ impl VideoLayer {
                 && data.len() >= luma_bytes + chroma_width as usize * chroma_height as usize * 2,
             "视频帧尺寸与数据不匹配"
         );
+        if !self.dmabuf_cache.is_empty() {
+            self.dmabuf_cache.clear();
+            self.dmabuf_pool_id = None;
+        }
         let reuse = self
             .frame
             .as_ref()

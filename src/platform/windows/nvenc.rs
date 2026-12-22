@@ -22,6 +22,7 @@ pub(crate) struct Encoder {
     /// Planar 4:4:4 10-bit reaches NVENC through a CUDA copy of the
     /// conversion output; every other format registers the texture itself.
     cuda: Option<cuda_input::Input>,
+    io_streams_bound: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -97,6 +98,12 @@ impl Encoder {
             ),
         };
         let mut session = Session::open(device_type, raw, width, height, rate, format, color)?;
+        let io_streams_bound = match &cuda {
+            Some(input) => session
+                .set_io_cuda_streams(input.stream, input.stream)
+                .unwrap_or(false),
+            None => false,
+        };
         let buffer_format = match (format.chroma, format.depth) {
             (1, 10) => NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_YUV420_10BIT,
             (3, 8) => NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_AYUV,
@@ -128,6 +135,7 @@ impl Encoder {
             registered: Some(registered),
             conversion,
             cuda,
+            io_streams_bound,
         })
     }
     pub(crate) fn maximum_size(&self) -> (u32, u32) {
@@ -162,7 +170,8 @@ impl Encoder {
         timing.stage(0);
         converted?;
         let _current = self.cuda.as_ref().map(|input| input.enter()).transpose()?;
-        let copied = self.cuda.as_ref().map(|input| input.copy()).transpose();
+        let sync = !self.io_streams_bound;
+        let copied = self.cuda.as_ref().map(|input| input.copy(sync)).transpose();
         timing.stage(1);
         copied?;
         let registered = self.registered.as_ref().expect("registered until drop");

@@ -1,8 +1,7 @@
 //! Stable oneVPL D3D11 handles; native Lock/Unlock bind MemId without CPU readback.
-use super::lock;
 use anyhow::{Context, Result, ensure};
 use openuuyc_vpl_sys as v;
-use std::{collections::HashMap, ffi::c_void, ptr, sync::Mutex};
+use std::{collections::HashMap, ffi::c_void, ptr, sync::RwLock};
 use windows::{
     Win32::Graphics::{Direct3D11::*, Dxgi::Common::*},
     core::Interface,
@@ -28,14 +27,14 @@ struct State {
 pub(super) struct Allocator {
     device: ID3D11Device,
     bind_flags: u32,
-    state: Mutex<State>,
+    state: RwLock<State>,
 }
 impl Allocator {
     pub fn new(device: &ID3D11Device, bind_flags: u32) -> Result<Box<Self>> {
         Ok(Box::new(Self {
             device: device.clone(),
             bind_flags,
-            state: Mutex::new(State::default()),
+            state: RwLock::new(State::default()),
         }))
     }
     pub fn callbacks(&mut self) -> v::mfxFrameAllocator {
@@ -52,12 +51,16 @@ impl Allocator {
     pub fn register(&self, texture: ID3D11Texture2D) -> v::mfxMemId {
         let surface = Box::new(Surface::Texture(texture));
         let key = std::ptr::from_ref(&*surface) as usize;
-        lock(&self.state).surfaces.insert(key, surface);
+        self.state
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .surfaces
+            .insert(key, surface);
         key as *mut c_void
     }
     /// Only after ENCODE_Close, with the old input no longer in flight.
     pub fn prepare_reinitialize(&mut self, bind_flags: u32) -> Result<()> {
-        let mut state = lock(&self.state);
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
         ensure!(
             state.allocations.is_empty(),
             "QSV关闭后仍持有原生分配，不能复用会话"
@@ -154,7 +157,7 @@ unsafe extern "C" fn allocate(
             .collect::<Vec<_>>()
             .into_boxed_slice();
         let address = ids.as_mut_ptr();
-        let mut state = lock(&allocator.state);
+        let mut state = allocator.state.write().unwrap_or_else(|e| e.into_inner());
         for (id, surface) in ids.iter().zip(surfaces) {
             state.surfaces.insert(*id as usize, surface);
         }
@@ -175,7 +178,7 @@ unsafe extern "C" fn free(
     ffi(|| unsafe {
         ensure!(!owner.is_null() && !response.is_null(), "QSV Free空参数");
         let allocator = &*owner.cast::<Allocator>();
-        let mut state = lock(&allocator.state);
+        let mut state = allocator.state.write().unwrap_or_else(|e| e.into_inner());
         let ids = state
             .allocations
             .remove(&((*response).mids as usize))
@@ -195,7 +198,10 @@ unsafe extern "C" fn handle(
 ) -> v::mfxStatus {
     ffi(|| unsafe {
         ensure!(!owner.is_null() && !out.is_null(), "QSV GetHDL空参数");
-        let state = lock(&(*owner.cast::<Allocator>()).state);
+        let state = (*owner.cast::<Allocator>())
+            .state
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let surface = state
             .surfaces
             .get(&(id as usize))
@@ -215,7 +221,10 @@ unsafe extern "C" fn map(
     ffi(|| unsafe {
         ensure!(!owner.is_null() && !out.is_null(), "QSV Lock空参数");
         ensure!(
-            lock(&(*owner.cast::<Allocator>()).state)
+            (*owner.cast::<Allocator>())
+                .state
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
                 .surfaces
                 .contains_key(&(id as usize)),
             "QSV未知内存句柄"
@@ -232,7 +241,10 @@ unsafe extern "C" fn unmap(
     ffi(|| unsafe {
         ensure!(!owner.is_null(), "QSV Unlock空参数");
         ensure!(
-            lock(&(*owner.cast::<Allocator>()).state)
+            (*owner.cast::<Allocator>())
+                .state
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
                 .surfaces
                 .contains_key(&(id as usize)),
             "QSV未知内存句柄"

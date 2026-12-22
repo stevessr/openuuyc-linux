@@ -86,6 +86,17 @@ struct Api {
         unsafe extern "C" fn(*mut DevicePtr, *mut usize, usize, usize, c_uint) -> CuResult,
     mem_free: unsafe extern "C" fn(DevicePtr) -> CuResult,
     memcpy_2d: unsafe extern "C" fn(*const Memcpy2d) -> CuResult,
+    memcpy_2d_async: unsafe extern "C" fn(*const Memcpy2d, *mut c_void) -> CuResult,
+    stream_create: unsafe extern "C" fn(*mut *mut c_void, c_uint) -> CuResult,
+    stream_destroy: unsafe extern "C" fn(*mut c_void) -> CuResult,
+    stream_synchronize: unsafe extern "C" fn(*mut c_void) -> CuResult,
+    stream_wait_event: unsafe extern "C" fn(*mut c_void, *mut c_void, c_uint) -> CuResult,
+    event_create: unsafe extern "C" fn(*mut *mut c_void, c_uint) -> CuResult,
+    event_destroy: unsafe extern "C" fn(*mut c_void) -> CuResult,
+    event_record: unsafe extern "C" fn(*mut c_void, *mut c_void) -> CuResult,
+    event_synchronize: unsafe extern "C" fn(*mut c_void) -> CuResult,
+    mem_host_alloc: unsafe extern "C" fn(*mut *mut c_void, usize, c_uint) -> CuResult,
+    mem_free_host: unsafe extern "C" fn(*mut c_void) -> CuResult,
     import_external_memory:
         unsafe extern "C" fn(*mut *mut c_void, *const ExternalHandleDesc) -> CuResult,
     external_memory_mapped_buffer:
@@ -151,6 +162,17 @@ fn load() -> Result<Api> {
             mem_alloc_pitch: symbol!("cuMemAllocPitch_v2"),
             mem_free: symbol!("cuMemFree_v2"),
             memcpy_2d: symbol!("cuMemcpy2D_v2"),
+            memcpy_2d_async: symbol!("cuMemcpy2DAsync_v2"),
+            stream_create: symbol!("cuStreamCreate"),
+            stream_destroy: symbol!("cuStreamDestroy_v2"),
+            stream_synchronize: symbol!("cuStreamSynchronize"),
+            stream_wait_event: symbol!("cuStreamWaitEvent"),
+            event_create: symbol!("cuEventCreate"),
+            event_destroy: symbol!("cuEventDestroy_v2"),
+            event_record: symbol!("cuEventRecord"),
+            event_synchronize: symbol!("cuEventSynchronize"),
+            mem_host_alloc: symbol!("cuMemHostAlloc"),
+            mem_free_host: symbol!("cuMemFreeHost"),
             import_external_memory: symbol!("cuImportExternalMemory"),
             external_memory_mapped_buffer: symbol!("cuExternalMemoryGetMappedBuffer"),
             destroy_external_memory: symbol!("cuDestroyExternalMemory"),
@@ -329,6 +351,159 @@ impl Drop for Current<'_> {
     }
 }
 
+/// Non-blocking CUDA stream for async host/device copies and NVENC interop.
+pub(crate) struct Stream {
+    context: Arc<Context>,
+    raw: *mut c_void,
+}
+unsafe impl Send for Stream {}
+impl Stream {
+    const NON_BLOCKING: c_uint = 1;
+
+    pub fn new(context: &Arc<Context>) -> Result<Self> {
+        let api = context.api;
+        let _current = context.enter()?;
+        let mut raw = std::ptr::null_mut();
+        check(
+            api,
+            unsafe { (api.stream_create)(&mut raw, Self::NON_BLOCKING) },
+            "cuStreamCreate",
+        )?;
+        Ok(Self {
+            context: context.clone(),
+            raw,
+        })
+    }
+
+    pub fn raw(&self) -> *mut c_void {
+        self.raw
+    }
+
+    pub fn synchronize_in_context(&self, _current: &Current<'_>) -> Result<()> {
+        let api = self.context.api;
+        check(
+            api,
+            unsafe { (api.stream_synchronize)(self.raw) },
+            "cuStreamSynchronize",
+        )
+    }
+
+    pub fn wait_event_in_context(&self, _current: &Current<'_>, event: &Event) -> Result<()> {
+        let api = self.context.api;
+        check(
+            api,
+            unsafe { (api.stream_wait_event)(self.raw, event.raw, 0) },
+            "cuStreamWaitEvent",
+        )
+    }
+}
+impl Drop for Stream {
+    fn drop(&mut self) {
+        if !self.raw.is_null()
+            && let Ok(_current) = self.context.enter()
+        {
+            unsafe { (self.context.api.stream_destroy)(self.raw) };
+        }
+    }
+}
+
+/// Timing-disabled CUDA event synchronizing async producer/consumer streams.
+pub(crate) struct Event {
+    context: Arc<Context>,
+    raw: *mut c_void,
+}
+unsafe impl Send for Event {}
+unsafe impl Sync for Event {}
+impl Event {
+    const DISABLE_TIMING: c_uint = 2;
+
+    pub fn new(context: &Arc<Context>) -> Result<Self> {
+        let api = context.api;
+        let _current = context.enter()?;
+        let mut raw = std::ptr::null_mut();
+        check(
+            api,
+            unsafe { (api.event_create)(&mut raw, Self::DISABLE_TIMING) },
+            "cuEventCreate",
+        )?;
+        Ok(Self {
+            context: context.clone(),
+            raw,
+        })
+    }
+
+    pub fn record_in_context(&self, _current: &Current<'_>, stream: &Stream) -> Result<()> {
+        let api = self.context.api;
+        check(
+            api,
+            unsafe { (api.event_record)(self.raw, stream.raw) },
+            "cuEventRecord",
+        )
+    }
+
+    pub fn synchronize_in_context(&self, _current: &Current<'_>) -> Result<()> {
+        let api = self.context.api;
+        check(
+            api,
+            unsafe { (api.event_synchronize)(self.raw) },
+            "cuEventSynchronize",
+        )
+    }
+}
+impl Drop for Event {
+    fn drop(&mut self) {
+        if !self.raw.is_null()
+            && let Ok(_current) = self.context.enter()
+        {
+            unsafe { (self.context.api.event_destroy)(self.raw) };
+        }
+    }
+}
+
+/// Page-locked write-combined host staging buffer for fast PCIe DMA uploads.
+pub(crate) struct PinnedHost {
+    context: Arc<Context>,
+    ptr: *mut u8,
+    len: usize,
+}
+unsafe impl Send for PinnedHost {}
+impl PinnedHost {
+    const WRITECOMBINE: c_uint = 4;
+
+    pub fn new(context: &Arc<Context>, len: usize) -> Result<Self> {
+        let api = context.api;
+        let _current = context.enter()?;
+        let mut ptr = std::ptr::null_mut();
+        check(
+            api,
+            unsafe { (api.mem_host_alloc)(&mut ptr, len, Self::WRITECOMBINE) },
+            "cuMemHostAlloc",
+        )?;
+        Ok(Self {
+            context: context.clone(),
+            ptr: ptr.cast::<u8>(),
+            len,
+        })
+    }
+
+    pub fn as_ptr(&self) -> *const c_void {
+        self.ptr.cast()
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+}
+impl Drop for PinnedHost {
+    fn drop(&mut self) {
+        if !self.ptr.is_null()
+            && let Ok(_current) = self.context.enter()
+        {
+            unsafe { (self.context.api.mem_free_host)(self.ptr.cast()) };
+        }
+    }
+}
+
 /// A pitched 2D allocation of 32-bit pixels in device memory.
 pub(crate) struct Buffer {
     context: Arc<Context>,
@@ -336,6 +511,8 @@ pub(crate) struct Buffer {
     pub pitch: usize,
     pub width: u32,
     pub height: u32,
+    /// Optional completion event recorded by async producers (NvFBC).
+    ready: Option<Event>,
     /// The imported dma-buf, when the pointer belongs to one. Its mapping is
     /// released with the external memory object, not on its own.
     external: Option<usize>,
@@ -343,6 +520,20 @@ pub(crate) struct Buffer {
 
 impl Buffer {
     pub fn new(context: &Arc<Context>, width: u32, height: u32) -> Result<Self> {
+        Self::alloc(context, width, height, None)
+    }
+
+    pub fn new_with_event(context: &Arc<Context>, width: u32, height: u32) -> Result<Self> {
+        let event = Event::new(context)?;
+        Self::alloc(context, width, height, Some(event))
+    }
+
+    fn alloc(
+        context: &Arc<Context>,
+        width: u32,
+        height: u32,
+        ready: Option<Event>,
+    ) -> Result<Self> {
         let api = context.api;
         let _current = context.enter()?;
         let (mut ptr, mut pitch) = (0, 0);
@@ -365,8 +556,13 @@ impl Buffer {
             pitch,
             width,
             height,
+            ready,
             external: None,
         })
+    }
+
+    pub fn ready_event(&self) -> Option<&Event> {
+        self.ready.as_ref()
     }
 
     /// Imports a Linux dma-buf as a pitched device buffer. Nothing is copied:
@@ -419,6 +615,7 @@ impl Buffer {
             pitch,
             width,
             height,
+            ready: None,
             external: Some(memory as usize),
         })
     }
@@ -465,8 +662,69 @@ impl Buffer {
         })
     }
 
+    /// Async host-to-device copy on `stream` within an already-current context.
+    pub fn upload_async_in_context(
+        &self,
+        _current: &Current<'_>,
+        src: *const c_void,
+        row: usize,
+        stream: &Stream,
+    ) -> Result<()> {
+        let copy = Memcpy2d {
+            src_memory_type: MEMORY_HOST,
+            src_host: src,
+            src_pitch: row,
+            dst_memory_type: MEMORY_DEVICE,
+            dst_device: self.ptr,
+            dst_pitch: self.pitch,
+            width_in_bytes: row,
+            height: self.height as usize,
+            ..Default::default()
+        };
+        check(
+            self.context.api,
+            unsafe { (self.context.api.memcpy_2d_async)(&copy, stream.raw()) },
+            "cuMemcpy2DAsync",
+        )
+    }
+
+    /// Async device-to-device copy on `stream` within an already-current context.
+    /// Records `self.ready` when present so downstream consumers wait without a CPU stall.
+    pub fn copy_from_device_async_in_context(
+        &self,
+        current: &Current<'_>,
+        source: DevicePtr,
+        pitch: usize,
+        stream: &Stream,
+    ) -> Result<()> {
+        let copy = Memcpy2d {
+            src_memory_type: MEMORY_DEVICE,
+            src_device: source,
+            src_pitch: pitch,
+            dst_memory_type: MEMORY_DEVICE,
+            dst_device: self.ptr,
+            dst_pitch: self.pitch,
+            width_in_bytes: self.width as usize * 4,
+            height: self.height as usize,
+            ..Default::default()
+        };
+        check(
+            self.context.api,
+            unsafe { (self.context.api.memcpy_2d_async)(&copy, stream.raw()) },
+            "cuMemcpy2DAsync",
+        )?;
+        if let Some(event) = &self.ready {
+            event.record_in_context(current, stream)?;
+        }
+        Ok(())
+    }
+
     /// Read back as tightly packed BGRA.
     pub fn download(&self) -> Result<Vec<u8>> {
+        if let Some(event) = &self.ready {
+            let current = self.context.enter()?;
+            event.synchronize_in_context(&current)?;
+        }
         let row = self.width as usize * 4;
         let mut pixels = vec![0u8; row * self.height as usize];
         self.copy(Memcpy2d {
@@ -502,6 +760,16 @@ impl Drop for Buffer {
 /// on that GPU. Matched through the PCI address of the DRM card with a
 /// connected output; the first device when that cannot be told.
 pub(crate) fn display_context() -> Result<Arc<Context>> {
+    static ORDINAL: OnceLock<Result<c_int, String>> = OnceLock::new();
+    let ordinal = ORDINAL
+        .get_or_init(|| find_display_device().map_err(|e| format!("{e:#}")))
+        .as_ref()
+        .copied()
+        .map_err(|e| anyhow!("{e}"))?;
+    Context::shared(ordinal)
+}
+
+fn find_display_device() -> Result<c_int> {
     let connected = std::fs::read_dir("/sys/class/drm")
         .into_iter()
         .flatten()
@@ -531,8 +799,8 @@ pub(crate) fn display_context() -> Result<Arc<Context>> {
                 .to_ascii_lowercase()
                 .ends_with(slot.as_str())
         }) {
-            return Ok(context);
+            return Ok(ordinal);
         }
     }
-    Context::shared(devices[0])
+    Ok(devices[0])
 }

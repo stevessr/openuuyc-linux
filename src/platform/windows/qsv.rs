@@ -328,6 +328,7 @@ impl Encoder {
         resources
             .allocator
             .prepare_reinitialize(conversion.bind_flags())?;
+        let reused_buffer = std::mem::take(&mut active.buffer);
         drop(self.active.take());
         self.active = Some(Active::create(
             device,
@@ -336,7 +337,7 @@ impl Encoder {
             rate,
             conversion,
             None,
-            Some((resources, maximum)),
+            Some((resources, maximum, reused_buffer)),
         )?);
         self.size = size;
         self.format = format;
@@ -574,7 +575,7 @@ impl Active {
             Extensions,
             super::encoder_rate::Controller,
         )>,
-        reuse: Option<(Resources, Option<(u32, u32)>)>,
+        reuse: Option<(Resources, Option<(u32, u32)>, Vec<u8>)>,
     ) -> Result<Self> {
         let started = std::time::Instant::now();
         ensure!(
@@ -583,9 +584,9 @@ impl Active {
         );
         unsafe {
             let reused_session = reuse.is_some();
-            let (resources, cached_maximum) = match reuse {
-                Some((resources, maximum)) => (resources, maximum),
-                None => (Resources::new(device, conversion.bind_flags())?, None),
+            let (resources, cached_maximum, mut reused_buffer) = match reuse {
+                Some((resources, maximum, buffer)) => (resources, maximum, buffer),
+                None => (Resources::new(device, conversion.bind_flags())?, None, Vec::new()),
             };
             let session = &resources.session;
             let mut version = v::mfxVersion::default();
@@ -612,7 +613,13 @@ impl Active {
                     v::MFX_PROFILE_AV1_MAIN
                 } as u16;
             }
-            mfx.LowPower = if format.codec == Codec::H265 { 16 } else { 0 };
+            // Prefer Intel VDENC fixed-function silicon for both H.264 and H.265;
+            // Query/Init fall back cleanly to LowPower = 32 (OFF) if unsupported.
+            mfx.LowPower = if matches!(format.codec, Codec::H264 | Codec::H265) {
+                16
+            } else {
+                0
+            };
             mfx.FrameInfo = v::mfxFrameInfo {
                 FourCC: fourcc(format),
                 ChromaFormat: format.chroma.into(),
@@ -656,10 +663,12 @@ impl Active {
             queried_extensions.bind(&mut queried);
             let mut status = v::MFXVideoENCODE_Query(session.session, &mut params, &mut queried);
             if (status < 0 || validate(&queried, size, format).is_err())
-                && format.codec == Codec::H265
+                && matches!(format.codec, Codec::H264 | Codec::H265)
             {
                 params.__bindgen_anon_1.mfx.LowPower = 32;
-                extensions.three.LowDelayBRC = 32;
+                if format.codec == Codec::H265 {
+                    extensions.three.LowDelayBRC = 32;
+                }
                 queried = params;
                 queried_extensions = extensions.clone();
                 queried_extensions.bind(&mut queried);
@@ -679,6 +688,10 @@ impl Active {
             let mut surface = Box::<v::mfxFrameSurface1>::default();
             surface.Info = params.__bindgen_anon_1.mfx.FrameInfo;
             surface.Data.MemId = resources.allocator.register(conversion.output.clone());
+            let needed = output_capacity(size, format, &params)?;
+            if reused_buffer.len() < needed {
+                reused_buffer.resize(needed, 0);
+            }
             let mut this = Self {
                 size,
                 resources: Some(resources),
@@ -686,7 +699,7 @@ impl Active {
                 params,
                 surface,
                 conversion,
-                buffer: vec![0; output_capacity(size, format, &params)?],
+                buffer: reused_buffer,
                 rate,
                 rate_control,
                 maximum: size,
@@ -701,12 +714,14 @@ impl Active {
             let init_started = std::time::Instant::now();
             let mut status = v::MFXVideoENCODE_Init(this.raw(), &mut this.params);
             if status < 0
-                && format.codec == Codec::H265
+                && matches!(format.codec, Codec::H264 | Codec::H265)
                 && this.params.__bindgen_anon_1.mfx.LowPower == 16
             {
                 v::MFXVideoENCODE_Close(this.raw());
                 this.params.__bindgen_anon_1.mfx.LowPower = 32;
-                this.extensions.three.LowDelayBRC = 32;
+                if format.codec == Codec::H265 {
+                    this.extensions.three.LowDelayBRC = 32;
+                }
                 this.extensions.bind(&mut this.params);
                 let mut queried = this.params;
                 let mut queried_extensions = this.extensions.clone();
@@ -1297,12 +1312,16 @@ fn supports_reset_option(session: v::mfxSession, format: Format) -> bool {
     };
     query.__bindgen_anon_1.mfx.CodecId = codec(format);
     let status = unsafe { v::MFXVideoENCODE_Query(session, ptr::null_mut(), &mut query) };
+    let supported = status == 0
+        || (status == v::mfxStatus_MFX_WRN_INCOMPATIBLE_VIDEO_PARAM
+            && option.StartNewSequence != 0);
     tracing::debug!(
         status,
-        supported = status == 0,
+        start_new_sequence = option.StartNewSequence,
+        supported,
         "QSV sequence-reset option support"
     );
-    status == 0
+    supported
 }
 fn set_live_rate(params: &mut v::mfxVideoParam, rate: Rate) -> Result<()> {
     if !av1_buffer_fits(params, rate) {

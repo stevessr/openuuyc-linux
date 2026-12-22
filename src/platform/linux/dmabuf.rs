@@ -14,10 +14,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// One NV12 plane of an exported surface.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Plane {
-    /// An independent handle to the dmabuf, so Vulkan can take ownership.
-    pub(crate) fd: OwnedFd,
+    /// Shared handle to the dmabuf; duplicated only on Vulkan import cache miss.
+    pub(crate) fd: Arc<OwnedFd>,
     pub(crate) offset: u64,
     pub(crate) stride: u64,
 }
@@ -32,6 +32,8 @@ impl Plane {
 /// An NV12 picture exported as one dmabuf with two planes.
 #[derive(Debug)]
 pub(crate) struct DmabufFrame {
+    pub(crate) pool_id: u64,
+    pub(crate) slot: usize,
     pub(crate) modifier: u64,
     pub(crate) planes: [Plane; 2],
     /// Returns the decoder's surface to its pool once the picture is dropped.
@@ -39,8 +41,16 @@ pub(crate) struct DmabufFrame {
 }
 
 impl DmabufFrame {
-    pub(crate) fn new(modifier: u64, planes: [Plane; 2], lease: SurfaceLease) -> Self {
+    pub(crate) fn new(
+        pool_id: u64,
+        slot: usize,
+        modifier: u64,
+        planes: [Plane; 2],
+        lease: SurfaceLease,
+    ) -> Self {
         Self {
+            pool_id,
+            slot,
             modifier,
             planes,
             lease,

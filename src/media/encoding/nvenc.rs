@@ -11,6 +11,7 @@ use openuuyc_nvenc_sys as nv;
 use std::{
     ffi::{CStr, c_void},
     ptr,
+    sync::{Arc, OnceLock},
 };
 
 pub(crate) use nv::{NV_ENC_BUFFER_FORMAT, NV_ENC_DEVICE_TYPE, NV_ENC_INPUT_RESOURCE_TYPE};
@@ -26,6 +27,11 @@ pub(crate) struct Api {
     version: u32,
     _library: Library,
 }
+
+// SAFETY: `Api` holds only the loaded driver library handle and immutable
+// function pointers initialized before publication.
+unsafe impl Send for Api {}
+unsafe impl Sync for Api {}
 
 impl Api {
     fn open_library() -> Result<(
@@ -60,10 +66,22 @@ impl Api {
             reason = "Linux probes NVENC driver availability with Api::load()."
         )
     )]
-    pub fn load() -> Result<Self> {
+    pub fn load() -> Result<Arc<Self>> {
         Self::load_for(Codec::H264)
     }
-    pub fn load_for(codec: Codec) -> Result<Self> {
+    pub fn load_for(codec: Codec) -> Result<Arc<Self>> {
+        static STANDARD: OnceLock<Result<Arc<Api>, String>> = OnceLock::new();
+        static AV1: OnceLock<Result<Arc<Api>, String>> = OnceLock::new();
+        let slot = if codec == Codec::Av1 {
+            &AV1
+        } else {
+            &STANDARD
+        };
+        slot.get_or_init(|| Self::load_uncached(codec).map(Arc::new).map_err(|e| format!("{e:#}")))
+            .clone()
+            .map_err(|e| anyhow::anyhow!("{e}"))
+    }
+    fn load_uncached(codec: Codec) -> Result<Self> {
         unsafe {
             let (maximum, create, library) = Self::open_library()?;
             let mut supported = 0;
@@ -237,9 +255,14 @@ pub(crate) struct Registered(nv::NV_ENC_REGISTERED_PTR, u32);
 pub(crate) struct Session {
     diagnostics: timing::Diagnostics,
     rate_control: super::rate::Controller,
-    api: Api,
+    api: Arc<Api>,
     session: *mut c_void,
     bitstream: nv::NV_ENC_OUTPUT_PTR,
+    #[cfg(windows)]
+    async_event: Option<windows::Win32::Foundation::HANDLE>,
+    /// Pinned storage for `CUstream` handles registered with `nvEncSetIOCudaStreams`,
+    /// which expects pointers *to* the stream handles (`NV_ENC_CUSTREAM_PTR`).
+    io_streams: Option<Box<[*mut c_void; 2]>>,
     config: nv::NV_ENC_CONFIG,
     init: nv::NV_ENC_INITIALIZE_PARAMS,
     index: u32,
@@ -291,6 +314,9 @@ impl Session {
             api,
             session: ptr::null_mut(),
             bitstream: ptr::null_mut(),
+            #[cfg(windows)]
+            async_event: None,
+            io_streams: None,
             config: nv::NV_ENC_CONFIG::default(),
             init: nv::NV_ENC_INITIALIZE_PARAMS::default(),
             index: 0,
@@ -372,20 +398,65 @@ impl Session {
             init.frameRateNum = fps;
             init.frameRateDen = 1;
             init.enablePTD = 1;
-            init.enableEncodeAsync = 0;
+            #[cfg(windows)]
+            let pending_event = {
+                let mut query = nv::NV_ENC_CAPS_PARAM::default();
+                query.version = encoder.api.structure(1, false);
+                query.capsToQuery = nv::NV_ENC_CAPS::NV_ENC_CAPS_ASYNC_ENCODE_SUPPORT;
+                let mut value = 0;
+                let supported = f.nvEncRegisterAsyncEvent.is_some()
+                    && f.nvEncUnregisterAsyncEvent.is_some()
+                    && f.nvEncGetEncodeCaps.unwrap()(
+                        encoder.session,
+                        codec_guid(format),
+                        &mut query,
+                        &mut value,
+                    ) == nv::NVENCSTATUS::NV_ENC_SUCCESS
+                    && value != 0;
+                if supported {
+                    windows::Win32::System::Threading::CreateEventW(None, false, false, None).ok()
+                } else {
+                    None
+                }
+            };
+            #[cfg(not(windows))]
+            let use_async = false;
+            #[cfg(windows)]
+            let use_async = pending_event.is_some();
+            init.enableEncodeAsync = u32::from(use_async);
             init.set_enableOutputInVidmem(0);
             init.set_splitEncodeMode(0);
             init.maxEncodeWidth = width;
             init.maxEncodeHeight = height;
             init.tuningInfo = tuning;
             init.encodeConfig = &mut encoder.config;
-            encoder.api.check(
-                encoder.session,
-                f.nvEncInitializeEncoder.unwrap()(encoder.session, &mut init),
-                "InitializeEncoder",
-            )?;
+            let init_status = f.nvEncInitializeEncoder.unwrap()(encoder.session, &mut init);
+            if init_status != nv::NVENCSTATUS::NV_ENC_SUCCESS {
+                #[cfg(windows)]
+                if let Some(event) = pending_event {
+                    let _ = windows::Win32::Foundation::CloseHandle(event);
+                }
+                encoder
+                    .api
+                    .check(encoder.session, init_status, "InitializeEncoder")?;
+            }
             init.encodeConfig = ptr::null_mut();
             encoder.init = init;
+            #[cfg(windows)]
+            if let Some(event) = pending_event {
+                let mut event_params = nv::NV_ENC_EVENT_PARAMS::default();
+                event_params.version = encoder.api.structure(1, false);
+                event_params.completionEvent = event.0;
+                let status =
+                    f.nvEncRegisterAsyncEvent.unwrap()(encoder.session, &mut event_params);
+                if status != nv::NVENCSTATUS::NV_ENC_SUCCESS {
+                    let _ = windows::Win32::Foundation::CloseHandle(event);
+                    encoder
+                        .api
+                        .check(encoder.session, status, "RegisterAsyncEvent")?;
+                }
+                encoder.async_event = Some(event);
+            }
             let mut buffer = nv::NV_ENC_CREATE_BITSTREAM_BUFFER::default();
             buffer.version = encoder.api.structure(1, false);
             encoder.api.check(
@@ -445,6 +516,42 @@ impl Session {
     pub fn unregister(&self, registered: Registered) {
         unsafe {
             self.api.functions.nvEncUnregisterResource.unwrap()(self.session, registered.0);
+        }
+    }
+
+    /// Binds CUDA input/output streams to the session when supported (API >= 9.0).
+    ///
+    /// `nvEncSetIOCudaStreams` takes `NV_ENC_CUSTREAM_PTR`, which is a pointer
+    /// *to* a `CUstream` variable rather than the stream handle value itself.
+    pub fn set_io_cuda_streams(
+        &mut self,
+        input_stream: *mut c_void,
+        output_stream: *mut c_void,
+    ) -> Result<bool> {
+        if self.api.level < 0x90 {
+            return Ok(false);
+        }
+        let Some(bind) = self.api.functions.nvEncSetIOCudaStreams else {
+            return Ok(false);
+        };
+        let mut streams = Box::new([input_stream, output_stream]);
+        let in_ptr = if input_stream.is_null() {
+            ptr::null_mut()
+        } else {
+            (&raw mut streams[0]).cast::<c_void>()
+        };
+        let out_ptr = if output_stream.is_null() {
+            ptr::null_mut()
+        } else {
+            (&raw mut streams[1]).cast::<c_void>()
+        };
+        let status = unsafe { bind(self.session, in_ptr, out_ptr) };
+        if status == nv::NVENCSTATUS::NV_ENC_SUCCESS {
+            self.io_streams = Some(streams);
+            Ok(true)
+        } else {
+            tracing::debug!(status = status.0, "nvEncSetIOCudaStreams unavailable; using stream sync");
+            Ok(false)
         }
     }
 
@@ -611,12 +718,25 @@ impl Session {
             if keyframe {
                 picture.encodePicFlags = 6;
             }
+            #[cfg(windows)]
+            if let Some(event) = self.async_event {
+                picture.completionEvent = event.0;
+            }
             let status = f.nvEncEncodePicture.unwrap()(self.session, &mut picture);
             timing.stage(3);
             if status == nv::NVENCSTATUS::NV_ENC_ERR_NEED_MORE_INPUT {
                 return Ok(Vec::new());
             }
             self.api.check(self.session, status, "EncodePicture")?;
+            #[cfg(windows)]
+            if let Some(event) = self.async_event {
+                let wait = windows::Win32::System::Threading::WaitForSingleObject(event, 1000);
+                ensure!(
+                    wait == windows::Win32::Foundation::WAIT_OBJECT_0,
+                    "NVENC 异步编码等待失败（{}）",
+                    wait.0
+                );
+            }
             let mut bitstream = nv::NV_ENC_LOCK_BITSTREAM::default();
             bitstream.version = self.api.lock_bitstream_version();
             bitstream.outputBitstream = self.bitstream;
@@ -879,6 +999,16 @@ impl Drop for Session {
     fn drop(&mut self) {
         unsafe {
             let f = &self.api.functions;
+            #[cfg(windows)]
+            if let Some(event) = self.async_event.take() {
+                if let Some(unregister) = f.nvEncUnregisterAsyncEvent {
+                    let mut event_params = nv::NV_ENC_EVENT_PARAMS::default();
+                    event_params.version = self.api.structure(1, false);
+                    event_params.completionEvent = event.0;
+                    let _ = unregister(self.session, &mut event_params);
+                }
+                let _ = windows::Win32::Foundation::CloseHandle(event);
+            }
             if !self.bitstream.is_null() {
                 f.nvEncDestroyBitstreamBuffer.unwrap()(self.session, self.bitstream);
             }

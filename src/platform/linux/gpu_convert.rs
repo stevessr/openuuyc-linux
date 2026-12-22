@@ -8,7 +8,10 @@ use std::{
     ffi::{CString, c_void},
     os::fd::AsRawFd,
     rc::Rc,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 type Handle = *mut c_void;
@@ -26,21 +29,47 @@ type DestroyGbm = unsafe extern "C" fn(Handle);
 // the frame never has to be read back to the CPU. Chroma averages the same 2x2
 // luma block the CPU path did, only at the scaled positions.
 const Y_SHADER: &str = "#version 300 es\nprecision highp float;uniform sampler2D rgb;uniform ivec2 origin;uniform ivec2 src;uniform ivec2 dst;layout(location=0) out vec4 outColor;void main(){vec3 c;if(src==dst){c=texelFetch(rgb,origin+ivec2(gl_FragCoord.xy),0).rgb;}else{vec2 s=vec2(src)/vec2(dst);vec2 p=vec2(origin)+gl_FragCoord.xy*s;c=texture(rgb,p/vec2(textureSize(rgb,0))).rgb;}outColor=vec4((16.0+dot(c,vec3(65.481,128.553,24.966)))/255.0,0,0,1);}";
-const UV_SHADER: &str = "#version 300 es\nprecision highp float;uniform sampler2D rgb;uniform ivec2 origin;uniform ivec2 src;uniform ivec2 dst;layout(location=0) out vec4 outColor;void main(){vec3 c;if(src==dst){ivec2 p=origin+ivec2(gl_FragCoord.xy)*2;c=(texelFetch(rgb,p,0).rgb+texelFetch(rgb,p+ivec2(1,0),0).rgb+texelFetch(rgb,p+ivec2(0,1),0).rgb+texelFetch(rgb,p+ivec2(1,1),0).rgb)*0.25;}else{vec2 s=vec2(src)/vec2(dst);vec2 sz=vec2(textureSize(rgb,0));vec2 o=vec2(origin);vec2 b=2.0*gl_FragCoord.xy-0.5;c=(texture(rgb,(o+b*s)/sz).rgb+texture(rgb,(o+(b+vec2(1.0,0.0))*s)/sz).rgb+texture(rgb,(o+(b+vec2(0.0,1.0))*s)/sz).rgb+texture(rgb,(o+(b+vec2(1.0,1.0))*s)/sz).rgb)*0.25;}outColor=vec4((128.0+dot(c,vec3(-37.797,-74.203,112.0)))/255.0,(128.0+dot(c,vec3(112.0,-93.786,-18.214)))/255.0,0,1);}";
+const UV_SHADER: &str = "#version 300 es\nprecision highp float;uniform sampler2D rgb;uniform ivec2 origin;uniform ivec2 src;uniform ivec2 dst;layout(location=0) out vec4 outColor;void main(){vec3 c;if(src==dst){c=texture(rgb,(vec2(origin)+2.0*gl_FragCoord.xy)/vec2(textureSize(rgb,0))).rgb;}else{vec2 s=vec2(src)/vec2(dst);vec2 sz=vec2(textureSize(rgb,0));vec2 o=vec2(origin);vec2 b=2.0*gl_FragCoord.xy-0.5;c=(texture(rgb,(o+b*s)/sz).rgb+texture(rgb,(o+(b+vec2(1.0,0.0))*s)/sz).rgb+texture(rgb,(o+(b+vec2(0.0,1.0))*s)/sz).rgb+texture(rgb,(o+(b+vec2(1.0,1.0))*s)/sz).rgb)*0.25;}outColor=vec4((128.0+dot(c,vec3(-37.797,-74.203,112.0)))/255.0,(128.0+dot(c,vec3(112.0,-93.786,-18.214)))/255.0,0,1);}";
 
-/// Exported allocation is immutable after GPU completion. FDs own its memory
-/// even after the allocating VA surface is destroyed; no pool reuses it.
-pub(crate) struct OwnedNv12(pub cros_libva::DrmPrimeSurfaceDescriptor, bool);
+const NV12_POOL_SIZE: usize = 4;
+
+struct Nv12Lease(Arc<AtomicBool>);
+impl Drop for Nv12Lease {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+struct Nv12Slot {
+    _surface: cros_libva::Surface<()>,
+    prime: Arc<cros_libva::DrmPrimeSurfaceDescriptor>,
+    views: [(Handle, glow::NativeTexture); 2],
+    in_use: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct Nv12Pool {
+    size: (u32, u32),
+    slots: Vec<Nv12Slot>,
+}
+
+/// Exported NV12 allocation kept immutable while its lease is held.
+/// Returns its slot to the thread-local converter pool on drop.
+pub(crate) struct OwnedNv12 {
+    prime: Arc<cros_libva::DrmPrimeSurfaceDescriptor>,
+    prime2: bool,
+    _lease: Option<Nv12Lease>,
+}
 impl OwnedNv12 {
     pub fn size(&self) -> (u32, u32) {
-        (self.0.width, self.0.height)
+        (self.prime.width, self.prime.height)
     }
 
     pub fn import(
         self: &Arc<Self>,
         display: &Rc<cros_libva::Display>,
     ) -> Result<cros_libva::Surface<Nv12Import>> {
-        let p = &self.0;
+        let p = &*self.prime;
         ensure!(
             p.fourcc == cros_libva::VA_FOURCC_NV12
                 && p.objects.len() == 1
@@ -58,7 +87,7 @@ impl OwnedNv12 {
                 None,
                 vec![Nv12Import {
                     frame: self.clone(),
-                    prime2: self.1,
+                    prime2: self.prime2,
                 }],
             )?
             .remove(0))
@@ -119,7 +148,7 @@ impl cros_libva::SurfaceMemoryDescriptor for Nv12Import {
         &mut self,
         attrs: &mut Vec<cros_libva::VASurfaceAttrib>,
     ) -> Option<Box<dyn std::any::Any>> {
-        let p = &self.frame.0;
+        let p = &*self.frame.prime;
         let mut memory =
             cros_libva::VASurfaceAttrib::new_memory_type(cros_libva::MemoryType::DrmPrime2);
         if self.prime2 {
@@ -194,6 +223,7 @@ pub(crate) struct Converter {
     programs: Vec<glow::NativeProgram>,
     uniforms: Vec<ProgramUniforms>,
     fbo: Option<glow::NativeFramebuffer>,
+    pool: std::cell::RefCell<Nv12Pool>,
     va: Rc<cros_libva::Display>,
     prime2: bool,
 }
@@ -254,6 +284,7 @@ impl Converter {
                 programs: vec![],
                 uniforms: vec![],
                 fbo: None,
+                pool: std::cell::RefCell::new(Nv12Pool::default()),
                 va,
                 prime2,
                 _egl: egl,
@@ -426,6 +457,7 @@ impl Converter {
             views.push((image, tex));
             gl.bind_texture(glow::TEXTURE_2D, Some(tex));
             (self.bind_image)(glow::TEXTURE_2D, image);
+            #[cfg(debug_assertions)]
             ensure!(gl.get_error() == glow::NO_ERROR, "绑定 DMA 纹理失败");
             gl.tex_parameter_i32(
                 glow::TEXTURE_2D,
@@ -478,35 +510,66 @@ impl Converter {
             tw > 0 && th > 0 && tw % 2 == 0 && th % 2 == 0,
             "NV12 目标尺寸无效"
         );
-        let surface = self
-            .va
-            .create_surfaces(
-                cros_libva::VA_RT_FORMAT_YUV420,
-                Some(cros_libva::VA_FOURCC_NV12),
-                tw,
-                th,
-                None,
-                vec![()],
-            )?
-            .remove(0);
-        let p = surface.export_prime_writable()?;
-        ensure!(
-            p.objects.len() == 1 && p.layers.len() == 1 && p.layers[0].num_planes == 2,
-            "不支持多对象 NV12 输出"
-        );
         let gl = self.gl.as_ref().unwrap();
         let fbo = self.fbo.expect("converter framebuffer initialized");
-        let mut views = vec![];
-        // Clean up every temporary EGL/GL view on success and failure. Finish
-        // also runs on errors before PipeWire is allowed to reuse the source.
-        unsafe {
-            let result = (|| -> Result<()> {
-                let source = self.image_texture(rgb, &mut views)?;
-                let mut targets = vec![];
+        let mut pool = self.pool.borrow_mut();
+        if pool.size != target {
+            unsafe {
+                for slot in pool.slots.drain(..) {
+                    for (image, tex) in slot.views {
+                        gl.delete_texture(tex);
+                        (self.destroy_image)(self.display, image);
+                    }
+                }
+            }
+            pool.size = target;
+        }
+        let pooled_idx = pool.slots.iter().position(|slot| {
+            slot.in_use
+                .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+        });
+        let pooled_idx = if let Some(idx) = pooled_idx {
+            Some(idx)
+        } else if pool.slots.len() < NV12_POOL_SIZE {
+            let slot = self.create_nv12_slot(tw, th)?;
+            pool.slots.push(slot);
+            Some(pool.slots.len() - 1)
+        } else {
+            None
+        };
+        let mut transient_views = vec![];
+        let mut transient_prime = None;
+        let (prime, targets, lease) = if let Some(idx) = pooled_idx {
+            let slot = &pool.slots[idx];
+            (
+                Arc::clone(&slot.prime),
+                [slot.views[0].1, slot.views[1].1],
+                Some(Nv12Lease(Arc::clone(&slot.in_use))),
+            )
+        } else {
+            let surface = self
+                .va
+                .create_surfaces(
+                    cros_libva::VA_RT_FORMAT_YUV420,
+                    Some(cros_libva::VA_FOURCC_NV12),
+                    tw,
+                    th,
+                    None,
+                    vec![()],
+                )?
+                .remove(0);
+            let p = Arc::new(surface.export_prime_writable()?);
+            ensure!(
+                p.objects.len() == 1 && p.layers.len() == 1 && p.layers[0].num_planes == 2,
+                "不支持多对象 NV12 输出"
+            );
+            let mut ts = Vec::with_capacity(2);
+            unsafe {
                 for plane in 0..2 {
                     let obj = p.layers[0].object_index[plane] as usize;
                     ensure!(obj < p.objects.len(), "NV12 object 越界");
-                    targets.push(self.image_texture(
+                    ts.push(self.image_texture(
                         &RgbDma {
                             fd: p.objects[obj].fd.as_raw_fd(),
                             width: tw >> plane,
@@ -520,18 +583,29 @@ impl Converter {
                             },
                             modifier: p.objects[obj].drm_format_modifier,
                         },
-                        &mut views,
+                        &mut transient_views,
                     )?);
                 }
+            }
+            transient_prime = Some(surface);
+            (p, [ts[0], ts[1]], None)
+        };
+        drop(pool);
+        // Clean up the per-frame source EGL/GL view (and any unpooled targets)
+        // on success and failure. Finish runs before PipeWire reuses the source.
+        let mut source_views = vec![];
+        unsafe {
+            let result = (|| -> Result<()> {
+                let source = self.image_texture(rgb, &mut source_views)?;
                 gl.active_texture(glow::TEXTURE0);
                 gl.bind_texture(glow::TEXTURE_2D, Some(source));
                 gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
-                for (plane, target) in targets.into_iter().enumerate() {
+                for (plane, target_tex) in targets.into_iter().enumerate() {
                     gl.framebuffer_texture_2d(
                         glow::FRAMEBUFFER,
                         glow::COLOR_ATTACHMENT0,
                         glow::TEXTURE_2D,
-                        Some(target),
+                        Some(target_tex),
                         0,
                     );
                     #[cfg(debug_assertions)]
@@ -550,20 +624,89 @@ impl Converter {
                     gl.uniform_2_i32(locs.dst.as_ref(), tw as i32, th as i32);
                     gl.draw_arrays(glow::TRIANGLES, 0, 3);
                 }
+                #[cfg(debug_assertions)]
                 ensure!(gl.get_error() == glow::NO_ERROR, "NV12 GPU 转换失败");
                 Ok(())
             })();
             gl.finish();
+            #[cfg(debug_assertions)]
             let error = gl.get_error();
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-            for (image, tex) in views {
+            for (image, tex) in source_views.into_iter().chain(transient_views) {
                 gl.delete_texture(tex);
                 (self.destroy_image)(self.display, image);
             }
+            drop(transient_prime);
             result?;
+            #[cfg(debug_assertions)]
             ensure!(error == glow::NO_ERROR, "NV12 GPU 同步失败");
         }
-        Ok(Arc::new(OwnedNv12(p, self.prime2)))
+        Ok(Arc::new(OwnedNv12 {
+            prime,
+            prime2: self.prime2,
+            _lease: lease,
+        }))
+    }
+
+    fn create_nv12_slot(&self, tw: u32, th: u32) -> Result<Nv12Slot> {
+        let surface = self
+            .va
+            .create_surfaces(
+                cros_libva::VA_RT_FORMAT_YUV420,
+                Some(cros_libva::VA_FOURCC_NV12),
+                tw,
+                th,
+                None,
+                vec![()],
+            )?
+            .remove(0);
+        let prime = Arc::new(surface.export_prime_writable()?);
+        ensure!(
+            prime.objects.len() == 1 && prime.layers.len() == 1 && prime.layers[0].num_planes == 2,
+            "不支持多对象 NV12 输出"
+        );
+        let gl = self.gl.as_ref().unwrap();
+        let mut views = Vec::with_capacity(2);
+        let result = (|| -> Result<()> {
+            unsafe {
+                for plane in 0..2 {
+                    let obj = prime.layers[0].object_index[plane] as usize;
+                    ensure!(obj < prime.objects.len(), "NV12 object 越界");
+                    self.image_texture(
+                        &RgbDma {
+                            fd: prime.objects[obj].fd.as_raw_fd(),
+                            width: tw >> plane,
+                            height: th >> plane,
+                            pitch: prime.layers[0].pitch[plane],
+                            offset: prime.layers[0].offset[plane],
+                            fourcc: if plane == 0 {
+                                u32::from_le_bytes(*b"R8  ")
+                            } else {
+                                u32::from_le_bytes(*b"GR88")
+                            },
+                            modifier: prime.objects[obj].drm_format_modifier,
+                        },
+                        &mut views,
+                    )?;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(err) = result {
+            unsafe {
+                for (image, tex) in views {
+                    gl.delete_texture(tex);
+                    (self.destroy_image)(self.display, image);
+                }
+            }
+            return Err(err);
+        }
+        Ok(Nv12Slot {
+            _surface: surface,
+            prime,
+            views: [views[0], views[1]],
+            in_use: Arc::new(AtomicBool::new(true)),
+        })
     }
 }
 impl Drop for Converter {
@@ -571,6 +714,12 @@ impl Drop for Converter {
         unsafe {
             if let Some(gl) = &self.gl {
                 gl.finish();
+                for slot in self.pool.get_mut().slots.drain(..) {
+                    for (image, tex) in slot.views {
+                        gl.delete_texture(tex);
+                        (self.destroy_image)(self.display, image);
+                    }
+                }
                 if let Some(fbo) = self.fbo.take() {
                     gl.delete_framebuffer(fbo);
                 }

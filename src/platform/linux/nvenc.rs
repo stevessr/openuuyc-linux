@@ -6,20 +6,28 @@
 //! The input is 8-bit BGRA ("ARGB" in NVENC's word order), which NVENC
 //! converts to the negotiated 4:2:0 or 4:4:4 itself.
 use super::capture::Image;
-use super::cuda::{Buffer, Context};
+use super::cuda::{self, Buffer, Context, DevicePtr, PinnedHost, Stream};
 use crate::media::encoding::nvenc::{
     NV_ENC_BUFFER_FORMAT, NV_ENC_DEVICE_TYPE, NV_ENC_INPUT_RESOURCE_TYPE, Registered, Session,
     timing,
 };
 use crate::media::encoding::{Color, Encoded, Format, Rate};
 use anyhow::{Result, ensure};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 pub(crate) struct Encoder {
     /// Destroyed in `drop` while the CUDA context is current.
     session: std::mem::ManuallyDrop<Session>,
+    /// Lazily allocated only when CPU/NV12 frames arrive (unused on NvFBC).
     registered: Option<Registered>,
-    input: Buffer,
+    input: Option<Buffer>,
+    staging: Option<PinnedHost>,
+    /// Weak cache of registered NvFBC buffers so `nvfbc::Grab` can still
+    /// detect free slots via `Arc::strong_count(buffer) == 1`.
+    cuda_cache: Vec<(DevicePtr, usize, Weak<Buffer>, Registered)>,
+    stream: Stream,
+    io_streams_bound: bool,
+    size: (u32, u32),
     context: Arc<Context>,
 }
 
@@ -36,9 +44,9 @@ impl Encoder {
         rate: Rate,
     ) -> Result<Self> {
         ensure!(Self::accepts(format), "NVENC 的 CUDA 输入只支持 8 位格式");
-        let input = Buffer::new(context, size.0, size.1)?;
+        let stream = Stream::new(context)?;
         let _current = context.enter()?;
-        let session = Session::open(
+        let mut session = Session::open(
             NV_ENC_DEVICE_TYPE::NV_ENC_DEVICE_TYPE_CUDA,
             context.raw(),
             size.0,
@@ -47,16 +55,18 @@ impl Encoder {
             format,
             Color::Sdr,
         )?;
-        let registered = session.register(
-            NV_ENC_INPUT_RESOURCE_TYPE::NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR,
-            input.ptr as *mut std::ffi::c_void,
-            u32::try_from(input.pitch)?,
-            NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_ARGB,
-        )?;
+        let io_streams_bound = session
+            .set_io_cuda_streams(stream.raw(), stream.raw())
+            .unwrap_or(false);
         Ok(Self {
             session: std::mem::ManuallyDrop::new(session),
-            registered: Some(registered),
-            input,
+            registered: None,
+            input: None,
+            staging: None,
+            cuda_cache: Vec::with_capacity(4),
+            stream,
+            io_streams_bound,
+            size,
             context: context.clone(),
         })
     }
@@ -78,13 +88,29 @@ impl Encoder {
     ) -> Result<Vec<Encoded>> {
         let (width, height) = image.size();
         ensure!(
-            (width, height) == (self.input.width, self.input.height),
+            (width, height) == self.size,
             "采集画面尺寸与编码器不一致"
         );
         let mut timing = timing::Frame::new();
         let result = self.encode_timed(image, timestamp, keyframe, &mut timing);
         self.session.record(timing, result.is_ok());
         result
+    }
+
+    fn ensure_cpu_input(&mut self) -> Result<()> {
+        if self.input.is_some() && self.registered.is_some() {
+            return Ok(());
+        }
+        let input = Buffer::new(&self.context, self.size.0, self.size.1)?;
+        let registered = self.session.register(
+            NV_ENC_INPUT_RESOURCE_TYPE::NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR,
+            input.ptr as *mut std::ffi::c_void,
+            u32::try_from(input.pitch)?,
+            NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_ARGB,
+        )?;
+        self.input = Some(input);
+        self.registered = Some(registered);
+        Ok(())
     }
 
     fn encode_timed(
@@ -96,14 +122,88 @@ impl Encoder {
     ) -> Result<Vec<Encoded>> {
         // NVENC converts the BGRA itself, so there is no conversion stage.
         timing.stage(0);
-        let copied = match image {
-            Image::Cpu { pixels, .. } => self.input.upload(pixels),
-            Image::Cuda(buffer) => self.input.copy_from_device(buffer.ptr, buffer.pitch),
-            Image::Nv12(_) => self.input.upload(&image.pixels()?),
+        let context = self.context.clone();
+        let current = context.enter()?;
+        match image {
+            Image::Cuda(buffer) => {
+                // Prune any dead pooled buffers before reusing or registering.
+                let mut i = 0;
+                while i < self.cuda_cache.len() {
+                    if self.cuda_cache[i].2.upgrade().is_none() {
+                        let (_, _, _, dead) = self.cuda_cache.swap_remove(i);
+                        self.session.unregister(dead);
+                    } else {
+                        i += 1;
+                    }
+                }
+                let index = if let Some(idx) = self
+                    .cuda_cache
+                    .iter()
+                    .position(|(ptr, pitch, _, _)| *ptr == buffer.ptr && *pitch == buffer.pitch)
+                {
+                    idx
+                } else {
+                    let reg = self.session.register(
+                        NV_ENC_INPUT_RESOURCE_TYPE::NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR,
+                        buffer.ptr as *mut std::ffi::c_void,
+                        u32::try_from(buffer.pitch)?,
+                        NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_ARGB,
+                    )?;
+                    self.cuda_cache
+                        .push((buffer.ptr, buffer.pitch, Arc::downgrade(buffer), reg));
+                    self.cuda_cache.len() - 1
+                };
+                if let Some(event) = buffer.ready_event() {
+                    if self.io_streams_bound {
+                        self.stream.wait_event_in_context(&current, event)?;
+                    } else {
+                        event.synchronize_in_context(&current)?;
+                    }
+                }
+                timing.stage(1);
+                let registered = &self.cuda_cache[index].3;
+                self.session.encode(registered, timestamp, keyframe, timing)
+            }
+            Image::Cpu { pixels, .. } => self.encode_cpu_bytes(pixels, &current, timestamp, keyframe, timing),
+            Image::Nv12(_) => {
+                let pixels = image.pixels()?;
+                self.encode_cpu_bytes(&pixels, &current, timestamp, keyframe, timing)
+            }
+        }
+    }
+
+    fn encode_cpu_bytes(
+        &mut self,
+        pixels: &[u8],
+        current: &cuda::Current<'_>,
+        timestamp: i64,
+        keyframe: bool,
+        timing: &mut timing::Frame,
+    ) -> Result<Vec<Encoded>> {
+        let row = self.size.0 as usize * 4;
+        let len = row * self.size.1 as usize;
+        ensure!(pixels.len() >= len, "上传画面尺寸不符");
+        self.ensure_cpu_input()?;
+        let input = self.input.as_ref().expect("cpu input allocated");
+        if self.staging.is_none() {
+            match PinnedHost::new(&self.context, len) {
+                Ok(staging) => self.staging = Some(staging),
+                Err(error) => {
+                    tracing::debug!(%error, "CUDA pinned staging unavailable; using pageable upload");
+                }
+            }
+        }
+        let src_ptr = if let Some(staging) = self.staging.as_mut() {
+            staging.as_mut_slice().copy_from_slice(&pixels[..len]);
+            staging.as_ptr()
+        } else {
+            pixels.as_ptr().cast()
         };
+        input.upload_async_in_context(current, src_ptr, row, &self.stream)?;
+        if !self.io_streams_bound {
+            self.stream.synchronize_in_context(current)?;
+        }
         timing.stage(1);
-        copied?;
-        let _current = self.context.enter()?;
         let registered = self.registered.as_ref().expect("registered until drop");
         self.session.encode(registered, timestamp, keyframe, timing)
     }
@@ -112,8 +212,11 @@ impl Encoder {
 impl Drop for Encoder {
     fn drop(&mut self) {
         let _current = self.context.enter();
-        // The input is unregistered before its session is destroyed, both
-        // with the session's CUDA context current.
+        // Unregister all inputs before destroying the session, both with the
+        // session's CUDA context current.
+        for (_, _, _, registered) in self.cuda_cache.drain(..) {
+            self.session.unregister(registered);
+        }
         if let Some(registered) = self.registered.take() {
             self.session.unregister(registered);
         }
