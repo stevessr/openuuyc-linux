@@ -215,15 +215,24 @@ impl EmbeddedTerminal {
         });
 
         let pump_task = cx.spawn(async move |weak, cx| {
+            let mut poll_ms = 12u64;
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(12))
+                    .timer(Duration::from_millis(poll_ms))
                     .await;
                 let output = {
                     let shared = terminal::shared();
                     let mut table = shared.lock().unwrap_or_else(|e| e.into_inner());
                     table.pump_local(consumer, PUMP_BUDGET)
                 };
+                if let Some(ref out) = output
+                    && out.data.is_empty()
+                    && !out.exited
+                {
+                    poll_ms = (poll_ms + 8).min(60);
+                    continue;
+                }
+                poll_ms = 12;
                 let keep_going = cx.update(|cx| {
                     weak.update(cx, |this, cx| match output {
                         Some(out) => {
@@ -1214,7 +1223,8 @@ struct PaintCell {
     row: usize,
     col: usize,
     width_cells: usize,
-    text: String,
+    ch: char,
+    zerowidth: Option<Box<str>>,
     fg: Hsla,
     bg: Option<Hsla>,
     bold: bool,
@@ -1293,15 +1303,18 @@ fn snapshot_for_paint(term: &Term<TermEventQueue>, cols: usize, rows: usize) -> 
             continue;
         }
 
-        let mut text = String::new();
-        if !is_blank {
-            text.push(cell.c);
-            if let Some(zw) = cell.zerowidth() {
-                for &ch in zw {
-                    text.push(ch);
+        let (ch, zerowidth) = if is_blank {
+            ('\0', None)
+        } else {
+            let zw = cell.zerowidth().filter(|z| !z.is_empty()).map(|z| {
+                let mut s = String::with_capacity(z.len() * 2);
+                for &c in z {
+                    s.push(c);
                 }
-            }
-        }
+                s.into_boxed_str()
+            });
+            (cell.c, zw)
+        };
         let width_cells = if flags.contains(CellFlags::WIDE_CHAR) {
             2
         } else {
@@ -1313,7 +1326,8 @@ fn snapshot_for_paint(term: &Term<TermEventQueue>, cols: usize, rows: usize) -> 
             row: vp.line,
             col: vp.column.0,
             width_cells,
-            text,
+            ch,
+            zerowidth,
             fg: if fg == default_fg && flags.contains(CellFlags::DIM) {
                 fg.opacity(0.65)
             } else {
@@ -1365,6 +1379,18 @@ fn paint_terminal_grid(
         fallbacks: metrics.fallbacks.clone(),
         weight: FontWeight::NORMAL,
         style: FontStyle::Normal,
+    };
+    let mut font_bold = base_font.clone();
+    font_bold.weight = FontWeight::BOLD;
+    let mut font_italic = base_font.clone();
+    font_italic.style = FontStyle::Italic;
+    let mut font_bold_italic = font_bold.clone();
+    font_bold_italic.style = FontStyle::Italic;
+    let select_font = |bold: bool, italic: bool| match (bold, italic) {
+        (false, false) => base_font.clone(),
+        (true, false) => font_bold.clone(),
+        (false, true) => font_italic.clone(),
+        (true, true) => font_bold_italic.clone(),
     };
 
     // Pass 1: cell background rectangles & selection highlights
@@ -1439,9 +1465,10 @@ fn paint_terminal_grid(
     // Pass 3: glyphs (batched contiguous ASCII runs for speed + exact per-cell
     // placement for Nerd Font / Powerline / CJK / wide glyphs for crisp alignment)
     let mut i = 0;
+    let mut run_text = String::with_capacity(snap.cols);
     while i < snap.cells.len() {
         let cell = &snap.cells[i];
-        if cell.text.is_empty() {
+        if cell.ch == '\0' {
             // Still draw underline/strikeout on blank styled cells if requested
             paint_cell_decorations(ox, oy, cw, ch, cell, window);
             i += 1;
@@ -1454,13 +1481,14 @@ fn paint_terminal_grid(
         if cell.is_ascii && !on_block_cursor {
             let start_row = cell.row;
             let start_col = cell.col;
-            let mut run_text = String::from(&cell.text);
+            run_text.clear();
+            run_text.push(cell.ch);
             let mut end_idx = i + 1;
             let mut expected_col = start_col + 1;
             while end_idx < snap.cells.len() {
                 let next = &snap.cells[end_idx];
                 if !next.is_ascii
-                    || next.text.is_empty()
+                    || next.ch == '\0'
                     || next.row != start_row
                     || next.col != expected_col
                     || next.fg != cell.fg
@@ -1473,21 +1501,14 @@ fn paint_terminal_grid(
                 {
                     break;
                 }
-                run_text.push_str(&next.text);
+                run_text.push(next.ch);
                 expected_col += 1;
                 end_idx += 1;
             }
 
-            let mut font = base_font.clone();
-            if cell.bold {
-                font.weight = FontWeight::BOLD;
-            }
-            if cell.italic {
-                font.style = FontStyle::Italic;
-            }
             let text_run = TextRun {
                 len: run_text.len(),
-                font,
+                font: select_font(cell.bold, cell.italic),
                 color: fg,
                 background_color: None,
                 underline: cell.underline.then(|| UnderlineStyle {
@@ -1501,7 +1522,7 @@ fn paint_terminal_grid(
                 }),
             };
             let shaped = window.text_system().shape_line(
-                SharedString::from(run_text),
+                SharedString::from(run_text.clone()),
                 font_size,
                 &[text_run],
                 Some(px(cw)),
@@ -1513,16 +1534,14 @@ fn paint_terminal_grid(
             let _ = shaped.paint(origin, px(ch), TextAlign::Left, None, window, cx);
             i = end_idx;
         } else {
-            let mut font = base_font.clone();
-            if cell.bold {
-                font.weight = FontWeight::BOLD;
-            }
-            if cell.italic {
-                font.style = FontStyle::Italic;
+            run_text.clear();
+            run_text.push(cell.ch);
+            if let Some(zw) = cell.zerowidth.as_deref() {
+                run_text.push_str(zw);
             }
             let text_run = TextRun {
-                len: cell.text.len(),
-                font,
+                len: run_text.len(),
+                font: select_font(cell.bold, cell.italic),
                 color: fg,
                 background_color: None,
                 underline: cell.underline.then(|| UnderlineStyle {
@@ -1536,7 +1555,7 @@ fn paint_terminal_grid(
                 }),
             };
             let shaped = window.text_system().shape_line(
-                SharedString::from(cell.text.clone()),
+                SharedString::from(run_text.clone()),
                 font_size,
                 &[text_run],
                 None,

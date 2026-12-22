@@ -136,6 +136,7 @@ fn replace_latest<T>(slot: &mut Option<T>, frame: T) -> bool {
 struct CapturePump {
     control: Arc<Mutex<CaptureConfig>>,
     slot: Arc<Mutex<CaptureSlot>>,
+    ready: Arc<std::sync::Condvar>,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -422,9 +423,11 @@ impl CapturePump {
             gpu_frames: false,
             epoch: 0,
         }));
+        let ready = Arc::new(std::sync::Condvar::new());
         let stop = Arc::new(AtomicBool::new(false));
         let thread_slot = slot.clone();
         let thread_control = control.clone();
+        let thread_ready = ready.clone();
         let thread_stop = stop.clone();
         let thread = std::thread::Builder::new()
             .name("openuuyc-capture".into())
@@ -548,12 +551,15 @@ impl CapturePump {
                             guard.replaced = guard.replaced.saturating_add(1);
                         }
                     }
+                    drop(guard);
+                    thread_ready.notify_one();
                 }
             })
             .context("spawn capture producer")?;
         Ok(Self {
             control,
             slot,
+            ready,
             stop,
             thread: Some(thread),
         })
@@ -577,6 +583,7 @@ impl CapturePump {
             // Keep lock order (control, then slot) identical to publication so
             // a just-finished old capture cannot repopulate the slot after clear.
             lock(&self.slot).latest = None;
+            self.ready.notify_all();
         }
     }
 
@@ -590,6 +597,56 @@ impl CapturePump {
 
     fn take_latest(&self) -> Option<Captured> {
         lock(&self.slot).latest.take()
+    }
+
+    /// Waits up to `wait` for a newly published frame and snapshots counters
+    /// and state under a single `slot` lock acquisition.
+    fn poll_or_wait(
+        &self,
+        wait: Duration,
+    ) -> (
+        Option<Captured>,
+        Option<CaptureState>,
+        u64,
+        (
+            u64,
+            u64,
+            Duration,
+            Duration,
+            Duration,
+            Duration,
+            u64,
+            Duration,
+            Duration,
+            Duration,
+            Duration,
+        ),
+    ) {
+        let mut slot = lock(&self.slot);
+        if slot.latest.is_none() && !wait.is_zero() && !self.stop.load(Ordering::Acquire) {
+            let (guard, _) = self
+                .ready
+                .wait_timeout(slot, wait)
+                .unwrap_or_else(|e| e.into_inner());
+            slot = guard;
+        }
+        let latest = slot.latest.take();
+        let state = latest.is_none().then(|| slot.state.clone());
+        let replaced = slot.replaced;
+        let stats = (
+            slot.attempts,
+            slot.empty,
+            slot.capture_total,
+            slot.capture_max,
+            slot.wlr_wait_total,
+            slot.wlr_copy_total,
+            slot.wlr_frames,
+            slot.wlr_wait_max,
+            slot.wlr_copy_max,
+            slot.wlr_stage_a,
+            slot.wlr_stage_b,
+        );
+        (latest, state, replaced, stats)
     }
 
     fn replaced(&self) -> u64 {
@@ -639,6 +696,7 @@ impl CapturePump {
 impl Drop for CapturePump {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        self.ready.notify_all();
         if let Some(thread) = self.thread.take() {
             if thread.join().is_err() {
                 tracing::warn!("capture producer panicked during shutdown");
@@ -1285,22 +1343,35 @@ pub(super) fn capture_loop(
                 pump.configure(requested_capture);
                 published_capture = Some(requested_capture);
             }
-            let replaced = pump.replaced();
+            let wait = if pending_new || keyframe.load(Ordering::Acquire) {
+                Duration::ZERO
+            } else if let Some(at) = last_frame {
+                Duration::from_secs(1)
+                    .saturating_sub(at.elapsed())
+                    .min(Duration::from_millis(8))
+            } else {
+                Duration::from_millis(8)
+            };
+            let (
+                packet,
+                status,
+                replaced,
+                (
+                    attempts,
+                    empty,
+                    capture_total,
+                    capture_max,
+                    wlr_wait,
+                    wlr_copy,
+                    wlr_frames,
+                    wlr_wait_max,
+                    wlr_copy_max,
+                    _stage_a,
+                    _stage_b,
+                ),
+            ) = pump.poll_or_wait(wait);
             metrics.capture_replaced += replaced.saturating_sub(observed_replaced);
             observed_replaced = replaced;
-            let (
-                attempts,
-                empty,
-                capture_total,
-                capture_max,
-                wlr_wait,
-                wlr_copy,
-                wlr_frames,
-                wlr_wait_max,
-                wlr_copy_max,
-                _stage_a,
-                _stage_b,
-            ) = pump.stats();
             let attempt_delta = attempts.saturating_sub(observed_capture_stats.0);
             let empty_delta = empty.saturating_sub(observed_capture_stats.1);
             let elapsed_delta = capture_total.saturating_sub(observed_capture_stats.2);
@@ -1327,17 +1398,14 @@ pub(super) fn capture_loop(
                 wlr_wait_max,
                 wlr_copy_max,
             );
-            let status = pump.state();
-            let packet = pump
-                .take_latest()
-                .filter(|packet| packet.revision == wanted.revision);
+            let packet = packet.filter(|packet| packet.revision == wanted.revision);
             if let Some(packet) = packet {
                 metrics
                     .capture_to_encode
                     .record(packet.frame.captured.elapsed());
                 (Some(packet.frame), packet.state)
             } else {
-                (None, status)
+                (None, status.unwrap_or_else(|| pump.state()))
             }
         };
         #[cfg(not(target_os = "linux"))]
@@ -1746,9 +1814,9 @@ pub(super) fn capture_loop(
                 metrics.empty_captures += 1;
             }
         }
-        let Some(mut frame) = cached.clone() else {
+        if cached.is_none() {
             continue;
-        };
+        }
         // Linux capture is paced by the independent latest-frame pump.
         // Keep its sparse static-desktop refresh policy.
         #[cfg(target_os = "linux")]
@@ -1765,6 +1833,7 @@ pub(super) fn capture_loop(
         if !cadence.take(delivered_at) {
             continue;
         }
+        let mut frame = cached.clone().unwrap();
         if !pending_new {
             frame.captured = delivered_at;
             frame.is_new = false;

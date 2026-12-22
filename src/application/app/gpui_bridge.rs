@@ -7,12 +7,13 @@ use crate::account::power::PowerAction;
 use crate::platform::host_service;
 use std::collections::VecDeque;
 use std::sync::{
-    LazyLock, Mutex,
+    Condvar, LazyLock, Mutex,
     atomic::{AtomicBool, Ordering},
 };
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static TRAY_AVAILABLE: AtomicBool = AtomicBool::new(false);
+static BRIDGE_NOTIFY: LazyLock<Condvar> = LazyLock::new(Condvar::new);
 
 pub(crate) fn active() -> bool {
     ACTIVE.load(Ordering::Acquire)
@@ -24,6 +25,7 @@ pub(crate) fn set_tray_available(available: bool) {
         if bridge.snapshot.tray_available != available {
             bridge.snapshot.tray_available = available;
             bridge.version = bridge.version.wrapping_add(1);
+            BRIDGE_NOTIFY.notify_all();
         }
     }
 }
@@ -38,6 +40,7 @@ pub(crate) fn set_qr(uri: Option<String>) {
             bridge.qr_uri = uri.clone();
             bridge.snapshot.qr_uri = uri;
             bridge.version = bridge.version.wrapping_add(1);
+            BRIDGE_NOTIFY.notify_all();
         }
     }
 }
@@ -47,7 +50,26 @@ pub(crate) fn request_show() {
         bridge.show_generation = bridge.show_generation.wrapping_add(1);
         bridge.snapshot.show_generation = bridge.show_generation;
         bridge.version = bridge.version.wrapping_add(1);
+        BRIDGE_NOTIFY.notify_all();
     }
+}
+
+pub(crate) fn wait_for_change(last_version: u64, last_show_gen: u64) -> (Option<(u64, Snapshot)>, u64) {
+    let guard = match BRIDGE.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let guard = BRIDGE_NOTIFY
+        .wait_while(guard, |b| {
+            b.version == last_version
+                && b.show_generation == last_show_gen
+                && !b.snapshot.exit_ready
+                && ACTIVE.load(Ordering::Acquire)
+        })
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let changed = (guard.version != last_version || guard.snapshot.exit_ready)
+        .then(|| (guard.version, guard.snapshot.clone()));
+    (changed, guard.show_generation)
 }
 
 pub(crate) fn show_generation() -> u64 {
@@ -55,15 +77,6 @@ pub(crate) fn show_generation() -> u64 {
         .lock()
         .map(|b| b.show_generation)
         .unwrap_or_default()
-}
-
-pub(crate) fn snapshot_if_changed(last_version: u64) -> Option<(u64, Snapshot)> {
-    let bridge = BRIDGE.lock().ok()?;
-    if bridge.version != last_version {
-        Some((bridge.version, bridge.snapshot.clone()))
-    } else {
-        None
-    }
 }
 
 pub(crate) fn snapshot() -> (u64, Snapshot) {
@@ -114,6 +127,40 @@ impl Default for StartupCache {
 static STARTUP_CACHE: LazyLock<Mutex<StartupCache>> =
     LazyLock::new(|| Mutex::new(StartupCache::default()));
 
+struct PcvrCache {
+    checked: Option<Instant>,
+    preference_index: usize,
+    status: String,
+}
+
+static PCVR_CACHE: LazyLock<Mutex<Option<PcvrCache>>> = LazyLock::new(|| Mutex::new(None));
+
+fn invalidate_pcvr_cache() {
+    *PCVR_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+fn cached_pcvr() -> (usize, String) {
+    let mut cache = PCVR_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let stale = cache
+        .as_ref()
+        .is_none_or(|c| c.checked.is_none_or(|at| at.elapsed() >= Duration::from_secs(30)));
+    if stale {
+        let pcvr_pref = crate::pcvr::runtime::preference().unwrap_or_default();
+        let preference_index = crate::pcvr::runtime::Preference::ALL
+            .iter()
+            .position(|p| *p == pcvr_pref)
+            .unwrap_or(0);
+        let status = crate::pcvr::runtime::status();
+        *cache = Some(PcvrCache {
+            checked: Some(Instant::now()),
+            preference_index,
+            status,
+        });
+    }
+    let entry = cache.as_ref().expect("pcvr cache populated");
+    (entry.preference_index, entry.status.clone())
+}
+
 fn poll_startup_cache(force: bool) -> (bool, bool, Option<String>) {
     let mut cache = STARTUP_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(rx) = &cache.pending
@@ -129,7 +176,7 @@ fn poll_startup_cache(force: bool) -> (bool, bool, Option<String>) {
         || (cache.pending.is_none()
             && cache
                 .checked
-                .is_none_or(|at| at.elapsed() >= Duration::from_secs(6)));
+                .is_none_or(|at| at.elapsed() >= Duration::from_secs(60)));
     if due && cache.pending.is_none() {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -457,13 +504,14 @@ pub(crate) fn run(
         Err(_) => Err(anyhow::anyhow!("desktop-media-owner thread panicked")),
     };
     ACTIVE.store(false, Ordering::Release);
+    BRIDGE_NOTIFY.notify_all();
     ui_result?;
     owner_result
 }
 
 impl DeviceCenterApp {
     pub(super) fn gpui_tick(&mut self, ctx: &egui::Context) -> bool {
-        self.drain_events(ctx);
+        let had_events = self.drain_events(ctx);
         self.tick_assist_link();
         self.tick_notifications();
         self.tick_power();
@@ -493,11 +541,27 @@ impl DeviceCenterApp {
             self.begin_login(ctx);
         }
 
-        let next = self.build_gpui_snapshot();
-        if let Ok(mut bridge) = BRIDGE.lock() {
-            if bridge.snapshot != next {
-                bridge.snapshot = next;
-                bridge.version = bridge.version.wrapping_add(1);
+        let need_snapshot = had_actions
+            || had_events
+            || self.exit_ready
+            || self.last_snapshot_at.is_none()
+            || self.controlled_caption().is_some()
+            || self.phone.remaining() > 0
+            || self.login_running
+            || self.refresh_pending
+            || self.mutation_pending
+            || self
+                .last_snapshot_at
+                .is_some_and(|at| at.elapsed() >= Duration::from_secs(1));
+        if need_snapshot {
+            self.last_snapshot_at = Some(Instant::now());
+            let next = self.build_gpui_snapshot();
+            if let Ok(mut bridge) = BRIDGE.lock() {
+                if bridge.snapshot != next {
+                    bridge.snapshot = next;
+                    bridge.version = bridge.version.wrapping_add(1);
+                    BRIDGE_NOTIFY.notify_all();
+                }
             }
         }
         had_actions
@@ -875,10 +939,11 @@ impl DeviceCenterApp {
                 }
             }
             Action::SetPcvrPreference(index) => {
-                if let Some(&pref) = crate::pcvr::runtime::Preference::ALL.get(index)
-                    && let Err(error) = crate::pcvr::runtime::set_preference(pref)
-                {
-                    self.status = StatusMessage::error(error.to_string());
+                if let Some(&pref) = crate::pcvr::runtime::Preference::ALL.get(index) {
+                    if let Err(error) = crate::pcvr::runtime::set_preference(pref) {
+                        self.status = StatusMessage::error(error.to_string());
+                    }
+                    invalidate_pcvr_cache();
                 }
             }
             Action::CopySteamOptions => {
@@ -903,6 +968,7 @@ impl DeviceCenterApp {
                     ),
                     Err(error) => StatusMessage::error(error.to_string()),
                 };
+                invalidate_pcvr_cache();
             }
             Action::DismissStatus => {
                 self.status = StatusMessage::info("");
@@ -1272,12 +1338,7 @@ impl DeviceCenterApp {
             .map(|s| s.directory.display().to_string())
             .unwrap_or_default();
 
-        let pcvr_pref = crate::pcvr::runtime::preference().unwrap_or_default();
-        let pcvr_preference_index = crate::pcvr::runtime::Preference::ALL
-            .iter()
-            .position(|p| *p == pcvr_pref)
-            .unwrap_or(0);
-        let pcvr_status = crate::pcvr::runtime::status();
+        let (pcvr_preference_index, pcvr_status) = cached_pcvr();
 
         let (qr_uri, show_generation) = BRIDGE
             .lock()

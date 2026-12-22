@@ -20,9 +20,13 @@ pub(in crate::application) fn show_performance_overlay(
     grid_id: &'static str,
 ) -> Option<PerformanceOverlayAction> {
     let stats = performance.snapshot();
-    // Keep observing and expire held alerts even on an otherwise idle desktop.
-    ctx.request_repaint_after(Duration::from_millis(250));
-    super::performance_alerts::show(ctx, &stats.health, video_bounds);
+    let has_alert = super::performance_alerts::show(ctx, &stats.health, video_bounds);
+    // Poll faster only while the HUD is visible or an alert is active/held.
+    ctx.request_repaint_after(if always_visible || has_alert {
+        Duration::from_millis(250)
+    } else {
+        Duration::from_secs(1)
+    });
     if !always_visible {
         return None;
     }
@@ -44,7 +48,7 @@ pub(super) fn show_compact_performance(
     stats: &PerformanceSnapshot,
     audio: &crate::media::audio::AudioPlayback,
 ) {
-    ctx.request_repaint_after(Duration::from_millis(50));
+    let mut meter_active = false;
     egui::Window::new("性能简报")
         .id(egui::Id::new("performance-compact"))
         // This HUD has no controls. In particular, it must not become the
@@ -101,16 +105,19 @@ pub(super) fn show_compact_performance(
                     );
                     compact_hud_line(ui, &stats.quality, egui::Color32::WHITE);
                 });
-                compact_audio_meter(ui, audio, text.response.rect.height());
+                meter_active = compact_audio_meter(ui, audio, text.response.rect.height());
             });
         });
+    if meter_active {
+        ctx.request_repaint_after(Duration::from_millis(50));
+    }
 }
 
 pub(super) fn compact_audio_meter(
     ui: &mut egui::Ui,
     audio: &crate::media::audio::AudioPlayback,
     height: f32,
-) {
+) -> bool {
     let settings = audio.settings();
     let muted = settings.muted || settings.volume == 0;
     let fill = audio.output_levels().map(|level| {
@@ -207,6 +214,7 @@ pub(super) fn compact_audio_meter(
             ink,
         );
     }
+    !muted && (fill.iter().any(|&v| v > 0.0) || peaks.iter().any(|&(p, _)| p > 0.0))
 }
 
 pub(super) fn compact_performance_frame() -> egui::Frame {

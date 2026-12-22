@@ -216,6 +216,45 @@ impl Encoder {
     pub fn macroblock_qp_offsets_mut(&mut self) -> &mut [i8] {
         &mut self.qp_offsets
     }
+    /// Mutable access to the encoder's internal padded source planes
+    /// `(y, u, v, y_stride, uv_stride)` so callers can color-convert directly
+    /// into them without an intermediate planar copy.
+    pub fn source_planes_mut(&mut self) -> (&mut [u8], &mut [u8], &mut [u8], usize, usize) {
+        let [y, u, v] = &mut self.source;
+        (y.as_mut_slice(), u.as_mut_slice(), v.as_mut_slice(), self.w, self.w / 2)
+    }
+    /// Encodes the frame already written into [`Self::source_planes_mut`],
+    /// filling any right/bottom padding edge pixels with black/neutral chroma.
+    pub fn encode_prepared(
+        &mut self,
+        timestamp: i64,
+        force_idr: bool,
+    ) -> Result<Option<AccessUnit>> {
+        for p in 0..3 {
+            let div = if p == 0 { 1 } else { 2 };
+            let iw = self.cfg.width as usize / div;
+            let ih = self.cfg.height as usize / div;
+            let w = self.w / div;
+            let h = self.h / div;
+            if iw == w && ih == h {
+                continue;
+            }
+            let padding = if p == 0 { 0 } else { 128 };
+            for row in 0..h {
+                let dst = &mut self.source[p][row * w..][..w];
+                if row < ih {
+                    dst[iw..].fill(padding);
+                } else {
+                    dst.fill(padding);
+                }
+            }
+        }
+        #[cfg(all(target_arch = "x86_64", not(feature = "scalar-dsp")))]
+        if let Some(result) = accelerated::encode_prepared(self, timestamp, force_idr) {
+            return result;
+        }
+        self.encode_inner_prepared(timestamp, force_idr)
+    }
     pub fn encode(
         &mut self,
         y: &[u8],
@@ -262,6 +301,14 @@ impl Encoder {
                 }
             }
         }
+        self.encode_inner_prepared(timestamp, force_idr)
+    }
+    #[inline(always)]
+    fn encode_inner_prepared(
+        &mut self,
+        timestamp: i64,
+        force_idr: bool,
+    ) -> Result<Option<AccessUnit>> {
         if !self.ready || force_idr {
             self.rate.request_keyframe();
         }
@@ -1562,6 +1609,29 @@ mod accelerated {
         } else {
             None
         }
+    }
+    pub(super) fn encode_prepared(
+        e: &mut Encoder,
+        timestamp: i64,
+        idr: bool,
+    ) -> Option<Result<Option<AccessUnit>>> {
+        if std::is_x86_feature_detected!("avx2")
+            && std::is_x86_feature_detected!("popcnt")
+            && std::is_x86_feature_detected!("lzcnt")
+        {
+            // CPU and OS extended-state support are checked before this target.
+            Some(unsafe { avx2_prepared(e, timestamp, idr) })
+        } else {
+            None
+        }
+    }
+    #[target_feature(enable = "avx2,popcnt,lzcnt")]
+    unsafe fn avx2_prepared(
+        e: &mut Encoder,
+        timestamp: i64,
+        idr: bool,
+    ) -> Result<Option<AccessUnit>> {
+        e.encode_inner_prepared(timestamp, idr)
     }
     #[target_feature(enable = "avx2,popcnt,lzcnt")]
     unsafe fn avx2(

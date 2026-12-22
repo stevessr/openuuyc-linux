@@ -146,7 +146,7 @@ impl ControlCenter {
         let online_count = base_devices.iter().filter(|d| d.online).count();
         let offline_count = total.saturating_sub(online_count);
 
-        let mut filtered: Vec<&DeviceItem> = base_devices
+        let filtered: Vec<&DeviceItem> = base_devices
             .into_iter()
             .filter(|d| {
                 let pass_filter = match self.filter {
@@ -163,13 +163,7 @@ impl ControlCenter {
             })
             .collect();
 
-        filtered.sort_by(|a, b| {
-            (a.group as u8)
-                .cmp(&(b.group as u8))
-                .then_with(|| b.online.cmp(&a.online))
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-                .then_with(|| a.id.cmp(&b.id))
-        });
+        // `snap.devices` is already sorted in `ControlCenter::apply_snapshot`.
 
         let mut groups_container = div().flex().flex_col().gap(px(16.0)).w_full();
         if filtered.is_empty() {
@@ -232,6 +226,7 @@ impl ControlCenter {
                 if items.is_empty() {
                     continue;
                 }
+                let group_count = items.len();
                 let mut list = div().flex().flex_col().gap(px(10.0)).w_full();
                 for (idx, device) in items.into_iter().enumerate() {
                     list = list.child(self.render_device_card(device, idx, cx));
@@ -255,7 +250,7 @@ impl ControlCenter {
                                 )
                                 .child(
                                     status_chip(StatusKind::Neutral)
-                                        .child(format!("{} 台", filtered.iter().filter(|d| d.group == group).count())),
+                                        .child(format!("{group_count} 台")),
                                 ),
                         )
                         .child(list),

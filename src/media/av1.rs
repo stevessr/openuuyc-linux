@@ -126,8 +126,8 @@ pub(crate) fn payloads(mtu: usize, data: &[u8], key: bool) -> Result<Vec<Bytes>>
 pub(crate) fn assemble(records: &[u8]) -> Result<Vec<u8>> {
     ensure!(records.len() <= 64 * 1024 * 1024, "AV1 frame too large");
     let mut at = 0;
-    let mut pending = Vec::new();
-    let mut out = Vec::new();
+    let mut pending = Vec::with_capacity(records.len().min(4096));
+    let mut out = Vec::with_capacity(records.len());
     let mut fragment = false;
     let mut first = true;
     while at < records.len() {

@@ -23,6 +23,7 @@ struct Group {
     tabs: ConnectionTabs,
     mode: ViewerWindowMode,
     geometry: Option<Geometry>,
+    geometry_dirty: bool,
 }
 
 #[derive(Clone)]
@@ -160,6 +161,7 @@ impl Viewers {
                 tabs: ConnectionTabs::default(),
                 mode: config.window_mode,
                 geometry: None,
+                geometry_dirty: true,
             });
         if let Some(active) = group
             .tabs
@@ -280,6 +282,7 @@ impl Viewers {
                 tabs: tabs.clone(),
                 mode: ViewerWindowMode::Separate,
                 geometry: geometry.clone(),
+                geometry_dirty: true,
             },
         );
         let viewer = self.entries.get_mut(key).unwrap();
@@ -352,11 +355,17 @@ impl Viewers {
     }
 
     pub fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        let moved_or_resized = matches!(event, WindowEvent::Moved(_) | WindowEvent::Resized(_));
         if let Some(viewer) = self
             .entries
             .values_mut()
             .find(|viewer| viewer.runner.owns(id))
         {
+            if moved_or_resized
+                && let Some(group) = self.groups.get_mut(&viewer.group)
+            {
+                group.geometry_dirty = true;
+            }
             viewer.runner.window_event(event_loop, id, event);
         }
         self.retire(event_loop);
@@ -444,6 +453,9 @@ impl Viewers {
         }
         self.retire(event_loop);
         for group in self.groups.values_mut() {
+            if !group.geometry_dirty {
+                continue;
+            }
             if let Some(viewer) = group
                 .tabs
                 .active_key()
@@ -452,6 +464,7 @@ impl Viewers {
             {
                 group.geometry = Some(geometry);
             }
+            group.geometry_dirty = false;
         }
         wake
     }

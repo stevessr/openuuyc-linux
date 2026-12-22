@@ -9,6 +9,7 @@ use crate::media::video_format::VideoFormatSignature;
 use crate::transport::rtc::PlayoutDelay;
 use crate::transport::timing::{DecodeSchedule, PlayoutSchedule, VideoPlayoutTiming};
 use anyhow::Result;
+use bytes::Bytes;
 use depacketize::{depacketize_h264, depacketize_h265, parse_video_timing};
 use packets::{EncodedFrame, PacketBuffer, PacketInsertResult};
 use references::{FrameBuffer, ReferenceResult, SeqNumOnlyRefFinder, rtp_timestamp_ahead_of};
@@ -46,6 +47,75 @@ pub(crate) struct VideoSendTiming {
     pub network2_timestamp_delta_ms: u16,
 }
 
+/// Zero-copy packet payload with an optional inline prefix (Annex B start code
+/// + reconstructed FU NAL header, or AV1 4-byte length prefix).
+pub(super) enum PacketPayload {
+    Slice {
+        prefix: [u8; 6],
+        prefix_len: u8,
+        body: Bytes,
+    },
+    Owned(Vec<u8>),
+}
+
+impl PacketPayload {
+    #[inline]
+    pub(super) fn slice(prefix: [u8; 6], prefix_len: u8, body: Bytes) -> Self {
+        Self::Slice {
+            prefix,
+            prefix_len,
+            body,
+        }
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Slice {
+                prefix_len, body, ..
+            } => usize::from(*prefix_len) + body.len(),
+            Self::Owned(bytes) => bytes.len(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn extend_into(&self, dst: &mut Vec<u8>) {
+        match self {
+            Self::Slice {
+                prefix,
+                prefix_len,
+                body,
+            } => {
+                if *prefix_len > 0 {
+                    dst.extend_from_slice(&prefix[..usize::from(*prefix_len)]);
+                }
+                dst.extend_from_slice(body);
+            }
+            Self::Owned(bytes) => dst.extend_from_slice(bytes),
+        }
+    }
+
+    pub(super) fn make_owned(&mut self) -> &mut Vec<u8> {
+        if let Self::Slice {
+            prefix,
+            prefix_len,
+            body,
+        } = self
+        {
+            let mut vec = Vec::with_capacity(usize::from(*prefix_len) + body.len());
+            if *prefix_len > 0 {
+                vec.extend_from_slice(&prefix[..usize::from(*prefix_len)]);
+            }
+            vec.extend_from_slice(body);
+            *self = Self::Owned(vec);
+        }
+        match self {
+            Self::Owned(bytes) => bytes,
+            Self::Slice { .. } => unreachable!(),
+        }
+    }
+}
+
 pub(crate) struct ParsedVideoPacket {
     codec: VideoCodecKind,
     sequence_number: u16,
@@ -66,7 +136,7 @@ pub(crate) struct ParsedVideoPacket {
     video_timing: Option<VideoSendTiming>,
     playout_delay: Option<PlayoutDelay>,
     nack_count: u8,
-    payload: Vec<u8>,
+    payload: PacketPayload,
     received_at: Instant,
 }
 

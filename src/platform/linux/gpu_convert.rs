@@ -169,6 +169,13 @@ pub(crate) struct RgbDma {
     pub modifier: u64,
 }
 
+struct ProgramUniforms {
+    rgb: Option<glow::NativeUniformLocation>,
+    origin: Option<glow::NativeUniformLocation>,
+    src: Option<glow::NativeUniformLocation>,
+    dst: Option<glow::NativeUniformLocation>,
+}
+
 /// Thread-bound resources. Drop is always on the creating thread.
 pub(crate) struct Converter {
     _egl: libloading::Library,
@@ -185,6 +192,8 @@ pub(crate) struct Converter {
     bind_image: BindImage,
     gl: Option<glow::Context>,
     programs: Vec<glow::NativeProgram>,
+    uniforms: Vec<ProgramUniforms>,
+    fbo: Option<glow::NativeFramebuffer>,
     va: Rc<cros_libva::Display>,
     prime2: bool,
 }
@@ -243,6 +252,8 @@ impl Converter {
                 gbm: std::ptr::null_mut(),
                 gl: None,
                 programs: vec![],
+                uniforms: vec![],
+                fbo: None,
                 va,
                 prime2,
                 _egl: egl,
@@ -303,6 +314,18 @@ impl Converter {
             }));
             out.programs.push(out.program(Y_SHADER)?);
             out.programs.push(out.program(UV_SHADER)?);
+            {
+                let gl = out.gl.as_ref().unwrap();
+                for &prog in &out.programs {
+                    out.uniforms.push(ProgramUniforms {
+                        rgb: gl.get_uniform_location(prog, "rgb"),
+                        origin: gl.get_uniform_location(prog, "origin"),
+                        src: gl.get_uniform_location(prog, "src"),
+                        dst: gl.get_uniform_location(prog, "dst"),
+                    });
+                }
+                out.fbo = Some(gl.create_framebuffer().map_err(anyhow::Error::msg)?);
+            }
             let renderer = out
                 .gl
                 .as_ref()
@@ -472,11 +495,11 @@ impl Converter {
             "不支持多对象 NV12 输出"
         );
         let gl = self.gl.as_ref().unwrap();
+        let fbo = self.fbo.expect("converter framebuffer initialized");
         let mut views = vec![];
         // Clean up every temporary EGL/GL view on success and failure. Finish
         // also runs on errors before PipeWire is allowed to reuse the source.
         unsafe {
-            let fbo = gl.create_framebuffer().map_err(anyhow::Error::msg)?;
             let result = (|| -> Result<()> {
                 let source = self.image_texture(rgb, &mut views)?;
                 let mut targets = vec![];
@@ -511,6 +534,7 @@ impl Converter {
                         Some(target),
                         0,
                     );
+                    #[cfg(debug_assertions)]
                     ensure!(
                         gl.check_framebuffer_status(glow::FRAMEBUFFER)
                             == glow::FRAMEBUFFER_COMPLETE,
@@ -518,23 +542,12 @@ impl Converter {
                     );
                     gl.viewport(0, 0, (tw >> plane) as i32, (th >> plane) as i32);
                     let prog = self.programs[plane];
+                    let locs = &self.uniforms[plane];
                     gl.use_program(Some(prog));
-                    gl.uniform_1_i32(gl.get_uniform_location(prog, "rgb").as_ref(), 0);
-                    gl.uniform_2_i32(
-                        gl.get_uniform_location(prog, "origin").as_ref(),
-                        x as i32,
-                        y as i32,
-                    );
-                    gl.uniform_2_i32(
-                        gl.get_uniform_location(prog, "src").as_ref(),
-                        w as i32,
-                        h as i32,
-                    );
-                    gl.uniform_2_i32(
-                        gl.get_uniform_location(prog, "dst").as_ref(),
-                        tw as i32,
-                        th as i32,
-                    );
+                    gl.uniform_1_i32(locs.rgb.as_ref(), 0);
+                    gl.uniform_2_i32(locs.origin.as_ref(), x as i32, y as i32);
+                    gl.uniform_2_i32(locs.src.as_ref(), w as i32, h as i32);
+                    gl.uniform_2_i32(locs.dst.as_ref(), tw as i32, th as i32);
                     gl.draw_arrays(glow::TRIANGLES, 0, 3);
                 }
                 ensure!(gl.get_error() == glow::NO_ERROR, "NV12 GPU 转换失败");
@@ -543,7 +556,6 @@ impl Converter {
             gl.finish();
             let error = gl.get_error();
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-            gl.delete_framebuffer(fbo);
             for (image, tex) in views {
                 gl.delete_texture(tex);
                 (self.destroy_image)(self.display, image);
@@ -559,6 +571,9 @@ impl Drop for Converter {
         unsafe {
             if let Some(gl) = &self.gl {
                 gl.finish();
+                if let Some(fbo) = self.fbo.take() {
+                    gl.delete_framebuffer(fbo);
+                }
                 for p in self.programs.drain(..) {
                     gl.delete_program(p);
                 }

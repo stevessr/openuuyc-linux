@@ -105,11 +105,19 @@ impl PacketBuffer {
     pub(super) fn prepare_parameters(&mut self, packet: &mut ParsedVideoPacket) -> bool {
         let tracked = match packet.codec {
             VideoCodecKind::Av1 => return true,
-            VideoCodecKind::H264 => self.parameters.h264(
-                &mut packet.nalus,
-                packet.is_first_packet_in_frame,
-                &mut packet.payload,
-            ),
+            VideoCodecKind::H264 => {
+                let needs_payload = packet.nalus.iter().any(|n| matches!(n.kind, 7 | 8))
+                    || (packet.is_first_packet_in_frame
+                        && packet.nalus.iter().any(|n| n.kind == 5));
+                let mut empty = Vec::new();
+                let payload = if needs_payload {
+                    packet.payload.make_owned()
+                } else {
+                    &mut empty
+                };
+                self.parameters
+                    .h264(&mut packet.nalus, packet.is_first_packet_in_frame, payload)
+            }
             VideoCodecKind::H265 => self
                 .parameters
                 .h265(&packet.nalus, packet.is_first_packet_in_frame),
@@ -552,7 +560,7 @@ impl PacketBuffer {
                             current.max(packet.packet.received_at)
                         }),
                     );
-                    data.extend_from_slice(&packet.packet.payload);
+                    packet.packet.payload.extend_into(&mut data);
                     cursor = cursor.wrapping_add(1);
                 }
                 if parameter_failed {

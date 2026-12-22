@@ -13,6 +13,7 @@ use webrtc::util::marshal::{Marshal, MarshalSize};
 
 const MAX_K: u8 = 109;
 const MAX_SHARD_SIZE: usize = 1_500;
+const MAX_SHARD_POOL: usize = 64;
 const MIN_SHARD_SIZE: usize = 14;
 const MAX_COMPLETED_BLOCKS: usize = 1_024;
 
@@ -123,6 +124,7 @@ pub(crate) struct RsFecReceiver {
     repair_capacity: usize,
     media_packets: HashMap<u16, Arc<[u8; MAX_SHARD_SIZE]>>,
     media_order: VecDeque<u16>,
+    shard_pool: Vec<Arc<[u8; MAX_SHARD_SIZE]>>,
     blocks: BTreeMap<u16, RsFecBlock>,
     block_order: VecDeque<u16>,
     repair_shards: usize,
@@ -233,6 +235,7 @@ impl RsFecReceiver {
             repair_capacity: packet_capacity,
             media_packets: HashMap::with_capacity(packet_capacity),
             media_order: VecDeque::with_capacity(packet_capacity),
+            shard_pool: Vec::with_capacity(MAX_SHARD_POOL),
             blocks: BTreeMap::new(),
             block_order: VecDeque::new(),
             repair_shards: 0,
@@ -258,23 +261,35 @@ impl RsFecReceiver {
         // A duplicate does not retry a block or replace its retained source.
         if !self.media_packets.contains_key(&sequence_number) && raw_rtp.len() <= MAX_SHARD_SIZE - 2
         {
-            let mut shard = Box::new([0u8; MAX_SHARD_SIZE]);
-            shard[..2].copy_from_slice(&(raw_rtp.len() as u16).to_be_bytes());
-            shard[2..2 + raw_rtp.len()].copy_from_slice(raw_rtp);
+            let mut shard = self.take_shard();
+            let buf = Arc::get_mut(&mut shard).expect("pooled or fresh shard is unique");
+            let prev_len = usize::from(u16::from_be_bytes([buf[0], buf[1]]));
+            let new_end = 2 + raw_rtp.len();
+            let prev_end = (2 + prev_len).min(MAX_SHARD_SIZE);
+            buf[..2].copy_from_slice(&(raw_rtp.len() as u16).to_be_bytes());
+            buf[2..new_end].copy_from_slice(raw_rtp);
+            if prev_end > new_end {
+                buf[new_end..prev_end].fill(0);
+            }
             if !zero_mutable_extensions_in_place(
-                &mut shard[2..2 + raw_rtp.len()],
+                &mut buf[2..new_end],
                 &self.mutable_extensions,
             ) {
+                if self.shard_pool.len() < MAX_SHARD_POOL {
+                    self.shard_pool.push(shard);
+                }
                 return Err(anyhow::anyhow!("invalid RSFEC source RTP header"));
             }
-            let shard: Arc<[u8; MAX_SHARD_SIZE]> = Arc::from(shard);
             self.media_packets
                 .insert(sequence_number, Arc::clone(&shard));
             insert_sequence_ordered(&mut self.media_order, sequence_number);
             if self.media_order.len() > self.media_capacity
                 && let Some(expired) = self.media_order.pop_front()
+                && let Some(old) = self.media_packets.remove(&expired)
+                && self.shard_pool.len() < MAX_SHARD_POOL
+                && Arc::strong_count(&old) == 1
             {
-                self.media_packets.remove(&expired);
+                self.shard_pool.push(old);
             }
             // The official loop stops after inserting into the first eligible
             // block, but skips blocks that already own this source index.
@@ -437,8 +452,24 @@ impl RsFecReceiver {
         self.block_order.retain(|value| *value != block_id);
     }
 
+    fn take_shard(&mut self) -> Arc<[u8; MAX_SHARD_SIZE]> {
+        while let Some(mut shard) = self.shard_pool.pop() {
+            if Arc::get_mut(&mut shard).is_some() {
+                return shard;
+            }
+        }
+        Arc::new([0u8; MAX_SHARD_SIZE])
+    }
+
     fn reset_recent_state(&mut self) {
-        self.media_packets.clear();
+        for (_, old) in self.media_packets.drain() {
+            if self.shard_pool.len() >= MAX_SHARD_POOL {
+                break;
+            }
+            if Arc::strong_count(&old) == 1 {
+                self.shard_pool.push(old);
+            }
+        }
         self.media_order.clear();
         self.blocks.clear();
         self.block_order.clear();

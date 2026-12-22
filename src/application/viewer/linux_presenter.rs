@@ -158,6 +158,8 @@ pub(crate) struct ConnectingWindowsRunner {
     )>,
     /// 所有播放窗口共享的屏目录与解码器池，从第一条 Playing 会话取出来。
     screens: Option<super::screens::ScreenPlayback>,
+    /// Last screen ID list pushed to `screens.set_visible`.
+    last_visible: Vec<i32>,
     /// 播放窗口发给 runner 的窗口级请求。
     requests: std_mpsc::Sender<WindowRequest>,
     request_rx: std_mpsc::Receiver<WindowRequest>,
@@ -486,6 +488,7 @@ impl ConnectingWindowsRunner {
             audio: None,
             audio_restore_geometry: None,
             screens: None,
+            last_visible: Vec::new(),
             requests,
             request_rx,
             detached: Vec::new(),
@@ -1682,7 +1685,7 @@ impl ConnectingWindowsRunner {
     }
 
     /// 把每个窗口要看的那几块屏合并起来交给共享的解码器池。
-    fn sync_visible(&self) {
+    fn sync_visible(&mut self) {
         let Some(screens) = &self.screens else {
             return;
         };
@@ -1700,12 +1703,19 @@ impl ConnectingWindowsRunner {
         }
         visible.sort_unstable();
         visible.dedup();
-        screens.set_visible(visible);
+        if visible != self.last_visible {
+            self.last_visible.clone_from(&visible);
+            screens.set_visible(visible);
+        }
     }
 
     /// 把目录里还没分给任何窗口的屏补进所属模拟设备窗口。
     fn sync_tabs(&mut self) -> bool {
-        let elsewhere = self.detached_tabs();
+        let elsewhere = if self.detached.is_empty() {
+            Vec::new()
+        } else {
+            self.detached_tabs()
+        };
         let Stage::Playing(player) = &mut self.stage else {
             return false;
         };
@@ -2009,7 +2019,11 @@ impl ApplicationHandler<UiEvent> for ConnectingWindowsRunner {
         }
         self.poll_detached();
         self.sync_visible();
-        let elsewhere = self.detached_tabs();
+        let elsewhere = if self.detached.is_empty() {
+            Vec::new()
+        } else {
+            self.detached_tabs()
+        };
         if let Stage::Playing(player) = &mut self.stage {
             let mut redraw = player.poll_pending();
             // 拖放那条通道读 socket 的仍然是 winit，这里只把已经读进来的事件

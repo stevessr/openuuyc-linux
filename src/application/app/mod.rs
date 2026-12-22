@@ -290,6 +290,8 @@ struct DeviceCenterApp {
     login_status: String,
     login_qr: Option<egui::TextureHandle>,
     login_error: Option<String>,
+    #[cfg(target_os = "linux")]
+    last_snapshot_at: Option<Instant>,
 }
 
 impl DeviceCenterApp {
@@ -356,13 +358,17 @@ impl DeviceCenterApp {
             login_status: String::new(),
             login_qr: None,
             login_error: None,
+            #[cfg(target_os = "linux")]
+            last_snapshot_at: None,
         }
     }
 
-    fn drain_events(&mut self, ctx: &egui::Context) {
+    fn drain_events(&mut self, ctx: &egui::Context) -> bool {
         self.updates.poll(ctx);
         self.diagnostics.poll();
+        let mut had_events = false;
         while let Ok(event) = self.worker.events.try_recv() {
+            had_events = true;
             match event {
                 GuiEvent::ExitReady(result) => {
                     self.exit_pending = false;
@@ -619,7 +625,9 @@ impl DeviceCenterApp {
                         LoginProgress::QrReady(content) => {
                             #[cfg(target_os = "linux")]
                             if gpui_bridge::active() {
-                                gpui_bridge::set_qr(Some(content.clone()));
+                                gpui_bridge::set_qr(Some(content));
+                                self.login_status = "使用 UU 远程手机端扫码".to_owned();
+                                continue;
                             }
                             match qr_texture(ctx, &content) {
                                 Ok(texture) => {
@@ -885,7 +893,9 @@ impl DeviceCenterApp {
         {
             let change = self.queued_mutation.take().unwrap();
             self.send_mutation(change);
+            had_events = true;
         }
+        had_events
     }
 
     fn begin_login(&mut self, ctx: &egui::Context) {
@@ -1409,7 +1419,7 @@ impl crate::ui::App for DeviceCenterApp {
             });
             return;
         }
-        self.drain_events(&ctx);
+        let _ = self.drain_events(&ctx);
         self.tick_assist_link();
         self.tick_notifications();
         self.tick_power();

@@ -259,14 +259,10 @@ impl VideoLayer {
         self.frame.is_some()
     }
 
-    /// Whether the current picture aliases a decoder surface.
-    ///
-    /// The caller must not let that surface return to the decoder pool until
-    /// the GPU is done sampling it, so it waits for the submission to complete.
-    pub(crate) fn holds_dmabuf(&self) -> bool {
-        self.frame
-            .as_ref()
-            .is_some_and(|frame| frame.lease.is_some())
+    /// Clones the active surface lease so it can be kept alive until a GPU
+    /// submission finishes sampling the imported dmabuf textures.
+    pub(crate) fn dmabuf_lease(&self) -> Option<crate::platform::linux::dmabuf::SurfaceLease> {
+        self.frame.as_ref().and_then(|frame| frame.lease.clone())
     }
 
     pub(crate) fn clear(&mut self) {

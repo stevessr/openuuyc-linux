@@ -529,6 +529,9 @@ pub(crate) struct Desktop {
     /// The last system-memory picture, which X11 compares against.
     last: Option<Arc<Vec<u8>>>,
     last_size: (u32, u32),
+    /// The last raw X11 capture pixels so unchanged frames skip `scale()`.
+    last_raw: Vec<u8>,
+    last_raw_size: (u32, u32),
     /// When X11 was last read. X11 cannot wait for the next present, so it is
     /// polled at the refresh rate, the rate Windows' `AcquireNextFrame`
     /// delivers at; the capture loop drops frames down to the target rate.
@@ -568,6 +571,8 @@ impl Desktop {
             backend,
             last: None,
             last_size: (0, 0),
+            last_raw: Vec::new(),
+            last_raw_size: (0, 0),
             polled: None,
             refreshed: Instant::now(),
             _power: power,
@@ -751,15 +756,24 @@ impl Desktop {
                 if let Err(error) = grab.grab(&self.screen, cursor) {
                     break Err(error);
                 }
-                let size = output(self.screen.width, self.screen.height, quality, maximum);
-                let image = scale(grab.pixels(), (self.screen.width, self.screen.height), size);
-                // X11 cannot say whether anything changed; compare.
+                let from = (self.screen.width, self.screen.height);
+                let size = output(from.0, from.1, quality, maximum);
+                let raw = grab.pixels();
+                // X11 cannot say whether anything changed; compare raw pixels
+                // before scaling so a still desktop skips thread-pool scaling.
                 if self.last_size != size
-                    || self
-                        .last
-                        .as_deref()
-                        .is_none_or(|last| differs(last, &image))
+                    || self.last_raw_size != from
+                    || self.last.is_none()
+                    || differs(&self.last_raw, raw)
                 {
+                    if self.last_raw.len() == raw.len() {
+                        self.last_raw.copy_from_slice(raw);
+                    } else {
+                        self.last_raw.clear();
+                        self.last_raw.extend_from_slice(raw);
+                    }
+                    self.last_raw_size = from;
+                    let image = scale(raw, from, size);
                     break Ok(Some((size, image)));
                 }
                 if Instant::now() >= deadline {

@@ -39,25 +39,18 @@ pub(crate) struct Snapshot {
     pub image: Option<Image>,
 }
 /// Samples the pointer for the capture, re-encoding its shape only when the
-/// cursor changes (or at most every 250 ms), as the Windows sampler does.
+/// XFixes cursor serial changes.
 #[derive(Default)]
 pub(crate) struct Sampler {
     handle: usize,
     image: Option<Image>,
-    sampled: Option<std::time::Instant>,
 }
 impl Sampler {
     pub fn sample(&mut self) -> Result<Snapshot> {
         use base64::Engine;
         use image::ImageEncoder;
         let pointer = pointer()?;
-        if pointer.showing
-            && (self.handle != pointer.handle
-                || self.image.is_none()
-                || self
-                    .sampled
-                    .is_none_or(|at| at.elapsed() >= std::time::Duration::from_millis(250)))
-        {
+        if pointer.showing && (self.handle != pointer.handle || self.image.is_none()) {
             let shape = shape(pointer.handle)?;
             let mut png = Vec::new();
             image::codecs::png::PngEncoder::new(&mut png).write_image(
@@ -75,7 +68,6 @@ impl Sampler {
                 png: base64::engine::general_purpose::STANDARD.encode(png),
             });
             self.handle = pointer.handle;
-            self.sampled = Some(std::time::Instant::now());
         }
         Ok(Snapshot {
             showing: pointer.showing,
@@ -94,24 +86,51 @@ struct Connection {
     connection: RustConnection,
     last: Option<GetCursorImageAndNameReply>,
 }
-/// One connection for the session's pointer polling; reopened after an error.
-static SAMPLER: Mutex<Option<Connection>> = Mutex::new(None);
+struct SamplerState {
+    connection: Option<Connection>,
+    retry_after: Option<std::time::Instant>,
+}
+/// One connection for the session's pointer polling; reopened after a cooldown on error.
+static SAMPLER: Mutex<SamplerState> = Mutex::new(SamplerState {
+    connection: None,
+    retry_after: None,
+});
 
 fn sample<T>(read: impl FnOnce(&GetCursorImageAndNameReply) -> T) -> Result<T> {
     let mut sampler = SAMPLER.lock().unwrap_or_else(|e| e.into_inner());
-    if sampler.is_none() {
-        let (connection, _) =
-            crate::platform::linux::x11_connection::connect().context("连接 X11 显示失败")?;
-        connection
-            .xfixes_query_version(4, 0)?
-            .reply()
-            .context("X 服务器不支持 XFixes")?;
-        *sampler = Some(Connection {
-            connection,
-            last: None,
-        });
+    if sampler.connection.is_none() {
+        if std::env::var_os("DISPLAY").is_none()
+            || sampler
+                .retry_after
+                .is_some_and(|at| std::time::Instant::now() < at)
+        {
+            return Err(anyhow::anyhow!("X11 光标采样暂不可用"));
+        }
+        let connected = crate::platform::linux::x11_connection::connect()
+            .context("连接 X11 显示失败")
+            .and_then(|(connection, _)| {
+                connection
+                    .xfixes_query_version(4, 0)?
+                    .reply()
+                    .context("X 服务器不支持 XFixes")?;
+                Ok(connection)
+            });
+        match connected {
+            Ok(connection) => {
+                sampler.connection = Some(Connection {
+                    connection,
+                    last: None,
+                });
+                sampler.retry_after = None;
+            }
+            Err(error) => {
+                sampler.retry_after =
+                    Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
+                return Err(error);
+            }
+        }
     }
-    let active = sampler.as_mut().unwrap();
+    let active = sampler.connection.as_mut().unwrap();
     let reply = active
         .connection
         .xfixes_get_cursor_image_and_name()
@@ -124,7 +143,9 @@ fn sample<T>(read: impl FnOnce(&GetCursorImageAndNameReply) -> T) -> Result<T> {
             Ok(result)
         }
         Err(error) => {
-            *sampler = None;
+            sampler.connection = None;
+            sampler.retry_after =
+                Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
             Err(error.context("读取光标失败"))
         }
     }
@@ -146,6 +167,7 @@ pub(crate) fn shape(handle: usize) -> Result<Shape> {
     let cached = {
         let sampler = SAMPLER.lock().unwrap_or_else(|e| e.into_inner());
         sampler
+            .connection
             .as_ref()
             .and_then(|s| s.last.as_ref())
             .filter(|last| last.cursor_serial as usize == handle)

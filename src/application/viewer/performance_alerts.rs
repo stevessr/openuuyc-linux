@@ -48,7 +48,7 @@ fn smoothstep(value: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-pub(super) fn show(ctx: &egui::Context, health: &Assessment, bounds: Rect) {
+pub(super) fn show(ctx: &egui::Context, health: &Assessment, bounds: Rect) -> bool {
     let now = Instant::now();
     // Each viewer context owns a bounded set of paint-only animation states.
     let state_id = egui::Id::new("performance-alert-transitions");
@@ -56,7 +56,7 @@ pub(super) fn show(ctx: &egui::Context, health: &Assessment, bounds: Rect) {
     let count = health.alerts.iter().filter(|a| a.expires_at > now).count();
     if count == 0 || bounds.width() < SIZE + MARGIN * 2.0 || bounds.height() < SIZE + MARGIN * 2.0 {
         ctx.data_mut(|data| data.remove::<Transitions>(state_id));
-        return;
+        return count > 0;
     }
     let mut transitions =
         ctx.data_mut(|data| data.get_temp::<Transitions>(state_id).unwrap_or_default());
@@ -119,6 +119,7 @@ pub(super) fn show(ctx: &egui::Context, health: &Assessment, bounds: Rect) {
         index += 1;
     }
     ctx.data_mut(|data| data.insert_temp(state_id, transitions));
+    true
 }
 
 fn paint_icon(p: &Painter, origin: Pos2, metric: Metric, color: Color32, width: f32) {

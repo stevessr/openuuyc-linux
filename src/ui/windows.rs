@@ -191,7 +191,17 @@ impl Hidden {
         sync_tray(self.tray.as_ref(), self.app.0.controlled());
         // Platform output (cursor, IME, clipboard, links) only follows user
         // input, which a window-less pass never has.
-        let (drawing, _platform, mut viewports) = split_output(output);
+        let (mut drawing, _platform, mut viewports) = split_output(output);
+        #[cfg(target_os = "linux")]
+        if crate::application::app::gpui_bridge::active() {
+            // The hidden winit service owner never presents an egui surface;
+            // clear deltas to avoid unbounded texture retention and satisfy epaint's drop check.
+            drawing.textures_delta.clear();
+            drop(drawing);
+        } else {
+            self.retained.defer_output(drawing);
+        }
+        #[cfg(not(target_os = "linux"))]
         self.retained.defer_output(drawing);
         let mut delay = HIDDEN_TICK;
         let mut show = false;
@@ -881,7 +891,8 @@ impl DesktopWindow {
         if self.gpui_service {
             // Never present a surface frame for the hidden winit service owner;
             // on Wayland committing a buffer would map a blank duplicate window.
-            self.presenter.defer_output(drawing);
+            let mut drawing = drawing;
+            drawing.textures_delta.clear();
             return Ok(());
         }
         if !self.close_requested

@@ -229,66 +229,71 @@ pub(crate) fn run(background: bool) -> Result<()> {
                 open_center_window(tracker.clone(), cx);
             }
 
-            // Lightweight background coordinator: polls bridge version every 100ms,
-            // only notifies the view when state actually changes, handles tray reopen & exit.
+            // Event-driven background coordinator: blocks on the bridge condvar
+            // so idle wakeups drop to zero while changes arrive immediately.
             let poll_tracker = tracker.clone();
             cx.spawn(async move |cx| {
                 let mut last_version = 0u64;
+                let mut last_show_gen = gpui_bridge::show_generation();
                 loop {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(100))
+                    let (changed, show_gen) = cx
+                        .background_executor()
+                        .spawn(async move {
+                            gpui_bridge::wait_for_change(last_version, last_show_gen)
+                        })
                         .await;
-                    let changed = gpui_bridge::snapshot_if_changed(last_version);
-                    let show_gen = gpui_bridge::show_generation();
+                    if changed.is_none() && show_gen == last_show_gen {
+                        break;
+                    }
+                    last_show_gen = show_gen;
                     let exit_ready = changed
                         .as_ref()
                         .map(|(_, s)| s.exit_ready)
                         .unwrap_or(false);
 
-                    let should_quit = cx
-                        .update(|cx| {
-                            if exit_ready {
-                                cx.quit();
-                                return true;
-                            }
-                            let mut need_open = false;
-                            let mut existing_handle = None;
-                            {
-                                let mut t = poll_tracker.borrow_mut();
-                                if show_gen != t.last_show_gen {
-                                    t.last_show_gen = show_gen;
-                                    if let Some(handle) = t.handle {
-                                        if cx.windows().contains(&handle) {
-                                            existing_handle = Some(handle);
-                                        } else {
-                                            t.handle = None;
-                                            t.view = None;
-                                            need_open = true;
-                                        }
+                    let should_quit = cx.update(|cx| {
+                        if exit_ready {
+                            cx.quit();
+                            return true;
+                        }
+                        let mut need_open = false;
+                        let mut existing_handle = None;
+                        {
+                            let mut t = poll_tracker.borrow_mut();
+                            if show_gen != t.last_show_gen {
+                                t.last_show_gen = show_gen;
+                                if let Some(handle) = t.handle {
+                                    if cx.windows().contains(&handle) {
+                                        existing_handle = Some(handle);
                                     } else {
+                                        t.handle = None;
+                                        t.view = None;
                                         need_open = true;
                                     }
+                                } else {
+                                    need_open = true;
                                 }
                             }
-                            if let Some(handle) = existing_handle {
-                                let _ = handle.update(cx, |_, window, _| {
-                                    window.activate_window();
-                                });
-                            } else if need_open {
-                                open_center_window(poll_tracker.clone(), cx);
-                            }
+                        }
+                        if let Some(handle) = existing_handle {
+                            let _ = handle.update(cx, |_, window, _| {
+                                window.activate_window();
+                            });
+                        } else if need_open {
+                            open_center_window(poll_tracker.clone(), cx);
+                        }
 
-                            if let Some((ver, snap)) = changed {
-                                last_version = ver;
-                                let weak = poll_tracker.borrow().view.clone();
-                                if let Some(weak) = weak {
-                                    let _ = weak.update(cx, |center, cx| {
-                                        center.apply_snapshot(ver, snap, cx);
-                                    });
-                                }
+                        if let Some((ver, snap)) = changed {
+                            last_version = ver;
+                            let weak = poll_tracker.borrow().view.clone();
+                            if let Some(weak) = weak {
+                                let _ = weak.update(cx, |center, cx| {
+                                    center.apply_snapshot(ver, snap, cx);
+                                });
                             }
-                            false
-                        });
+                        }
+                        false
+                    });
                     if should_quit {
                         break;
                     }
@@ -469,6 +474,12 @@ impl ControlCenter {
     fn apply_snapshot(&mut self, version: u64, snap: Snapshot, cx: &mut Context<Self>) {
         let was_signed_in = self.snap.signed_in;
         self.version = version;
+        let mut snap = snap;
+        // Pre-sort once per snapshot so `render_devices_page` never sorts or
+        // allocates lowercase keys on every animation/hover frame.
+        snap.devices.sort_by_cached_key(|d| {
+            (d.group as u8, !d.online, d.name.to_lowercase(), d.id.clone())
+        });
         self.snap = snap;
         self.sync_qr_cache();
         if !was_signed_in && self.snap.signed_in {
@@ -1300,4 +1311,29 @@ fn encode_qr_png(content: &str) -> Option<gpui_kit::Image> {
         .write_to(&mut cursor, image::ImageFormat::Png)
         .ok()?;
     Some(gpui_kit::Image::from_bytes(ImageFormat::Png, png))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn rounded_material_symbols_are_available_and_render() {
+        assert!(gpui_kit_material::icons::Asset::Font(Style::Rounded).is_available());
+        for name in [
+            "devices",
+            "computer",
+            "terminal",
+            "settings",
+            "palette",
+            "monitor_heart",
+            "circle",
+        ] {
+            let symbol = Symbol::named(name).expect("symbol exists in catalog");
+            assert!(
+                symbol.icon().style(Style::Rounded).to_svg().is_ok(),
+                "symbol {name} failed to render with Style::Rounded"
+            );
+        }
+    }
 }

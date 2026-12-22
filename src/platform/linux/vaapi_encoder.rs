@@ -77,6 +77,9 @@ pub(crate) struct Encoder {
     /// surface named as `CurrPic` with its own DPB buffer and drops it once
     /// unreferenced, so a source surface there is freed under the encoder.
     reconstructed: Vec<Surface<()>>,
+    /// Reused coded output buffer; safe across frames because `encode_picture`
+    /// syncs and unmaps it before returning.
+    coded: Option<EncCodedBuffer>,
     /// Slot the next frame is reconstructed into.
     next: usize,
     /// Slot holding the frame the driver may use as a reference.
@@ -176,6 +179,9 @@ impl Encoder {
             .create_context(&config, size.0, size.1, Some(&surfaces), true)
             .map_err(|error| EncodeError::Backend(error.to_string()))?;
         let input = surfaces.pop();
+        let coded = context
+            .create_enc_coded(coded_buffer_size(size.0, size.1))
+            .map_err(|error| EncodeError::Backend(format!("create_enc_coded: {error}")))?;
         let parameter_sets =
             openuuyc_h264::encoder::parameter_sets(openuuyc_h264::encoder::Config {
                 width: size.0,
@@ -188,6 +194,7 @@ impl Encoder {
             context,
             input,
             reconstructed: surfaces,
+            coded: Some(coded),
             next: 0,
             reference: None,
             width: size.0,
@@ -396,48 +403,54 @@ impl Encoder {
         surface: Surface<D>,
     ) -> Result<(Vec<u8>, Surface<D>), EncodeError> {
         let coded = self
-            .context
-            .create_enc_coded(coded_buffer_size(self.width, self.height))
-            .map_err(|error| EncodeError::Backend(format!("create_enc_coded: {error}")))?;
-        let buffers = self.parameter_buffers(index, &coded, idr)?;
-        let mut picture = Picture::new(timestamp.max(0) as u64, Rc::clone(&self.context), surface);
-        for buffer in buffers {
-            let buffer = self
-                .context
-                .create_buffer(buffer)
-                .map_err(|error| EncodeError::Backend(format!("create_buffer: {error}")))?;
-            picture.add_buffer(buffer);
-        }
-        let picture = picture
-            .begin()
-            .map_err(|error| EncodeError::Backend(format!("begin: {error}")))?
-            .render()
-            .map_err(|error| EncodeError::Backend(format!("render: {error}")))?
-            .end()
-            .map_err(|error| EncodeError::Backend(format!("end: {error}")))?;
-        let picture = picture
-            .sync()
-            .map_err(|(error, _)| EncodeError::Backend(error.to_string()))?;
-        // `vaEndPicture` filled the coded buffer, so the picture is done with.
-        // Reclaim the surface so the next frame can reuse the slot.
-        let surface = picture
-            .take_surface()
-            .unwrap_or_else(|_| unreachable!("the picture owns its surface alone"));
-        let mapped = MappedCodedBuffer::new(&coded)?;
-        let mut data = Vec::new();
-        for segment in mapped.iter() {
-            tracing::debug!(
-                bit_offset = segment.bit_offset,
-                status = segment.status,
-                len = segment.buf.len(),
-                "coded segment"
-            );
-            data.extend_from_slice(segment.buf);
-        }
-        if data.is_empty() {
-            return Err(EncodeError::Backend("编码器未输出码流".into()));
-        }
-        Ok((data, surface))
+            .coded
+            .take()
+            .ok_or_else(|| EncodeError::Backend("编码输出缓冲已借出".into()))?;
+        let result = (|| {
+            let buffers = self.parameter_buffers(index, &coded, idr)?;
+            let mut picture =
+                Picture::new(timestamp.max(0) as u64, Rc::clone(&self.context), surface);
+            for buffer in buffers {
+                let buffer = self
+                    .context
+                    .create_buffer(buffer)
+                    .map_err(|error| EncodeError::Backend(format!("create_buffer: {error}")))?;
+                picture.add_buffer(buffer);
+            }
+            let picture = picture
+                .begin()
+                .map_err(|error| EncodeError::Backend(format!("begin: {error}")))?
+                .render()
+                .map_err(|error| EncodeError::Backend(format!("render: {error}")))?
+                .end()
+                .map_err(|error| EncodeError::Backend(format!("end: {error}")))?;
+            let picture = picture
+                .sync()
+                .map_err(|(error, _)| EncodeError::Backend(error.to_string()))?;
+            // `vaEndPicture` filled the coded buffer, so the picture is done with.
+            // Reclaim the surface so the next frame can reuse the slot.
+            let surface = picture
+                .take_surface()
+                .unwrap_or_else(|_| unreachable!("the picture owns its surface alone"));
+            let mapped = MappedCodedBuffer::new(&coded)?;
+            let total: usize = mapped.iter().map(|segment| segment.buf.len()).sum();
+            let mut data = Vec::with_capacity(total);
+            for segment in mapped.iter() {
+                tracing::debug!(
+                    bit_offset = segment.bit_offset,
+                    status = segment.status,
+                    len = segment.buf.len(),
+                    "coded segment"
+                );
+                data.extend_from_slice(segment.buf);
+            }
+            if data.is_empty() {
+                return Err(EncodeError::Backend("编码器未输出码流".into()));
+            }
+            Ok((data, surface))
+        })();
+        self.coded = Some(coded);
+        result
     }
 
     /// The parameter buffers for one picture, in submission order.
@@ -627,13 +640,16 @@ impl Encoder {
 /// slice header is submitted as well, so its IDRs carry no SPS. Its slices
 /// follow the packed SPS/PPS it parsed, so these are the right ones to send.
 fn include_parameter_sets(mut encoded: Vec<u8>, parameter_sets: &[u8], idr: bool) -> Vec<u8> {
+    if !idr {
+        return encoded;
+    }
     // A start code followed by an SPS header. Emulation prevention keeps
     // `00 00 01` out of NAL payloads. No `media::video_format` here: the GPU
     // conversion probes include this file with a media module of their own.
     let has_sps = encoded
         .windows(4)
         .any(|window| window[..3] == [0, 0, 1] && window[3] & 0x1f == 7);
-    if idr && !has_sps {
+    if !has_sps {
         let mut complete = parameter_sets.to_vec();
         complete.append(&mut encoded);
         complete

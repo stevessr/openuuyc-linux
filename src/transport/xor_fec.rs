@@ -2,7 +2,7 @@
 //! ForwardErrorCorrection object owns the same packet/ref-counted recovery
 //! lists for both formats (streamer!51E82E..51F41C).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use anyhow::{Result, ensure};
@@ -44,6 +44,7 @@ struct RepairPacket {
 pub(crate) struct XorFecReceiver {
     protected_ssrc: u32,
     media: VecDeque<MediaPacket>,
+    media_seqs: HashSet<u16>,
     repairs: VecDeque<RepairPacket>,
     mutable_extensions: HashMap<u8, usize>,
 }
@@ -56,6 +57,7 @@ impl XorFecReceiver {
         Self {
             protected_ssrc,
             media: VecDeque::new(),
+            media_seqs: HashSet::with_capacity(MAX_MEDIA_PACKETS),
             repairs: VecDeque::new(),
             mutable_extensions: mutable_extensions.into_iter().collect(),
         }
@@ -70,6 +72,7 @@ impl XorFecReceiver {
                 .is_some_and(|last| distance(last.sequence, sequence) > MAX_MEDIA_PACKETS as u16)
         {
             self.media.clear();
+            self.media_seqs.clear();
             self.repairs.clear();
         }
         while self.repairs.front().is_some_and(|oldest| {
@@ -85,7 +88,7 @@ impl XorFecReceiver {
             "XOR FEC media packet is shorter than its RTP header"
         );
         self.prepare(self.protected_ssrc, sequence);
-        if !self.media.iter().any(|packet| packet.sequence == sequence) {
+        if !self.media_seqs.contains(&sequence) {
             // ULPFEC's official ProcessReceivedFec keeps the original packet
             // when RTP reparse fails, so do not invent a mandatory failure
             // policy for this normalization helper.
@@ -158,18 +161,33 @@ impl XorFecReceiver {
                 }
             }
         }
-        let position = self
+        let packet = MediaPacket { sequence, data };
+        if self
             .media
-            .iter()
-            .position(|packet| ahead_of(packet.sequence, sequence))
-            .unwrap_or(self.media.len());
-        self.media.insert(position, MediaPacket { sequence, data });
-        if self.media.len() > MAX_MEDIA_PACKETS {
-            self.media.pop_front();
+            .back()
+            .is_none_or(|last| ahead_of(sequence, last.sequence))
+        {
+            self.media.push_back(packet);
+        } else {
+            let position = self
+                .media
+                .iter()
+                .rposition(|existing| !ahead_of(existing.sequence, sequence))
+                .map_or(0, |index| index + 1);
+            self.media.insert(position, packet);
+        }
+        self.media_seqs.insert(sequence);
+        if self.media.len() > MAX_MEDIA_PACKETS
+            && let Some(evicted) = self.media.pop_front()
+        {
+            self.media_seqs.remove(&evicted.sequence);
         }
     }
 
     fn recover_available(&mut self) -> Vec<Vec<u8>> {
+        if self.repairs.is_empty() {
+            return Vec::new();
+        }
         let mut recovered: Vec<(u16, Vec<u8>)> = Vec::new();
         let mut index = 0;
         while let Some(repair) = self.repairs.get(index) {

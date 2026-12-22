@@ -360,6 +360,11 @@ impl UiPresenter {
     /// 窗口要销毁了（主窗口收进托盘）：放掉 surface，绘制资源留下。
     pub(crate) fn detach(&mut self) {
         self.release_surface();
+        // Drain pending `on_submitted_work_done` callbacks so decoder leases return cleanly.
+        let _ = self.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(std::time::Duration::from_millis(250)),
+        });
         self.configured = false;
         self.presented_once = false;
     }
@@ -396,6 +401,8 @@ impl UiPresenter {
     pub(crate) fn upload_video(&mut self, width: u32, height: u32, pixels: &[u8]) -> Result<bool> {
         let device_health = Arc::clone(&self.device_health);
         with_device_health(&device_health, || {
+        // Reclaim leases from completed GPU submissions before importing the next surface.
+        let _ = self.device.poll(wgpu::PollType::Poll);
         let scope = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let result = self
             .video
@@ -419,6 +426,8 @@ impl UiPresenter {
     ) -> Result<bool> {
         let device_health = Arc::clone(&self.device_health);
         with_device_health(&device_health, || {
+        // Reclaim leases from completed GPU submissions before importing the next surface.
+        let _ = self.device.poll(wgpu::PollType::Poll);
         let scope = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let result = self
             .video
@@ -487,6 +496,8 @@ impl UiPresenter {
     ) -> Result<bool> {
         let device_health = Arc::clone(&self.device_health);
         with_device_health(&device_health, || {
+        // Reclaim leases from completed GPU submissions before importing the next surface.
+        let _ = self.device.poll(wgpu::PollType::Poll);
         let scope = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
         let imported = self.video.upload_dmabuf(&self.device, frame, width, height);
         let uploaded = self.settle_upload(scope, Ok(imported))?;
@@ -643,9 +654,14 @@ impl UiPresenter {
             }
             self.renderer.render(&mut pass, &jobs, &descriptor);
         }
-        let submission = self
+        let _submission = self
             .queue
             .submit(user_buffers.into_iter().chain(Some(encoder.finish())));
+        // Keep the imported dmabuf's decoder surface leased until this GPU
+        // submission completes instead of synchronously stalling the UI thread.
+        if let Some(lease) = self.video.dmabuf_lease() {
+            self.queue.on_submitted_work_done(move || drop(lease));
+        }
         // Freeing after submit keeps a texture alive while the frame still uses it.
         for id in &output.textures_delta.free {
             self.renderer.free_texture(id);
@@ -655,27 +671,9 @@ impl UiPresenter {
         output.textures_delta.clear();
         self.queue.present(frame);
         self.presented_once = true;
-        // Nothing else reclaims what a finished submission held. Each frame's
-        // `write_texture` takes a staging buffer from the device, and neither
-        // submitting nor presenting hands it back -- only maintaining the device
-        // does. Without this the buffers pile up at the video bitrate, a few
-        // hundred megabytes a second, until an upload fails with out of memory.
-        //
-        // When the picture aliases a decoder surface the wait must be real:
-        // the next upload drops the lease and frees that surface for decoding,
-        // which would overwrite it while the GPU is still sampling. Blocking
-        // here costs the tail of one frame and removes that race. The wait is
-        // bounded: a hung or lost device must not freeze the UI thread, and
-        // the worst a late frame can cost is one torn picture.
-        let poll = if self.video.holds_dmabuf() {
-            wgpu::PollType::Wait {
-                submission_index: Some(submission),
-                timeout: Some(std::time::Duration::from_millis(250)),
-            }
-        } else {
-            wgpu::PollType::Poll
-        };
-        if let Err(error) = self.device.poll(poll) {
+        // Reclaim staging buffers and invoke `on_submitted_work_done` callbacks
+        // for finished submissions without stalling the shared UI/viewer thread.
+        if let Err(error) = self.device.poll(wgpu::PollType::Poll) {
             tracing::debug!(?error, "维护 GPU 设备失败");
         }
         Ok(UiFrame::Presented)
@@ -713,6 +711,11 @@ impl Drop for UiPresenter {
             pending.textures_delta.clear();
         }
         self.release_surface();
+        // Drain pending `on_submitted_work_done` callbacks so decoder leases return cleanly.
+        let _ = self.device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: Some(std::time::Duration::from_millis(250)),
+        });
     }
 }
 

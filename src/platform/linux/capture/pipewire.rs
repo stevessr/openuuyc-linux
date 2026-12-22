@@ -845,22 +845,27 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
     let api = callbacks.api;
     // Only the newest buffer matters; return any older ones unread.
     let mut newest: *mut PwBuffer = std::ptr::null_mut();
+    let mut drained = 0u64;
     loop {
         let buffer = unsafe { (api.stream_dequeue_buffer)(callbacks.stream) };
         if buffer.is_null() {
             break;
         }
-        lock(&callbacks.shared.state).drained += 1;
+        drained += 1;
         if !newest.is_null() {
             unsafe { (api.stream_queue_buffer)(callbacks.stream, newest) };
         }
         newest = buffer;
     }
     if newest.is_null() {
+        if drained > 0 {
+            lock(&callbacks.shared.state).drained += drained;
+        }
         return;
     }
     let (format, target) = {
-        let state = lock(&callbacks.shared.state);
+        let mut state = lock(&callbacks.shared.state);
+        state.drained += drained;
         (state.format, state.target)
     };
     let picture = match format {
@@ -1081,9 +1086,6 @@ fn copy_cropped_pixels(
     // a pass over the frame for nothing, so the buffer is left as the
     // compositor sent it.
     let swap = matches!(format, VIDEO_RGBX | VIDEO_RGBA);
-    // Every byte is written below, so the frame is appended into uninitialized
-    // capacity instead of being zero-filled first: at 1440p that zero-fill was
-    // 14 MB of stores per frame on the capture thread.
     let mut pixels = Vec::with_capacity(w * h * 4);
     if !swap {
         // The common case is already BGRX, so each row is a straight copy.
@@ -1092,14 +1094,22 @@ fn copy_cropped_pixels(
             pixels.extend_from_slice(&source[start..start + w * 4]);
         }
     } else {
-        // Swap red and blue while copying, so the result is BGRA either way.
-        for row in 0..h {
+        // Swap red and blue while writing straight into spare capacity,
+        // avoiding a full-frame zero-fill before overwriting every byte.
+        let total = w * h * 4;
+        let dst = &mut pixels.spare_capacity_mut()[..total];
+        for (row, dst_row) in dst.chunks_exact_mut(w * 4).enumerate() {
             let start = base + (y + row) * stride + x * 4;
             let source_row = &source[start..start + w * 4];
-            for texel in source_row.chunks_exact(4) {
-                pixels.extend_from_slice(&[texel[2], texel[1], texel[0], texel[3]]);
+            for (dst_px, texel) in dst_row.chunks_exact_mut(4).zip(source_row.chunks_exact(4)) {
+                dst_px[0].write(texel[2]);
+                dst_px[1].write(texel[1]);
+                dst_px[2].write(texel[0]);
+                dst_px[3].write(texel[3]);
             }
         }
+        // SAFETY: every byte in `0..total` was written above.
+        unsafe { pixels.set_len(total) };
     }
     Some(Picture {
         width: w as u32,

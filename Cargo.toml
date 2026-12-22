@@ -275,15 +275,14 @@ pollster = "0.4"
 # cpal::default_host() picks it when the server is there, ALSA otherwise.
 cpal = { version = "0.18.2", features = ["pulseaudio"] }
 # Material Design 3 Linux control center powered by GPUI Kit.
-alacritty_terminal = { version = "0.26.0", default-features = false }
 gpui-kit = "1.0.0"
+gpui-material-symbols = { version = "0.6", default-features = false, features = ["gpui-kit", "rounded"] }
 gpui-kit-material = { version = "0.7", default-features = false, features = [
     "adaptive",
     "buttons",
     "containment",
     "dialogs",
     "dynamic-color",
-    "embedded-symbols",
     "feedback",
     "inputs",
     "menus",
@@ -314,9 +313,7 @@ webrtc-util = { path = "vendor/webrtc-util" }
 # speed settings. Cross-crate LTO changed hot-code layout in decoder comparisons.
 opt-level = 3
 lto = false
-# One unit avoids repeated async state machines and their unwind metadata.
-codegen-units = 1
-strip = "debuginfo"
+strip = "symbols"
 # Decoder workers rely on unwinding to contain failures and release resources.
 panic = "unwind"
 
@@ -325,6 +322,8 @@ panic = "unwind"
 # protocol encode/decode, UI redraws) runs at display cadence, so speed beats
 # the small binary-size saving. Decoder/DSP kernels stay in their own crates.
 opt-level = 3
+# One unit avoids repeated async state machines and their unwind metadata.
+codegen-units = 1
 
 # Preserve the validated code generation of the video/SIMD kernels.
 [profile.release.package.openuuyc-h264]
@@ -343,6 +342,9 @@ opt-level = "s"
 
 [profile.release.package.x509-parser]
 opt-level = "s"
+
+[profile.dev.package."*"]
+debug = "line-tables-only"
 
 [profile.dev.package.yuv]
 opt-level = 3

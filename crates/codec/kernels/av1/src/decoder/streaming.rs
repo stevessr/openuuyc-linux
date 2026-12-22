@@ -25,21 +25,55 @@ pub struct PackedPicture {
 }
 #[inline(never)]
 pub fn pack_picture(p: &Picture, cancel: &AtomicBool) -> Result<PackedPicture, PackError> {
+    let mut data = Vec::new();
+    let meta = pack_picture_into(p, cancel, &mut data)?;
+    Ok(PackedPicture {
+        width: meta.width,
+        height: meta.height,
+        coded_width: meta.coded_width,
+        coded_height: meta.coded_height,
+        format: meta.format,
+        data,
+    })
+}
+
+pub struct PackedMeta {
+    pub width: u32,
+    pub height: u32,
+    pub coded_width: u32,
+    pub coded_height: u32,
+    pub format: PixelFormat,
+}
+
+#[inline(never)]
+pub fn pack_picture_into(
+    p: &Picture,
+    cancel: &AtomicBool,
+    data: &mut Vec<u8>,
+) -> Result<PackedMeta, PackError> {
     #[cfg(target_arch = "x86_64")]
-    if p.pixel_layout() == PixelLayout::I444 && std::is_x86_feature_detected!("avx2") {
+    if std::is_x86_feature_detected!("avx2") {
         // SAFETY: detected AVX2. The common body uses checked Rust slices;
-        // the wide entry vectorizes packed four-component output.
-        return unsafe { pack_avx2(p, cancel) };
+        // the wide entry vectorizes packed output conversions.
+        return unsafe { pack_avx2(p, cancel, data) };
     }
-    pack_inner(p, cancel)
+    pack_inner(p, cancel, data)
 }
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn pack_avx2(p: &Picture, cancel: &AtomicBool) -> Result<PackedPicture, PackError> {
-    pack_inner(p, cancel)
+unsafe fn pack_avx2(
+    p: &Picture,
+    cancel: &AtomicBool,
+    data: &mut Vec<u8>,
+) -> Result<PackedMeta, PackError> {
+    pack_inner(p, cancel, data)
 }
 #[inline(always)]
-fn pack_inner(p: &Picture, cancel: &AtomicBool) -> Result<PackedPicture, PackError> {
+fn pack_inner(
+    p: &Picture,
+    cancel: &AtomicBool,
+    data: &mut Vec<u8>,
+) -> Result<PackedMeta, PackError> {
     let depth = p.bits_per_component().ok_or(PackError::Unsupported)?.0;
     let half = match p.pixel_layout() {
         PixelLayout::I420 => true,
@@ -64,10 +98,12 @@ fn pack_inner(p: &Picture, cancel: &AtomicBool) -> Result<PackedPicture, PackErr
     } else {
         cw * ch * 4
     };
-    let mut data = Vec::new();
-    data.try_reserve_exact(len)
-        .map_err(|_| PackError::Allocation)?;
-    data.resize(len, 0);
+    if data.len() != len {
+        data.clear();
+        data.try_reserve_exact(len)
+            .map_err(|_| PackError::Allocation)?;
+        data.resize(len, 0);
+    }
     let planes = [p.plane(Plane::Y), p.plane(Plane::U), p.plane(Plane::V)];
     let strides = [
         p.stride(Plane::Y) as usize,
@@ -81,7 +117,7 @@ fn pack_inner(p: &Picture, cancel: &AtomicBool) -> Result<PackedPicture, PackErr
     match (half, depth) {
         (true, 8) => {
             for y in 0..ch {
-                if cancel.load(Ordering::Acquire) {
+                if y & 31 == 0 && cancel.load(Ordering::Relaxed) {
                     return Err(PackError::Cancelled);
                 }
                 let source = row(0, y.min(h - 1), w);
@@ -90,7 +126,7 @@ fn pack_inner(p: &Picture, cancel: &AtomicBool) -> Result<PackedPicture, PackErr
                 output[w..].fill(source[w - 1]);
             }
             for y in 0..ch / 2 {
-                if cancel.load(Ordering::Acquire) {
+                if y & 31 == 0 && cancel.load(Ordering::Relaxed) {
                     return Err(PackError::Cancelled);
                 }
                 let u = row(1, y, cw / 2);
@@ -104,7 +140,7 @@ fn pack_inner(p: &Picture, cancel: &AtomicBool) -> Result<PackedPicture, PackErr
         }
         (true, 10) => {
             for y in 0..ch {
-                if cancel.load(Ordering::Acquire) {
+                if y & 31 == 0 && cancel.load(Ordering::Relaxed) {
                     return Err(PackError::Cancelled);
                 }
                 let source = row(0, y.min(h - 1), w);
@@ -121,7 +157,7 @@ fn pack_inner(p: &Picture, cancel: &AtomicBool) -> Result<PackedPicture, PackErr
                 }
             }
             for y in 0..ch / 2 {
-                if cancel.load(Ordering::Acquire) {
+                if y & 31 == 0 && cancel.load(Ordering::Relaxed) {
                     return Err(PackError::Cancelled);
                 }
                 let u = row(1, y, cw / 2);
@@ -141,7 +177,7 @@ fn pack_inner(p: &Picture, cancel: &AtomicBool) -> Result<PackedPicture, PackErr
         }
         (false, 8) => {
             for y in 0..h {
-                if cancel.load(Ordering::Acquire) {
+                if y & 31 == 0 && cancel.load(Ordering::Relaxed) {
                     return Err(PackError::Cancelled);
                 }
                 let yy = row(0, y, w);
@@ -159,7 +195,7 @@ fn pack_inner(p: &Picture, cancel: &AtomicBool) -> Result<PackedPicture, PackErr
         }
         (false, 10) => {
             for y in 0..h {
-                if cancel.load(Ordering::Acquire) {
+                if y & 31 == 0 && cancel.load(Ordering::Relaxed) {
                     return Err(PackError::Cancelled);
                 }
                 let yy = row(0, y, w);
@@ -180,7 +216,7 @@ fn pack_inner(p: &Picture, cancel: &AtomicBool) -> Result<PackedPicture, PackErr
         }
         _ => return Err(PackError::Unsupported),
     }
-    Ok(PackedPicture {
+    Ok(PackedMeta {
         width: w as u32,
         height: h as u32,
         coded_width: cw as u32,
@@ -191,6 +227,5 @@ fn pack_inner(p: &Picture, cancel: &AtomicBool) -> Result<PackedPicture, PackErr
             (false, 8) => PixelFormat::Ayuv,
             (false, _) => PixelFormat::Y410,
         },
-        data,
     })
 }
