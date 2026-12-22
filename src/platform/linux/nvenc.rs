@@ -370,6 +370,45 @@ mod tests {
             );
         }
     }
+
+    /// A probe loads the AV1 API version in the same process. Opening a
+    /// standard codec afterwards must still work: driver 620.85 fails
+    /// OpenEncodeSessionEx with NV_ENC_ERR_INVALID_VERSION (15) if the cached
+    /// function list belongs to an API version other than the last one created.
+    #[test]
+    #[ignore = "requires an NVIDIA GPU"]
+    fn nvenc_opens_standard_codec_after_av1_probe() {
+        use crate::media::encoding::{Codec, Format, QualityTarget};
+        let context = super::super::cuda::display_context().unwrap();
+        let (width, height) = (256u32, 256u32);
+        let rate = Rate {
+            target: 2_000_000,
+            peak: 2_000_000,
+            fps: 30,
+            observed_fps: 30,
+            quality: 1,
+            quality_target: QualityTarget {
+                bitrate: 2_000_000,
+                fps: 30,
+            },
+        };
+        let image = Image::Cpu {
+            pixels: Arc::new(vec![0x40u8; (width * height * 4) as usize]),
+            width,
+            height,
+        };
+        for codec in [Codec::H265, Codec::Av1, Codec::H265, Codec::H264] {
+            let format = Format {
+                codec,
+                chroma: 1,
+                depth: 8,
+            };
+            let mut encoder = Encoder::new(&context, (width, height), format, rate)
+                .unwrap_or_else(|error| panic!("{codec:?}: {error:#}"));
+            let encoded = encoder.encode(&image, 0, true).unwrap();
+            assert!(!encoded.is_empty(), "{codec:?}: no output");
+        }
+    }
 }
 
 #[cfg(test)]

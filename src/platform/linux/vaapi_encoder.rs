@@ -95,7 +95,7 @@ pub(crate) struct Encoder {
     rc_dirty: bool,
     /// The sequence header is re-sent after every IDR.
     sequence_dirty: bool,
-    /// Driver-reported fastest quality level (submitted once with sequence params).
+    /// Driver quality level (1 = highest quality; submitted with sequence params).
     quality_level: Option<u32>,
     /// Annex B SPS and PPS, submitted as a raw packed header with the sequence
     /// parameter buffer. Built once, since the driver rejects generating them.
@@ -592,7 +592,10 @@ impl Encoder {
             if idr { 2 } else { 0 },
             0,
             self.idr_pic_id,
-            0,
+            // POC type 0 with a 16-bit LSB (SPS). Advancing it with frame_num
+            // keeps hardware decoders' DPB ordering valid; a constant 0 made
+            // strict decoders treat every reference picture as the same POC.
+            self.frame_num.wrapping_mul(2),
             0,
             [0, 0],
             1,
@@ -750,7 +753,9 @@ fn bgra_to_nv12(
         u32::try_from(pitch).map_err(|_| EncodeError::Backend("行距过大".into()))?,
         yuv::YuvRange::Limited,
         yuv::YuvStandardMatrix::Bt601,
-        yuv::YuvConversionMode::Fast,
+        // `Fast` is libyuv's minimal precision and can visibly shift colours;
+        // the CPU conversion is a small part of the frame budget.
+        yuv::YuvConversionMode::Balanced,
     )
     .map_err(|error| EncodeError::Backend(error.to_string()))
 }
@@ -767,17 +772,18 @@ fn invalid_picture() -> PictureH264 {
     )
 }
 
-/// Preferred H.264 encode entrypoints: Intel VDENC (`EncSliceLP`) first for
-/// Gen12+/Xe/Arc and lower EU contention, falling back to `EncSlice` for i965
-/// and AMD radeonsi.
+/// Preferred H.264 encode entrypoints: `EncSlice` first for picture quality
+/// (its motion estimation and rate control are better than VDENC's at the
+/// same bitrate), falling back to Intel VDENC (`EncSliceLP`) where only the
+/// low-power encoder exists.
 fn encode_entrypoints(display: &Rc<Display>) -> Vec<VAEntrypoint::Type> {
     let Ok(available) = display.query_config_entrypoints(VAProfile::VAProfileH264High) else {
         return vec![VAEntrypoint::VAEntrypointEncSlice];
     };
     let mut ordered = Vec::with_capacity(2);
     for candidate in [
-        VAEntrypoint::VAEntrypointEncSliceLP,
         VAEntrypoint::VAEntrypointEncSlice,
+        VAEntrypoint::VAEntrypointEncSliceLP,
     ] {
         if available.contains(&candidate) {
             ordered.push(candidate);
@@ -789,8 +795,10 @@ fn encode_entrypoints(display: &Rc<Display>) -> Vec<VAEntrypoint::Type> {
     ordered
 }
 
-/// Queries the driver's quality-level range and selects the fastest level
-/// (matching Windows QSV `TargetUsage: 7`) when more than one level exists.
+/// Queries the driver's quality-level range and selects a high-quality level.
+/// VA-API's quality level is the opposite of QSV's TargetUsage: 1 is the
+/// highest quality and the returned range is the fastest/lowest quality. The
+/// previous code sent the range (7 on iHD), forcing the worst picture.
 fn quality_level(display: &Rc<Display>, entrypoint: VAEntrypoint::Type) -> Option<u32> {
     let mut attributes = [VAConfigAttrib {
         type_: VAConfigAttribType::VAConfigAttribEncQualityRange,
@@ -800,7 +808,12 @@ fn quality_level(display: &Rc<Display>, entrypoint: VAEntrypoint::Type) -> Optio
         .get_config_attributes(VAProfile::VAProfileH264High, entrypoint, &mut attributes)
         .ok()?;
     let range = attributes[0].value;
-    (range != cros_libva::VA_ATTRIB_NOT_SUPPORTED && range > 1).then_some(range)
+    if range == cros_libva::VA_ATTRIB_NOT_SUPPORTED || range <= 1 {
+        return None;
+    }
+    // Level 2 is near-best quality while leaving encode headroom at 4K; a
+    // driver with only two levels has just the best (1) and fastest (2).
+    Some(if range >= 3 { 2 } else { 1 })
 }
 
 /// The packed-header modes the driver advertises for H.264 encode.
@@ -1002,5 +1015,100 @@ mod tests {
             convert.as_secs_f64() * 1000.0 / f64::from(frames),
             encode.as_secs_f64() * 1000.0 / f64::from(frames),
         );
+    }
+
+    /// P frames must carry each new picture and advance the POC. Decodes every
+    /// frame with the project's H.264 decoder and checks the colour at a corner
+    /// the moving block never covers.
+    #[test]
+    #[ignore]
+    fn vaapi_p_frames_keep_the_picture() {
+        let display = crate::platform::linux::decoder::shared_display().unwrap();
+        let (width, height) = (640u32, 360u32);
+        let rate = Rate {
+            target: 4_000_000,
+            peak: 4_000_000,
+            fps: 30,
+            observed_fps: 30,
+            quality: 4,
+            quality_target: crate::media::encoding::QualityTarget {
+                bitrate: 4_000_000,
+                fps: 30,
+            },
+        };
+        let mut encoder = Encoder::new(
+            &display,
+            (width, height),
+            crate::media::encoding::Format::AVC,
+            rate,
+        )
+        .unwrap();
+        // BGR + expected BT.601 limited-range YUV at a sample corner.
+        let colours: [([u8; 4], (i32, i32, i32)); 6] = [
+            ([255, 0, 0, 255], (41, 240, 110)),
+            ([0, 255, 0, 255], (145, 54, 34)),
+            ([0, 0, 255, 255], (81, 90, 240)),
+            ([255, 255, 255, 255], (235, 128, 128)),
+            ([0, 0, 0, 255], (16, 128, 128)),
+            ([0, 255, 255, 255], (210, 16, 146)),
+        ];
+        let mut decoder = openuuyc_h264::stream::Decoder::new();
+        let mut pictures = Vec::new();
+        let mut dump = Vec::new();
+        let frames = 24usize;
+        for index in 0..frames {
+            let (bgr, _) = colours[index % colours.len()];
+            let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+            let (bx, by) = ((index as u32 * 19) % 240, (index as u32 * 11) % 120);
+            for y in 0..height {
+                for x in 0..width {
+                    let pixel = if x >= bx && x < bx + 80 && y >= by && y < by + 60 {
+                        [255, 255, 255, 255]
+                    } else {
+                        bgr
+                    };
+                    pixels.extend_from_slice(&pixel);
+                }
+            }
+            let encoded = encoder
+                .encode(
+                    &pixels,
+                    width as usize * 4,
+                    index as i64 * 333_333,
+                    index == 0,
+                )
+                .unwrap();
+            for packet in &encoded {
+                dump.extend_from_slice(&packet.data);
+                pictures.extend(decoder.submit(&packet.data, 0).unwrap());
+            }
+        }
+        pictures.extend(decoder.finish().unwrap());
+        let _ = std::fs::write("/tmp/uu-vaapi-dump.h264", &dump);
+        assert!(!dump.is_empty());
+        eprintln!(
+            "decoded {} of {frames} frames, {} bytes",
+            pictures.len(),
+            dump.len()
+        );
+        assert_eq!(pictures.len(), frames, "every frame must decode");
+        let mut nv12 = Vec::new();
+        let near = |a: u8, b: i32| (i32::from(a) - b).abs() <= 18;
+        for (index, picture) in pictures.iter().enumerate() {
+            nv12.clear();
+            picture.picture.pack_into(&mut nv12).unwrap();
+            let (_, expected) = colours[index % colours.len()];
+            let (sx, sy) = (width as usize - 2, height as usize - 2);
+            let luma = (width * height) as usize;
+            let (y, u, v) = (
+                nv12[sy * width as usize + sx],
+                nv12[luma + (sy / 2) * width as usize + sx],
+                nv12[luma + (sy / 2) * width as usize + sx + 1],
+            );
+            assert!(
+                near(y, expected.0) && near(u, expected.1) && near(v, expected.2),
+                "frame {index}: Y {y} U {u} V {v}, expected {expected:?}"
+            );
+        }
     }
 }

@@ -1261,6 +1261,52 @@ mod session_tests {
         assert!(frames > 0);
     }
 
+    /// Paces one capture poll per 30 Hz slot with immediate copies. The next
+    /// frame request must already be in flight while the poller sleeps, so
+    /// almost every poll finds a finished frame instead of waiting another
+    /// compositor frame after its sleep.
+    #[test]
+    #[ignore]
+    fn wlr_capture_keeps_the_requested_cadence() {
+        let screens = super::screens().unwrap();
+        let mut desktop = super::Desktop::open_selected(&screens[0]).unwrap();
+        if desktop.backend_name() != "wlroots screencopy" {
+            println!("skipped: backend is {}", desktop.backend_name());
+            return;
+        }
+        desktop.set_plain_copy(true);
+        let period = std::time::Duration::from_secs_f64(1.0 / 30.0);
+        let start = std::time::Instant::now();
+        let (mut frames, mut waited) = (0u32, std::time::Duration::ZERO);
+        for index in 0..90u32 {
+            let due = start + period * index;
+            let now = std::time::Instant::now();
+            if due > now {
+                std::thread::sleep(due - now);
+            }
+            if desktop
+                .next(33, 4, false, false, (3840, 2160), None)
+                .unwrap()
+                .is_some()
+            {
+                frames += 1;
+                if let super::Backend::Wlr(grab) = &desktop.backend {
+                    waited += grab.last_timings().0;
+                }
+            }
+        }
+        let wait_ms = waited.as_secs_f64() * 1000.0 / f64::from(frames.max(1));
+        println!("wlr paced capture: {frames}/90 frames, wait {wait_ms:.2} ms/frame");
+        assert!(
+            frames >= 88,
+            "only {frames} of 90 paced captures returned a frame"
+        );
+        assert!(
+            wait_ms < 5.0,
+            "capture waited {wait_ms:.2} ms for a prefetched frame"
+        );
+    }
+
     /// Needs a Wayland session whose compositor serves `zwlr_screencopy` and a
     /// VA-API encoder: `cargo test --lib session_tests::captures_dmabuf_frames -- --ignored --nocapture`.
     #[test]

@@ -67,21 +67,24 @@ impl Api {
         )
     )]
     pub fn load() -> Result<Arc<Self>> {
-        Self::load_for(Codec::H264)
+        // One API instance per process, at the version the vendored bindings
+        // were generated for (12.1). Calling NvEncodeAPICreateInstance a second
+        // time with a different API version (the old AV1 probe used 12.1 while
+        // H.264/H.265 used 13.0) switches the driver's active ABI: the cached
+        // 13.0 function list then fails OpenEncodeSessionEx with
+        // NV_ENC_ERR_INVALID_VERSION (15) for the rest of the process. That
+        // disabled NVENC after the capability probe and dropped every stream to
+        // the VA-API/QSV fallback.
+        static API: OnceLock<Result<Arc<Api>, String>> = OnceLock::new();
+        API.get_or_init(|| {
+            Self::load_uncached()
+                .map(Arc::new)
+                .map_err(|e| format!("{e:#}"))
+        })
+        .clone()
+        .map_err(|e| anyhow::anyhow!("{e}"))
     }
-    pub fn load_for(codec: Codec) -> Result<Arc<Self>> {
-        static STANDARD: OnceLock<Result<Arc<Api>, String>> = OnceLock::new();
-        static AV1: OnceLock<Result<Arc<Api>, String>> = OnceLock::new();
-        let slot = if codec == Codec::Av1 {
-            &AV1
-        } else {
-            &STANDARD
-        };
-        slot.get_or_init(|| Self::load_uncached(codec).map(Arc::new).map_err(|e| format!("{e:#}")))
-            .clone()
-            .map_err(|e| anyhow::anyhow!("{e}"))
-    }
-    fn load_uncached(codec: Codec) -> Result<Self> {
+    fn load_uncached() -> Result<Self> {
         unsafe {
             let (maximum, create, library) = Self::open_library()?;
             let mut supported = 0;
@@ -90,10 +93,10 @@ impl Api {
                 "查询 NVENC API 失败"
             );
             ensure!(supported >= 0x80, "NVIDIA 驱动不支持NVENC API 8.0");
-            // Official 4.51 supports API 8.0..=13.0 (0xd0) for H.264/HEVC.
-            // AV1 stays on verified 12.1 (0xc1) bindings until 12.2+ AV1 fields are added.
-            let cap = if codec == Codec::Av1 { 0xc1 } else { 0xd0 };
-            let level = supported.min(cap);
+            // Stay on the 12.1 (0xc1) API the bindings in nvenc-sys were
+            // generated for. Newer struct revisions (config 9, init 7, …)
+            // expect fields the 12.1 structs do not have.
+            let level = supported.min(0xc1);
             let version = (level >> 4) | ((level & 15) << 24);
             let mut functions = nv::NV_ENCODE_API_FUNCTION_LIST::default();
             functions.version = version | 0x70020000;
@@ -348,7 +351,7 @@ impl Session {
             (1..=165).contains(&fps) && bitrate > 0,
             "NVENC 编码参数无效"
         );
-        let api = Api::load_for(format.codec)?;
+        let api = Api::load()?;
         ensure!(
             format.codec != Codec::Av1 || api.level >= 0xc0,
             "AV1需要NVENC API 12及支持的显卡驱动"

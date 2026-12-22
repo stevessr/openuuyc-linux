@@ -403,18 +403,19 @@ impl Grab {
                         .as_ref()
                         .map(|shm| shm.picture(transform))
                 };
-                // Ask for the next frame before returning. The request is
-                // only buffered: it leaves with the flush in the next `wait`,
-                // and the copy itself follows once `buffer_done` answers it,
-                // so nothing is drawn while the caller encodes this picture.
-                // `request` deliberately does not flush. It would gain nothing
-                // measurable, and in `probe` it parts the request from the
-                // round trip after it, which then sends the probe's copy on
-                // its own, ahead of its `destroy`: the compositor can complete
-                // that copy and use up the damage the first real frame waits
-                // for, and a still desktop then sends no frame at all.
+                // Ask for the next frame before returning and send the request
+                // now: while the caller sleeps to its next capture slot the
+                // compositor can finish this copy. The earlier deferred flush
+                // left every capture waiting a full compositor frame *after*
+                // the caller's pacing sleep (about 12 ms on this desktop),
+                // which stretched a 30 fps request into ~20 fps. `request`
+                // itself still does not flush: the probe relies on its
+                // roundtrip carrying the request so the probe's copy cannot
+                // overtake its own `destroy` and consume the damage the first
+                // real frame waits for.
                 self.state.timings = (waited, copy_started.elapsed());
                 self.request()?;
+                self.prime()?;
                 if let Some(picture) = picture {
                     return Ok(Some(picture));
                 }
@@ -458,6 +459,45 @@ impl Grab {
         Ok(())
     }
 
+    /// Sends requests buffered since the last wait. Kept separate from
+    /// [`Self::request`] because the probe's roundtrip must carry its request;
+    /// after a delivered picture the next request is flushed immediately.
+    fn flush(&self) -> Result<()> {
+        self.state
+            .connection
+            .as_ref()
+            .context("采集已关闭")?
+            .flush()
+            .context("发送 Wayland 请求失败")
+    }
+
+    /// Drives the next frame through `buffer_done` so the compositor has the
+    /// copy request before the caller returns to its pacing sleep. Without
+    /// this, the `buffer`/`buffer_done` events sat unread in the socket while
+    /// the caller slept; the compositor only learned which buffer to copy
+    /// after the sleep, adding a compositor frame (~9-17 ms) to every capture.
+    /// The `ready` event itself is left for the next [`Self::next`] call.
+    fn prime(&mut self) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_millis(10);
+        loop {
+            self.queue.dispatch_pending(&mut self.state)?;
+            if self.state.copied_at.is_some()
+                || self.state.ready
+                || self.state.failed
+                || self.state.error.is_some()
+            {
+                break;
+            }
+            self.flush()?;
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            self.wait(deadline - now)?;
+        }
+        self.flush()
+    }
+
     /// Drops the frame of the previous request. wayland-client sends no
     /// destructor when a proxy is dropped, and a frame object serves one copy,
     /// so it has to be destroyed here or every copy leaves an object behind on
@@ -473,6 +513,9 @@ impl Grab {
     /// waits on the socket.
     fn wait(&mut self, timeout: Duration) -> Result<()> {
         self.queue.dispatch_pending(&mut self.state)?;
+        if self.state.ready || self.state.failed || self.state.error.is_some() {
+            return Ok(());
+        }
         let connection = self.state.connection.as_ref().context("采集已关闭")?;
         // `dispatch_pending` only drains what has already arrived; a request
         // made since the last wait is still in the outgoing buffer.
