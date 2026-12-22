@@ -18,12 +18,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod devices;
+mod easytier;
 mod login;
 mod os_icons;
 mod pages;
 mod terminal;
 
 const TITLE_BAR_HEIGHT: f32 = 46.0;
+const TOOLTIP_SHOW_DELAY: Duration = Duration::from_millis(250);
 
 const PALETTES: [(ThemeId, &str); 6] = [
     (ThemeId::Baseline, "默认紫蓝"),
@@ -83,6 +85,29 @@ pub(super) fn m3_card(
         .child(body.w_full())
 }
 
+/// Wrap an icon-only or compact button with a Material 3 plain hover tooltip.
+pub(super) fn tip(
+    id: impl Into<ElementId>,
+    text: impl Into<SharedString>,
+    trigger: impl IntoElement,
+) -> MaterialTooltip {
+    MaterialTooltip::plain(id, text)
+        .show_delay(TOOLTIP_SHOW_DELAY)
+        .trigger(trigger)
+}
+
+/// Wrap a top-edge control (such as a title-bar button) with a bottom-placed tooltip.
+pub(super) fn tip_below(
+    id: impl Into<ElementId>,
+    text: impl Into<SharedString>,
+    trigger: impl IntoElement,
+) -> MaterialTooltip {
+    MaterialTooltip::plain(id, text)
+        .placement(gpui_kit::base::Placement::Bottom)
+        .show_delay(TOOLTIP_SHOW_DELAY)
+        .trigger(trigger)
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum Page {
     #[default]
@@ -91,6 +116,7 @@ pub(super) enum Page {
     Assist,
     Terminals,
     Mr,
+    EasyTier,
     Settings,
     Detail,
 }
@@ -103,6 +129,7 @@ impl Page {
             Self::Assist => "assist",
             Self::Terminals => "terminals",
             Self::Mr => "mr",
+            Self::EasyTier => "easytier",
             Self::Settings => "settings",
             Self::Detail => "mine",
         }
@@ -114,6 +141,7 @@ impl Page {
             "assist" => Self::Assist,
             "terminals" => Self::Terminals,
             "mr" => Self::Mr,
+            "easytier" => Self::EasyTier,
             "settings" => Self::Settings,
             _ => Self::Mine,
         }
@@ -126,6 +154,7 @@ impl Page {
             Self::Assist => "远程协助",
             Self::Terminals => "终端会话",
             Self::Mr => "MR 设备",
+            Self::EasyTier => "EasyTier Remote",
             Self::Settings => "设置与系统",
             Self::Detail => "设备详情",
         }
@@ -390,6 +419,7 @@ pub(super) struct ControlCenter {
     pub(super) remove_target: Option<(String, String)>,
     pub(super) power_target: Option<(String, String, PowerAction)>,
     pub(super) qr_cache: Option<(String, Arc<gpui_kit::Image>)>,
+    easytier: easytier::EasyTierPanelState,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -417,6 +447,7 @@ impl ControlCenter {
         let fav_remark_input = cx.new(|cx| InputState::new(window, cx));
         let fav_code_input = cx.new(|cx| InputState::new(window, cx));
         let rename_input = cx.new(|cx| InputState::new(window, cx));
+        let easytier = easytier::EasyTierPanelState::new(window, cx);
 
         let mut subscriptions = Vec::new();
         subscriptions.push(cx.subscribe(&search_input, |_, _, event: &InputEvent, cx| {
@@ -465,6 +496,7 @@ impl ControlCenter {
             remove_target: None,
             power_target: None,
             qr_cache: None,
+            easytier,
             _subscriptions: subscriptions,
         };
         this.sync_qr_cache();
@@ -806,25 +838,29 @@ impl ControlCenter {
                                 0.72 * (1.0 - curve.ease()(t))
                             })
                             .unwrap_or(0.0);
-                        material_button("theme-palette-btn", ButtonVariant::Text)
-                            .button_size(ButtonSize::ExtraSmall)
-                            .icon(sym("palette").rotate(palette_angle))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .size(px(8.0))
-                                            .rounded_full()
-                                            .bg(color(ColorRole::PRIMARY)),
-                                    )
-                                    .child(palette_name),
-                            )
-                            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
-                                this.next_palette(event.position(), window, cx);
-                            }))
+                        tip_below(
+                            "tip-theme-palette",
+                            format!("切换主题色板（当前：{palette_name}）"),
+                            material_button("theme-palette-btn", ButtonVariant::Text)
+                                .button_size(ButtonSize::ExtraSmall)
+                                .icon(sym("palette").rotate(palette_angle))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .size(px(8.0))
+                                                .rounded_full()
+                                                .bg(color(ColorRole::PRIMARY)),
+                                        )
+                                        .child(palette_name),
+                                )
+                                .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                                    this.next_palette(event.position(), window, cx);
+                                })),
+                        )
                     })
                     .child({
                         let mode_angle = self
@@ -841,20 +877,25 @@ impl ControlCenter {
                                 dir * std::f32::consts::PI * (1.0 - curve.ease()(t))
                             })
                             .unwrap_or(0.0);
-                        IconButton::new(
-                            "theme-mode-btn",
-                            sym(if is_dark { "light_mode" } else { "dark_mode" })
-                                .rotate(mode_angle),
-                            if is_dark {
-                                "切换为浅色主题"
-                            } else {
-                                "切换为深色主题"
-                            },
+                        let mode_label = if is_dark {
+                            "切换为浅色主题"
+                        } else {
+                            "切换为深色主题"
+                        };
+                        tip_below(
+                            "tip-theme-mode",
+                            mode_label,
+                            IconButton::new(
+                                "theme-mode-btn",
+                                sym(if is_dark { "light_mode" } else { "dark_mode" })
+                                    .rotate(mode_angle),
+                                mode_label,
+                            )
+                            .button_size(ButtonSize::ExtraSmall)
+                            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                                this.toggle_mode(event.position(), window, cx);
+                            })),
                         )
-                        .button_size(ButtonSize::ExtraSmall)
-                        .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
-                            this.toggle_mode(event.position(), window, cx);
-                        }))
                     }),
             ),
         )
@@ -865,6 +906,7 @@ impl ControlCenter {
         let total_count = self.snap.devices.len();
         let term_count = self.snap.local_terminals.len();
         let fav_count = self.snap.assist.favorites.len();
+        let et_peer_count = self.easytier.snapshot.peers.len();
 
         let mut items = vec![
             NavItem::new("mine", "我的设备", nav_sym("computer")).badge(if viewing_count > 0 {
@@ -888,6 +930,11 @@ impl ControlCenter {
                 NavBadge::None
             }),
             NavItem::new("mr", "MR 设备", nav_sym("headset")),
+            NavItem::new("easytier", "EasyTier Remote", nav_sym("hub")).badge(if et_peer_count > 0 {
+                NavBadge::Large(et_peer_count.to_string().into())
+            } else {
+                NavBadge::None
+            }),
             NavItem::new("settings", "设置与系统", nav_sym("settings")),
         ];
         // Keep items mutable-clean if future badges are added
@@ -934,7 +981,7 @@ impl ControlCenter {
                             NavigationDrawer::new("center-nav-drawer", "主导航")
                                 .items(items)
                                 .section(2, "协作与设备")
-                                .section(5, "系统")
+                                .section(6, "系统")
                                 .selected(active_key)
                                 .dense(true)
                                 .width(252.0)
@@ -944,6 +991,9 @@ impl ControlCenter {
                                         let next = Page::from_key(value.as_ref());
                                         if next == Page::Assist && this.page != Page::Assist {
                                             gpui_bridge::dispatch(Action::RefreshAssist);
+                                        }
+                                        if next == Page::EasyTier {
+                                            this.ensure_easytier_loaded(cx);
                                         }
                                         if this.page != next {
                                             this.nav_epoch = this.nav_epoch.wrapping_add(1);
@@ -997,7 +1047,9 @@ impl ControlCenter {
                                             )),
                                     ),
                             )
-                            .child(
+                            .child(tip(
+                                "tip-sidebar-logout",
+                                "退出账号",
                                 IconButton::new("sidebar-logout-btn", sym("logout"), "退出账号")
                                     .button_size(ButtonSize::Small)
                                     .disabled(self.snap.logout_pending)
@@ -1005,7 +1057,7 @@ impl ControlCenter {
                                         this.logout_dialog = true;
                                         cx.notify();
                                     })),
-                            ),
+                            )),
                     )
                     .child(
                         div()
@@ -1076,6 +1128,7 @@ impl Render for ControlCenter {
                 Page::Assist => self.render_assist_page(cx).into_any_element(),
                 Page::Terminals => self.render_terminals_page(cx).into_any_element(),
                 Page::Mr => self.render_mr_page(cx).into_any_element(),
+                Page::EasyTier => self.render_easytier_page(cx).into_any_element(),
                 Page::Settings => self.render_settings_page(cx).into_any_element(),
             };
 

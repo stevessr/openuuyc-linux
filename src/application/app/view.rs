@@ -16,6 +16,8 @@ mod device_visuals;
 mod devices;
 mod diagnostic_export;
 mod diagnostics_panel;
+#[cfg(any(target_os = "linux", windows))]
+mod easytier;
 mod host_assist;
 mod host_settings;
 // User-level desktop integration for portable Linux builds.
@@ -54,6 +56,8 @@ enum Page {
     Plugins,
     TerminalSessions,
     MrDevices,
+    #[cfg(any(target_os = "linux", windows))]
+    EasyTier,
     About,
 }
 impl Page {
@@ -71,6 +75,8 @@ impl Page {
             Self::Plugins => "插件管理",
             Self::TerminalSessions => "终端会话",
             Self::MrDevices => "MR 设备",
+            #[cfg(any(target_os = "linux", windows))]
+            Self::EasyTier => "EasyTier Remote",
             Self::About => "关于",
         }
     }
@@ -93,6 +99,8 @@ pub(super) struct CenterUi {
     stream_easter_egg: crate::features::stream_control::easter_egg::Unlock,
     logs: logs::LogUi,
     diagnostics: diagnostics_panel::ViewState,
+    #[cfg(any(target_os = "linux", windows))]
+    easytier: easytier::Panel,
     wol_setup: wol_setup::ViewState,
     startup: startup::ViewState,
     #[cfg(target_os = "linux")]
@@ -166,6 +174,8 @@ enum Icon {
     Diagnostics,
     Terminal,
     Headset,
+    #[cfg(any(target_os = "linux", windows))]
+    Overlay,
 }
 
 pub(super) fn configure_visuals(ctx: &egui::Context) {
@@ -314,6 +324,18 @@ fn paint_icon(p: &egui::Painter, rect: egui::Rect, icon: Icon, color: Color32) {
             p.circle_stroke(q(4.5, 0.0), 2.5, s);
             p.line_segment([q(-10.0, -3.0), q(-14.0, -5.0)], s);
             p.line_segment([q(10.0, -3.0), q(14.0, -5.0)], s);
+        }
+        #[cfg(any(target_os = "linux", windows))]
+        Icon::Overlay => {
+            let top = q(0.0, -6.5);
+            let left = q(-6.5, 5.0);
+            let right = q(6.5, 5.0);
+            p.line_segment([top, left], s);
+            p.line_segment([top, right], s);
+            p.line_segment([left, right], s);
+            for pt in [top, left, right] {
+                p.circle_filled(pt, 2.4, color);
+            }
         }
     }
 }
@@ -749,6 +771,18 @@ impl DeviceCenterApp {
                     self.mr_devices_page(ui);
                     #[cfg(not(target_os = "linux"))]
                     let _ = ui;
+                } else if {
+                    #[cfg(any(target_os = "linux", windows))]
+                    {
+                        self.center_ui.page == Page::EasyTier
+                    }
+                    #[cfg(not(any(target_os = "linux", windows)))]
+                    {
+                        false
+                    }
+                } {
+                    #[cfg(any(target_os = "linux", windows))]
+                    self.easytier_page(ui);
                 } else if matches!(self.center_ui.page, Page::Assist | Page::Favorites) {
                     self.assist_page(ui, self.center_ui.page == Page::Favorites);
                 } else {
@@ -907,6 +941,22 @@ impl DeviceCenterApp {
                                 self.center_ui.page == Page::MrDevices,
                             ) {
                                 self.center_ui.page = Page::MrDevices;
+                            }
+                        }
+                        #[cfg(any(target_os = "linux", windows))]
+                        {
+                            ui.add_space(group_gap);
+                            ui.label(RichText::new("叠加组网").small().color(MUTED));
+                            let et_peers = self.center_ui.easytier.peer_count();
+                            if nav_item(
+                                ui,
+                                Icon::Overlay,
+                                "EasyTier Remote",
+                                (et_peers > 0).then_some(et_peers),
+                                self.center_ui.page == Page::EasyTier,
+                            ) {
+                                self.center_ui.page = Page::EasyTier;
+                                self.center_ui.easytier.ensure_loaded(ui.ctx());
                             }
                         }
                         ui.add_space(group_gap);
@@ -1607,6 +1657,8 @@ impl DeviceCenterApp {
             self.logout_confirmation = false;
             self.takeover_confirmation = None;
             self.remote_terminal.close();
+            #[cfg(any(target_os = "linux", windows))]
+            self.center_ui.easytier.close_dialog();
             return;
         }
         if self.takeover_confirmation.is_some() {
@@ -1631,6 +1683,18 @@ impl DeviceCenterApp {
             self.logout_dialog(ctx);
         } else if self.center_ui.wol_setup.open {
             self.wol_setup_dialog(ctx);
+        } else if {
+            #[cfg(any(target_os = "linux", windows))]
+            {
+                self.center_ui.easytier.has_dialog()
+            }
+            #[cfg(not(any(target_os = "linux", windows)))]
+            {
+                false
+            }
+        } {
+            #[cfg(any(target_os = "linux", windows))]
+            self.easytier_dialogs(ctx);
         } else if self.center_ui.page != Page::DeviceDetails {
             self.assist_dialogs(ctx);
         }

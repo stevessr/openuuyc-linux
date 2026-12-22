@@ -71,6 +71,7 @@ jobs:
           cargo test --locked --lib features::port_mapping
           cargo test --locked --lib gamepad
           cargo test --locked --lib pcvr::protocol
+          cargo test --locked --lib diagnostics::easytier
 
       - name: Test the virtual display helper
         # 它有自己的 workspace，根目录的 cargo fmt 与 cargo test 都管不到它。

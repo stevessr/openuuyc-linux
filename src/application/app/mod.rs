@@ -1346,6 +1346,8 @@ impl DeviceCenterApp {
         if !self.exit_requested || self.exit_pending || self.exit_ready || self.maintenance_busy() {
             return;
         }
+        #[cfg(any(target_os = "linux", windows))]
+        crate::diagnostics::easytier::stop_managed();
         self.exit_pending = self.worker.commands.send(GuiCommand::PrepareExit).is_ok();
         if !self.exit_pending {
             self.exit_requested = false;

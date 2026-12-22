@@ -1020,7 +1020,9 @@ impl Render for EmbeddedTerminal {
                                             self.cols, self.rows, self.font_size
                                         )),
                                 )
-                                .child(
+                                .child(tip(
+                                    "tip-emb-term-zoom-out",
+                                    "缩小字体 (Ctrl+-)",
                                     IconButton::new(
                                         "emb-term-zoom-out",
                                         sym("remove"),
@@ -1030,8 +1032,10 @@ impl Render for EmbeddedTerminal {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.adjust_font_size(-1.0, cx);
                                     })),
-                                )
-                                .child(
+                                ))
+                                .child(tip(
+                                    "tip-emb-term-zoom-in",
+                                    "放大字体 (Ctrl+=)",
                                     IconButton::new(
                                         "emb-term-zoom-in",
                                         sym("add"),
@@ -1041,24 +1045,32 @@ impl Render for EmbeddedTerminal {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.adjust_font_size(1.0, cx);
                                     })),
-                                )
-                                .child(
-                                    IconButton::new(
-                                        "emb-term-resize",
-                                        sym(if is_tall {
-                                            "unfold_less"
-                                        } else {
-                                            "unfold_more"
-                                        }),
-                                        if is_tall { "紧凑高度" } else { "展开高度" },
+                                ))
+                                .child({
+                                    let resize_label =
+                                        if is_tall { "紧凑高度" } else { "展开高度" };
+                                    tip(
+                                        "tip-emb-term-resize",
+                                        resize_label,
+                                        IconButton::new(
+                                            "emb-term-resize",
+                                            sym(if is_tall {
+                                                "unfold_less"
+                                            } else {
+                                                "unfold_more"
+                                            }),
+                                            resize_label,
+                                        )
+                                        .button_size(ButtonSize::ExtraSmall)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.tall_mode = !this.tall_mode;
+                                            cx.notify();
+                                        })),
                                     )
-                                    .button_size(ButtonSize::ExtraSmall)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.tall_mode = !this.tall_mode;
-                                        cx.notify();
-                                    })),
-                                )
-                                .child(
+                                })
+                                .child(tip(
+                                    "tip-emb-term-paste",
+                                    "粘贴剪贴板 (Ctrl+Shift+V)",
                                     IconButton::new(
                                         "emb-term-paste",
                                         sym("content_paste"),
@@ -1069,23 +1081,30 @@ impl Render for EmbeddedTerminal {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.paste_clipboard(cx);
                                     })),
-                                )
-                                .child(
-                                    IconButton::new(
-                                        "emb-term-copy",
-                                        sym("content_copy"),
-                                        if has_selection {
-                                            "复制选中文本 (Ctrl+Shift+C)"
-                                        } else {
-                                            "复制当前屏幕文本 (Ctrl+Shift+C)"
-                                        },
+                                ))
+                                .child({
+                                    let copy_label = if has_selection {
+                                        "复制选中文本 (Ctrl+Shift+C)"
+                                    } else {
+                                        "复制当前屏幕文本 (Ctrl+Shift+C)"
+                                    };
+                                    tip(
+                                        "tip-emb-term-copy",
+                                        copy_label,
+                                        IconButton::new(
+                                            "emb-term-copy",
+                                            sym("content_copy"),
+                                            copy_label,
+                                        )
+                                        .button_size(ButtonSize::ExtraSmall)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.copy_selection_or_screen(cx);
+                                        })),
                                     )
-                                    .button_size(ButtonSize::ExtraSmall)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.copy_selection_or_screen(cx);
-                                    })),
-                                )
-                                .child(
+                                })
+                                .child(tip(
+                                    "tip-emb-term-popout",
+                                    "在外部系统终端打开",
                                     IconButton::new(
                                         "emb-term-popout",
                                         sym("open_in_new"),
@@ -1096,7 +1115,7 @@ impl Render for EmbeddedTerminal {
                                     .on_click(cx.listener(move |_, _, _, _| {
                                         gpui_bridge::dispatch(Action::LocalTerminalOpen(handle));
                                     })),
-                                ),
+                                )),
                         ),
                 )
                 .when_some(self.error.clone(), |el, err| {

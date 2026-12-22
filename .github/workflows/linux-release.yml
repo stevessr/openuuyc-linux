@@ -32,6 +32,7 @@ jobs:
           pacman -Su --noconfirm --needed
           pacman -S --noconfirm --needed \
             base-devel git pkg-config cmake clang nasm rust \
+            fontconfig freetype2 \
             libva libx11 libxcb libxrandr libxi libxcursor libxfixes \
             libxkbcommon libxkbcommon-x11 wayland libglvnd vulkan-icd-loader \
             dbus alsa-lib openssl fuse3

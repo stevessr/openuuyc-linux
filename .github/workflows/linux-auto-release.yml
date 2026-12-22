@@ -48,4 +48,5 @@ jobs:
           git push origin "refs/tags/$tag"
           gh workflow run linux-deb.yml --ref "$tag"
           gh workflow run linux-release.yml --ref "$tag"
-          echo "tagged $GITHUB_SHA as $tag and started the release builds"
+          gh workflow run windows-release.yml --ref "$tag"
+          echo "tagged $GITHUB_SHA as $tag and started Linux + Windows release builds"
