@@ -1,0 +1,10 @@
+{
+  "driver_openuuyc": {
+    "enable": true,
+    "mode": "hmd",
+    "eyeWidth": 2160,
+    "eyeHeight": 2160,
+    "refreshRate": 90,
+    "ipdMeters": 0.063
+  }
+}

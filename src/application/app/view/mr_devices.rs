@@ -52,20 +52,123 @@ fn pcvr_section(app: &mut DeviceCenterApp, ui: &mut egui::Ui) {
         }
     }
     ui.small("Steam 已运行时需使用该游戏的启动选项，不能只给 steam -applaunch 设置环境。");
-    ui.label("双眼链路已有代码与本地测试：内置 OpenXR 走受管设备与合成器导出，SteamVR 既有场景可在 PICO 沉浸菜单「附加已有 VR 应用 → 附加 SteamVR 运行中场景」请求只读双眼镜像（不会启动 SteamVR/游戏）。真实游戏/头显验收仍未完成。");
-    ui.small("SteamVR 镜像需要本机 SteamVR 已在运行且场景正在渲染；命令行诊断：OpenUUYC pico-vr steamvr-mirror-probe / steamvr-mirror-attach。");
-    if ui
-        .add(crate::ui::controls::secondary(
-            "安装 / 更新 OpenUUYC 内置 OpenVR 驱动",
-        ))
-        .clicked()
-    {
-        app.status = match crate::pcvr::install_driver() {
-            Ok(()) => StatusMessage::success(
-                "内置追踪驱动已安装；请自行重启 SteamVR 后，在 PICO 沉浸菜单启用追踪诊断（追踪驱动不是双眼镜像）",
-            ),
+    ui.label("双眼链路已有代码与本地测试：内置 OpenXR 走受管设备与合成器导出，SteamVR 路线支持虚拟头显+双手柄驱动（含触觉回传）与连续跟随场景镜像（不会自动启动 SteamVR/游戏）。真实游戏/头显验收仍未完成。");
+    ui.small("命令行诊断：OpenUUYC pico-vr driver-status / steamvr-mirror-probe / steamvr-mirror-attach。");
+
+    ui.add_space(12.0);
+    section(ui, "SteamVR 驱动管理");
+    use crate::pcvr::driver_manager::{self, DriverMode};
+    let drv = driver_manager::inspect();
+    ui.label(driver_manager::summary(&drv));
+    let mut mode = drv.mode;
+    form_row(ui, "驱动模式", "切换后需重启 SteamVR 生效", |ui| {
+        egui::ComboBox::from_id_salt("steamvr-driver-mode")
+            .width(238.0)
+            .selected_text(mode.label())
+            .show_ui(ui, |ui| {
+                for candidate in [DriverMode::Hmd, DriverMode::TrackerOnly] {
+                    ui.selectable_value(&mut mode, candidate, candidate.label());
+                }
+            });
+    });
+    if mode != drv.mode {
+        app.status = match driver_manager::set_driver_mode(mode) {
+            Ok(()) => StatusMessage::success(format!("已切换为：{}", mode.label())),
             Err(e) => StatusMessage::error(e.to_string()),
         };
+    }
+    let mut multi = drv.activate_multiple_drivers;
+    if ui
+        .add_enabled(
+            drv.steamvr_detected,
+            egui::Checkbox::new(&mut multi, "允许 SteamVR 多驱动共存 (activateMultipleDrivers)"),
+        )
+        .changed()
+    {
+        app.status = match driver_manager::set_activate_multiple_drivers(multi) {
+            Ok(()) => StatusMessage::success("已更新多驱动共存设置，重启 SteamVR 后生效"),
+            Err(e) => StatusMessage::error(e.to_string()),
+        };
+    }
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add(crate::ui::controls::secondary("安装 / 更新 SteamVR 驱动"))
+            .clicked()
+        {
+            app.status = match crate::pcvr::install_driver() {
+                Ok(()) => StatusMessage::success(
+                    "SteamVR 驱动已安装/更新（含虚拟头显与双手柄配置），重启 SteamVR 后生效",
+                ),
+                Err(e) => StatusMessage::error(e.to_string()),
+            };
+        }
+        if ui
+            .add(crate::ui::controls::secondary("卸载并反注册"))
+            .clicked()
+        {
+            app.status = match driver_manager::uninstall(true) {
+                Ok(_) => StatusMessage::success("已卸载并反注册 OpenUUYC SteamVR 驱动"),
+                Err(e) => StatusMessage::error(e.to_string()),
+            };
+        }
+        if drv.blocked_by_safe_mode
+            && ui
+                .add(crate::ui::controls::secondary("解除安全模式屏蔽"))
+                .clicked()
+        {
+            app.status = match driver_manager::unblock_driver("openuuyc") {
+                Ok(()) => StatusMessage::success("已解除安全模式屏蔽并启用 openuuyc"),
+                Err(e) => StatusMessage::error(e.to_string()),
+            };
+        }
+        if drv.backup_exists
+            && ui
+                .add(crate::ui::controls::secondary("恢复配置备份"))
+                .clicked()
+        {
+            app.status = match driver_manager::restore_backup() {
+                Ok(()) => StatusMessage::success("已恢复 openvrpaths.vrpath 备份"),
+                Err(e) => StatusMessage::error(e.to_string()),
+            };
+        }
+    });
+    if !drv.external_drivers.is_empty() {
+        ui.add_space(6.0);
+        ui.small("已注册的外部驱动（openvrpaths.vrpath）：");
+        for item in &drv.external_drivers {
+            ui.horizontal(|ui| {
+                let state = if item.blocked_by_safe_mode {
+                    "已屏蔽"
+                } else if item.enabled {
+                    "启用"
+                } else {
+                    "禁用"
+                };
+                let label = format!("{} [{} · {}]", item.name, item.kind, state);
+                if item.potential_conflict && item.enabled {
+                    ui.colored_label(theme::AMBER, label);
+                } else {
+                    ui.label(label);
+                }
+                if ui
+                    .small_button(if item.enabled { "禁用" } else { "启用" })
+                    .clicked()
+                {
+                    app.status = match driver_manager::set_driver_enabled(&item.name, !item.enabled)
+                    {
+                        Ok(()) => StatusMessage::success("已更新驱动启用状态，重启 SteamVR 后生效"),
+                        Err(e) => StatusMessage::error(e.to_string()),
+                    };
+                }
+                if ui.small_button("移除").clicked() {
+                    app.status = match driver_manager::remove_external_driver(&item.path) {
+                        Ok(()) => StatusMessage::success("已从 external_drivers 移除"),
+                        Err(e) => StatusMessage::error(e.to_string()),
+                    };
+                }
+            });
+            ui.small(&item.path);
+        }
     }
 }
 

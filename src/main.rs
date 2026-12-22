@@ -66,8 +66,30 @@ enum PicoVrCommand {
         #[arg(required=true,num_args=1..,last=true)]
         command: Vec<std::ffi::OsString>,
     },
-    /// 安装并注册 OpenUUYC 内置 OpenVR 追踪诊断驱动（不启动外部客户端）
+    /// 安装并更新 OpenUUYC SteamVR 驱动（支持虚拟头显+手柄或仅追踪器模式）
     BuiltinInstall,
+    /// 查看 SteamVR 驱动安装、注册、安全模式、多驱动与外部驱动状态
+    DriverStatus,
+    /// 从 SteamVR 反注册 OpenUUYC 驱动；默认同时删除驱动文件
+    BuiltinUninstall {
+        /// 仅从 openvrpaths.vrpath 移除注册，保留驱动目录
+        #[arg(long)]
+        keep_files: bool,
+    },
+    /// 设置 OpenUUYC SteamVR 驱动模式：hmd 或 tracker-only
+    DriverMode { value: String },
+    /// 启用 steamvr.vrsettings 中的指定驱动（例如 openuuyc）
+    DriverEnable { name: String },
+    /// 禁用 steamvr.vrsettings 中的指定驱动
+    DriverDisable { name: String },
+    /// 解除 SteamVR 安全模式对指定驱动的屏蔽并重新启用
+    DriverUnblock { name: String },
+    /// 开关 SteamVR activateMultipleDrivers（on/off）
+    DriverMulti { value: String },
+    /// 从 openvrpaths.vrpath 的 external_drivers 移除指定路径
+    DriverRemove { path: String },
+    /// 从 openvrpaths.vrpath.openuuyc-backup 恢复配置
+    DriverRestoreBackup,
     /// 检查 WiVRn、WayVR 和 OpenXR 运行时
     Doctor,
     /// 打开 WiVRn 配对管理器
@@ -758,6 +780,62 @@ fn main() -> Result<()> {
                 &command,
             ),
             PicoVrCommand::BuiltinInstall => openuuyc::pcvr::install_driver(),
+            PicoVrCommand::DriverStatus => {
+                let status = openuuyc::pcvr::driver_manager::inspect();
+                println!("{}", openuuyc::pcvr::driver_manager::summary(&status));
+                println!("{}", serde_json::to_string_pretty(&status)?);
+                Ok(())
+            }
+            PicoVrCommand::BuiltinUninstall { keep_files } => {
+                let status = openuuyc::pcvr::driver_manager::uninstall(!keep_files)?;
+                println!("{}", openuuyc::pcvr::driver_manager::summary(&status));
+                Ok(())
+            }
+            PicoVrCommand::DriverMode { value } => {
+                let mode = openuuyc::pcvr::driver_manager::DriverMode::parse(&value)
+                    .ok_or_else(|| anyhow::anyhow!("支持 hmd 或 tracker-only"))?;
+                openuuyc::pcvr::driver_manager::set_driver_mode(mode)?;
+                println!("已切换 SteamVR 驱动模式：{}（重启 SteamVR 后生效）", mode.label());
+                Ok(())
+            }
+            PicoVrCommand::DriverEnable { name } => {
+                openuuyc::pcvr::driver_manager::set_driver_enabled(&name, true)?;
+                println!("已启用驱动 {name}（重启 SteamVR 后生效）");
+                Ok(())
+            }
+            PicoVrCommand::DriverDisable { name } => {
+                openuuyc::pcvr::driver_manager::set_driver_enabled(&name, false)?;
+                println!("已禁用驱动 {name}（重启 SteamVR 后生效）");
+                Ok(())
+            }
+            PicoVrCommand::DriverUnblock { name } => {
+                openuuyc::pcvr::driver_manager::unblock_driver(&name)?;
+                println!("已解除安全模式屏蔽并启用驱动 {name}（重启 SteamVR 后生效）");
+                Ok(())
+            }
+            PicoVrCommand::DriverMulti { value } => {
+                let enabled = match value.trim().to_ascii_lowercase().as_str() {
+                    "on" | "true" | "1" | "enable" => true,
+                    "off" | "false" | "0" | "disable" => false,
+                    _ => anyhow::bail!("支持 on 或 off"),
+                };
+                openuuyc::pcvr::driver_manager::set_activate_multiple_drivers(enabled)?;
+                println!(
+                    "已{} SteamVR 多驱动共存（activateMultipleDrivers）",
+                    if enabled { "开启" } else { "关闭" }
+                );
+                Ok(())
+            }
+            PicoVrCommand::DriverRemove { path } => {
+                openuuyc::pcvr::driver_manager::remove_external_driver(&path)?;
+                println!("已从 external_drivers 移除：{path}");
+                Ok(())
+            }
+            PicoVrCommand::DriverRestoreBackup => {
+                openuuyc::pcvr::driver_manager::restore_backup()?;
+                println!("已从 openvrpaths.vrpath.openuuyc-backup 恢复配置");
+                Ok(())
+            }
             PicoVrCommand::Doctor => pico_vr::doctor(),
             PicoVrCommand::Setup => pico_vr::setup(),
             PicoVrCommand::Launch { .. } => unreachable!("VR launch normalized to GUI"),

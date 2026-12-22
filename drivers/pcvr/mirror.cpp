@@ -136,33 +136,47 @@ struct Readback {
         return glGetError()==GL_NO_ERROR;
     }
 };
+static bool detect_own_hmd(vr::IVRSystem *system) {
+    if(!system) return false;
+    char buffer[128]{};
+    vr::ETrackedPropertyError err=vr::TrackedProp_Success;
+    uint32_t len=system->GetStringTrackedDeviceProperty(
+        vr::k_unTrackedDeviceIndex_Hmd,vr::Prop_TrackingSystemName_String,
+        buffer,sizeof(buffer),&err);
+    return err==vr::TrackedProp_Success && len>0 && !std::strcmp(buffer,"openuuyc");
+}
 int main(int argc,char **argv) {
     try {
-        const char *library=nullptr;bool probe=false;
+        const char *library=nullptr;bool probe=false;bool follow_scene=false;
         for(int i=1;i<argc;i++) {
             if(!std::strcmp(argv[i],"--library") && i+1<argc) library=argv[++i];
             else if(!std::strcmp(argv[i],"--probe")) probe=true;
-            else throw std::runtime_error("usage: --library ABSOLUTE_OPENVR_API [--probe]");
+            else if(!std::strcmp(argv[i],"--follow-scene")) follow_scene=true;
+            else throw std::runtime_error("usage: --library ABSOLUTE_OPENVR_API [--probe] [--follow-scene]");
         }
         Client client(library);auto error=client.connect();
         if(error!=vr::VRInitError_None) {
-            std::printf("{\"available\":false,\"openvr_error\":%d,\"reason\":\"existing SteamVR runtime unavailable\"}\n",int(error));
+            std::printf("{\"available\":false,\"openvr_error\":%d,\"own_hmd\":false,\"reason\":\"existing SteamVR runtime unavailable\"}\n",int(error));
             return probe?0:3;
         }
+        bool own_hmd=detect_own_hmd(client.system);
         uint32_t scene=client.compositor->GetCurrentSceneFocusProcess();
-        std::printf("{\"available\":%s,\"scene_pid\":%u,\"renderer_pid\":%u,\"mode\":\"background-mirror-observer\"}\n",
-            scene?"true":"false",scene,client.compositor->GetLastFrameRenderer());std::fflush(stdout);
+        std::printf("{\"available\":%s,\"scene_pid\":%u,\"renderer_pid\":%u,\"own_hmd\":%s,\"mode\":\"%s\"}\n",
+            (scene || follow_scene)?"true":"false",scene,client.compositor->GetLastFrameRenderer(),
+            own_hmd?"true":"false",follow_scene?"follow-scene":"background-mirror-observer");std::fflush(stdout);
         if(probe) return 0;
-        require(scene,"no running VR scene to attach");
+        require(scene || follow_scene,"no running VR scene to attach");
         require(std::getenv("OPENUUYC_STEREO_CAPTURE"),"host stereo export must be explicitly supplied");
         GL gl;Mirror left(client.compositor,vr::Eye_Left),right(client.compositor,vr::Eye_Right);Readback readback;
         // Announce a usable attach only after both GL mirror textures exist, so
         // the host never reports a live stream that could not read an eye.
-        std::printf("{\"attached\":true,\"scene_pid\":%u,\"renderer_pid\":%u}\n",scene,client.compositor->GetLastFrameRenderer());std::fflush(stdout);
+        std::printf("{\"attached\":true,\"scene_pid\":%u,\"renderer_pid\":%u,\"own_hmd\":%s}\n",
+            scene,client.compositor->GetLastFrameRenderer(),own_hmd?"true":"false");std::fflush(stdout);
         std::vector<unsigned char> eyes[2];uint32_t width[2],height[2];uint32_t previous=0;
         std::signal(SIGINT,stop);std::signal(SIGTERM,stop);
-        // Origin 1 must be aligned by the host before feeding a PICO LOCAL projection.
-        oust_set_origin(1);
+        // Own virtual HMD already renders in OpenUUYC LOCAL space (origin 0);
+        // external physical HMDs require host rigid alignment (origin 1).
+        oust_set_origin(own_hmd?0:1);
         // A stalled attach must say why: the host mirrors these lines into its
         // status so the headset shows a reason instead of waiting in silence.
         auto began=std::chrono::steady_clock::now();
@@ -175,25 +189,36 @@ int main(int argc,char **argv) {
             std::printf("{\"wait\":\"%s\",\"seconds\":%lld}\n",reason,(long long)seconds);std::fflush(stdout);
         };
         while(!stopped) {
-            require(client.compositor->GetCurrentSceneFocusProcess()==scene,"scene changed; explicit reattachment required");
+            uint32_t current_scene=client.compositor->GetCurrentSceneFocusProcess();
+            if(follow_scene) {
+                if(current_scene!=scene) {scene=current_scene;previous=0;}
+            } else {
+                require(current_scene==scene,"scene changed; explicit reattachment required");
+            }
+            uint32_t renderer=client.compositor->GetLastFrameRenderer();
             vr::Compositor_FrameTiming before{};before.m_nSize=sizeof(before);
             // Wait for a newly presented frame instead of re-reading the same
             // one on a fixed delay: the compositor's own cadence paces us.
             const char *reason=nullptr;
             if(!client.compositor->GetFrameTiming(&before)) reason="frame-timing-unavailable";
             else if(before.m_nFrameIndex==previous) reason="waiting-new-frame";
-            else if(!before.m_HmdPose.bPoseIsValid || !before.m_HmdPose.bDeviceIsConnected) reason="headset-pose-invalid";
-            else if(client.compositor->GetLastFrameRenderer()!=scene) reason="scene-renderer-not-focused";
+            else if(!own_hmd && (!before.m_HmdPose.bPoseIsValid || !before.m_HmdPose.bDeviceIsConnected)) reason="headset-pose-invalid";
+            else if(follow_scene ? (scene!=0 && renderer!=0 && renderer!=scene) : (renderer!=scene)) reason="scene-renderer-not-focused";
             if(reason) {notice(reason);SDL_Delay(2);continue;}
             if(!readback.read(left,width[0],height[0],eyes[0]) || !readback.read(right,width[1],height[1],eyes[1]))
                 throw std::runtime_error(readback.unsupported_extent
                     ? "native mirror extent unsupported (each eye must be even and within 64..4096)"
                     : "SteamVR mirror GPU readback failed");
             vr::Compositor_FrameTiming after{};after.m_nSize=sizeof(after);
+            uint32_t after_scene=client.compositor->GetCurrentSceneFocusProcess();
+            uint32_t after_renderer=client.compositor->GetLastFrameRenderer();
+            bool scene_mismatch=follow_scene
+                ? (after_scene!=scene || (scene!=0 && after_renderer!=0 && after_renderer!=scene))
+                : (after_scene!=scene || after_renderer!=scene);
             if(!client.compositor->GetFrameTiming(&after) || after.m_nFrameIndex!=before.m_nFrameIndex ||
-               client.compositor->GetCurrentSceneFocusProcess()!=scene || client.compositor->GetLastFrameRenderer()!=scene ||
-               width[0]!=width[1] || height[0]!=height[1]) continue;
-            float views[22],head[7];bool valid=mirror_head(before.m_HmdPose.mDeviceToAbsoluteTracking,head);
+               scene_mismatch || width[0]!=width[1] || height[0]!=height[1]) continue;
+            float views[22],head[7];
+            bool valid=own_hmd ? true : mirror_head(before.m_HmdPose.mDeviceToAbsoluteTracking,head);
             for(int eye=0;eye<2;eye++) {
                 float l,r,down,up;client.system->GetProjectionRaw(vr::EVREye(eye),&l,&r,&down,&up);
                 auto pose=mirror_product(before.m_HmdPose.mDeviceToAbsoluteTracking,client.system->GetEyeToHeadTransform(vr::EVREye(eye)));
@@ -205,7 +230,8 @@ int main(int argc,char **argv) {
             if(!valid) continue;
             uint64_t ns=uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count());
-            oust_set_views(views);oust_set_head(head);
+            oust_set_views(views);
+            if(!own_hmd) oust_set_head(head);
             for(uint32_t eye=0;eye<2;eye++) oust_capture_eye(eye,uint64_t(before.m_nFrameIndex)+1,ns,width[eye],height[eye],width[eye]*4,eyes[eye].data());
             previous=before.m_nFrameIndex;
         }

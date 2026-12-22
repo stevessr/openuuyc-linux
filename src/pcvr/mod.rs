@@ -1,6 +1,5 @@
 //! Built-in PCVR components. Currently a tracking-only bridge, not a stereo HMD.
-use anyhow::{Context, Result, ensure};
-use std::path::PathBuf;
+use anyhow::Result;
 #[cfg(target_os = "linux")]
 mod bitrate;
 #[cfg(target_os = "linux")]
@@ -9,30 +8,24 @@ pub(crate) mod controller_offset;
 mod foveation;
 
 #[cfg(target_os = "linux")]
+pub mod driver_manager;
+#[cfg(target_os = "linux")]
 pub(crate) mod host;
 pub(crate) mod protocol;
 
 #[cfg(target_os = "linux")]
 pub fn install_driver() -> Result<()> {
-    let root = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-        .context("缺少用户数据目录")?
-        .join("openuuyc/pcvr/openuuyc");
-    let config = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-        .context("缺少用户配置目录")?
-        .join("openvr/openvrpaths.vrpath");
-    install_driver_at(&root, &config)?;
+    let status = driver_manager::install_or_update()?;
     println!(
-        "已安装内置追踪桥接驱动：{}\n重启 SteamVR 后生效。当前仅为追踪诊断，不提供双眼画面，不会启动游戏。",
-        root.display()
+        "已安装/更新 SteamVR 驱动：{}\n{}\n重启 SteamVR 后生效。",
+        status.install_dir,
+        driver_manager::summary(&status)
     );
     Ok(())
 }
-#[cfg(target_os = "linux")]
+#[cfg(all(test, target_os = "linux"))]
 fn install_driver_at(root: &std::path::Path, config: &std::path::Path) -> Result<()> {
+    use anyhow::{Context, ensure};
     std::fs::create_dir_all(root.join("bin/linux64"))?;
     atomic_write(
         &root.join("bin/linux64/driver_openuuyc.so"),

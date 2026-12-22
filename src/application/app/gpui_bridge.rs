@@ -127,10 +127,39 @@ impl Default for StartupCache {
 static STARTUP_CACHE: LazyLock<Mutex<StartupCache>> =
     LazyLock::new(|| Mutex::new(StartupCache::default()));
 
+#[derive(Clone, Default, PartialEq)]
+pub(crate) struct SteamVrExternalDriverItem {
+    pub name: String,
+    pub path: String,
+    pub kind: String,
+    pub is_openuuyc: bool,
+    pub exists: bool,
+    pub enabled: bool,
+    pub blocked_by_safe_mode: bool,
+    pub potential_conflict: bool,
+}
+
+#[derive(Clone, Default, PartialEq)]
+pub(crate) struct SteamVrDriverSnapshot {
+    pub steamvr_detected: bool,
+    pub vrserver_running: bool,
+    pub tracking_socket_live: bool,
+    pub install_label: String,
+    pub registered: bool,
+    pub enabled: bool,
+    pub blocked_by_safe_mode: bool,
+    pub activate_multiple_drivers: bool,
+    pub tracker_only: bool,
+    pub backup_exists: bool,
+    pub summary: String,
+    pub external_drivers: Vec<SteamVrExternalDriverItem>,
+}
+
 struct PcvrCache {
     checked: Option<Instant>,
     preference_index: usize,
     status: String,
+    steamvr_driver: SteamVrDriverSnapshot,
 }
 
 static PCVR_CACHE: LazyLock<Mutex<Option<PcvrCache>>> = LazyLock::new(|| Mutex::new(None));
@@ -139,7 +168,38 @@ fn invalidate_pcvr_cache() {
     *PCVR_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
-fn cached_pcvr() -> (usize, String) {
+fn load_steamvr_driver_snapshot() -> SteamVrDriverSnapshot {
+    let raw = crate::pcvr::driver_manager::inspect();
+    SteamVrDriverSnapshot {
+        steamvr_detected: raw.steamvr_detected,
+        vrserver_running: raw.vrserver_running,
+        tracking_socket_live: raw.tracking_socket_live,
+        install_label: raw.install_state.label().to_owned(),
+        registered: raw.registered,
+        enabled: raw.enabled,
+        blocked_by_safe_mode: raw.blocked_by_safe_mode,
+        activate_multiple_drivers: raw.activate_multiple_drivers,
+        tracker_only: raw.mode == crate::pcvr::driver_manager::DriverMode::TrackerOnly,
+        backup_exists: raw.backup_exists,
+        summary: crate::pcvr::driver_manager::summary(&raw),
+        external_drivers: raw
+            .external_drivers
+            .into_iter()
+            .map(|d| SteamVrExternalDriverItem {
+                name: d.name,
+                path: d.path,
+                kind: d.kind,
+                is_openuuyc: d.is_openuuyc,
+                exists: d.exists,
+                enabled: d.enabled,
+                blocked_by_safe_mode: d.blocked_by_safe_mode,
+                potential_conflict: d.potential_conflict,
+            })
+            .collect(),
+    }
+}
+
+fn cached_pcvr() -> (usize, String, SteamVrDriverSnapshot) {
     let mut cache = PCVR_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let stale = cache
         .as_ref()
@@ -151,14 +211,20 @@ fn cached_pcvr() -> (usize, String) {
             .position(|p| *p == pcvr_pref)
             .unwrap_or(0);
         let status = crate::pcvr::runtime::status();
+        let steamvr_driver = load_steamvr_driver_snapshot();
         *cache = Some(PcvrCache {
             checked: Some(Instant::now()),
             preference_index,
             status,
+            steamvr_driver,
         });
     }
     let entry = cache.as_ref().expect("pcvr cache populated");
-    (entry.preference_index, entry.status.clone())
+    (
+        entry.preference_index,
+        entry.status.clone(),
+        entry.steamvr_driver.clone(),
+    )
 }
 
 fn poll_startup_cache(force: bool) -> (bool, bool, Option<String>) {
@@ -270,6 +336,7 @@ pub(crate) struct Snapshot {
     pub log_dir: String,
     pub pcvr_preference_index: usize,
     pub pcvr_status: String,
+    pub steamvr_driver: SteamVrDriverSnapshot,
     pub app_version: String,
     pub update_label: String,
     pub takeover_device_name: Option<String>,
@@ -481,6 +548,14 @@ pub(crate) enum Action {
     SetPcvrPreference(usize),
     CopySteamOptions,
     InstallPcvrDriver,
+    UninstallPcvrDriver,
+    RefreshSteamVrDriver,
+    SetSteamVrDriverMode(bool),
+    SetSteamVrDriverEnabled(String, bool),
+    UnblockSteamVrDriver(String),
+    SetSteamVrMultiDriver(bool),
+    RemoveSteamVrExternalDriver(String),
+    RestoreSteamVrBackup,
     DismissStatus,
 }
 
@@ -964,7 +1039,82 @@ impl DeviceCenterApp {
             Action::InstallPcvrDriver => {
                 self.status = match crate::pcvr::install_driver() {
                     Ok(()) => StatusMessage::success(
-                        "内置追踪驱动已安装，请重启 SteamVR 后在 PICO 沉浸菜单中启用",
+                        "SteamVR 驱动已安装/更新（含虚拟头显与双手柄配置），重启 SteamVR 后生效",
+                    ),
+                    Err(error) => StatusMessage::error(error.to_string()),
+                };
+                invalidate_pcvr_cache();
+            }
+            Action::UninstallPcvrDriver => {
+                self.status = match crate::pcvr::driver_manager::uninstall(true) {
+                    Ok(_) => StatusMessage::success(
+                        "已卸载并反注册 OpenUUYC SteamVR 驱动，重启 SteamVR 后生效",
+                    ),
+                    Err(error) => StatusMessage::error(error.to_string()),
+                };
+                invalidate_pcvr_cache();
+            }
+            Action::RefreshSteamVrDriver => {
+                invalidate_pcvr_cache();
+                self.status = StatusMessage::info("已刷新 SteamVR 驱动状态");
+            }
+            Action::SetSteamVrDriverMode(tracker_only) => {
+                let mode = if tracker_only {
+                    crate::pcvr::driver_manager::DriverMode::TrackerOnly
+                } else {
+                    crate::pcvr::driver_manager::DriverMode::Hmd
+                };
+                self.status = match crate::pcvr::driver_manager::set_driver_mode(mode) {
+                    Ok(()) => StatusMessage::success(format!(
+                        "已切换 SteamVR 驱动模式：{}（重启 SteamVR 后生效）",
+                        mode.label()
+                    )),
+                    Err(error) => StatusMessage::error(error.to_string()),
+                };
+                invalidate_pcvr_cache();
+            }
+            Action::SetSteamVrDriverEnabled(name, enabled) => {
+                self.status =
+                    match crate::pcvr::driver_manager::set_driver_enabled(&name, enabled) {
+                        Ok(()) => StatusMessage::success(format!(
+                            "已{}驱动 {name}（重启 SteamVR 后生效）",
+                            if enabled { "启用" } else { "禁用" }
+                        )),
+                        Err(error) => StatusMessage::error(error.to_string()),
+                    };
+                invalidate_pcvr_cache();
+            }
+            Action::UnblockSteamVrDriver(name) => {
+                self.status = match crate::pcvr::driver_manager::unblock_driver(&name) {
+                    Ok(()) => StatusMessage::success(format!(
+                        "已解除安全模式屏蔽并启用驱动 {name}（重启 SteamVR 后生效）"
+                    )),
+                    Err(error) => StatusMessage::error(error.to_string()),
+                };
+                invalidate_pcvr_cache();
+            }
+            Action::SetSteamVrMultiDriver(enabled) => {
+                self.status =
+                    match crate::pcvr::driver_manager::set_activate_multiple_drivers(enabled) {
+                        Ok(()) => StatusMessage::success(format!(
+                            "已{} SteamVR 多驱动共存（重启 SteamVR 后生效）",
+                            if enabled { "开启" } else { "关闭" }
+                        )),
+                        Err(error) => StatusMessage::error(error.to_string()),
+                    };
+                invalidate_pcvr_cache();
+            }
+            Action::RemoveSteamVrExternalDriver(path) => {
+                self.status = match crate::pcvr::driver_manager::remove_external_driver(&path) {
+                    Ok(()) => StatusMessage::success(format!("已从 external_drivers 移除：{path}")),
+                    Err(error) => StatusMessage::error(error.to_string()),
+                };
+                invalidate_pcvr_cache();
+            }
+            Action::RestoreSteamVrBackup => {
+                self.status = match crate::pcvr::driver_manager::restore_backup() {
+                    Ok(()) => StatusMessage::success(
+                        "已恢复 openvrpaths.vrpath 备份，重启 SteamVR 后生效",
                     ),
                     Err(error) => StatusMessage::error(error.to_string()),
                 };
@@ -1338,7 +1488,7 @@ impl DeviceCenterApp {
             .map(|s| s.directory.display().to_string())
             .unwrap_or_default();
 
-        let (pcvr_preference_index, pcvr_status) = cached_pcvr();
+        let (pcvr_preference_index, pcvr_status, steamvr_driver) = cached_pcvr();
 
         let (qr_uri, show_generation) = BRIDGE
             .lock()
@@ -1402,6 +1552,7 @@ impl DeviceCenterApp {
             log_dir,
             pcvr_preference_index,
             pcvr_status,
+            steamvr_driver,
             app_version: format!("v{}", env!("CARGO_PKG_VERSION")),
             update_label,
             takeover_device_name: self

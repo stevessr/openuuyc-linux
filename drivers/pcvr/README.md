@@ -4,8 +4,19 @@
 
 ## 已实现
 
-- Linux 构建时编译 `driver_openuuyc.so`，嵌入 OpenUUYC 主程序，无需用户另行下载驱动。
-- Linux「被控设置 → 内置 PCVR」可安装/更新、注册驱动；同一操作也可用 `OpenUUYC pico-vr builtin-install`。保留既有运行时和外部驱动，首次修改前创建 `openvrpaths.vrpath.openuuyc-backup`，重复安装不重复注册。不自动重启 SteamVR 或启动游戏。
+- Linux 构建时编译 `driver_openuuyc.so`，嵌入 OpenUUYC 主程序，并随包嵌入 `openuuyc_controller_profile.json`、`default.vrsettings` 与 `driver.vrdrivermanifest`，无需用户另行下载驱动。
+- OpenVR 驱动支持两种模式（`OPENUUYC_STEAMVR_DRIVER_MODE` 或 `steamvr.vrsettings` 中 `driver_openuuyc.mode`）：
+  - **`hmd`（默认）**：注册虚拟头显 `VirtualHmd`（实现 `IVRDisplayComponent` + `IVRVirtualDisplay`，支持 `OUCF` 120 字节动态分辨率/刷新率/IPD/FOV 标定下发）及左右 Touch/PICO 兼容手柄 `VirtualController`（`IVRDriverInput` 按键/扳机/握持/摇杆 + `VREvent_Input_HapticVibration` → `steamvr/haptics.sock` 震动回传）。
+  - **`tracker_only`**：保留旧版 3 个 `GenericTracker` 诊断设备模式，不抢占物理头显。
+- 镜像辅助程序新增 `--follow-scene` 连续跟随模式：允许在 SteamVR Home/仪表盘（`scene_pid=0`）直接附加，切换游戏不中断；检测到 `openuuyc` 自有虚拟头显时直接以 `origin=0`（LOCAL）导出免除刚体配准漂移，外部物理头显仍保持 `origin=1` 严格配准。
+- **完整 SteamVR 驱动管理**（GPUI「MR 与头显 → SteamVR 驱动管理」、egui 及 CLI `OpenUUYC pico-vr ...`）：
+  - `driver-status`（安装态/SHA-256 更新检测、注册态、`vrserver` 与 `tracking.sock` 活跃态、安全模式屏蔽、多驱动共存、外部驱动冲突识别）
+  - `builtin-install` / `builtin-uninstall [--keep-files]`
+  - `driver-mode <hmd|tracker-only>`
+  - `driver-enable <name>` / `driver-disable <name>` / `driver-unblock <name>`
+  - `driver-multi <on|off>`
+  - `driver-remove <path>` / `driver-restore-backup`
+  - 首次修改 `openvrpaths.vrpath` 前自动创建 `.openuuyc-backup` 备份，所有写入均原子替换且不覆盖无关配置键。
 - PICO「沉浸菜单 → 应用 → 内置 VR 追踪诊断」显式开启/停止；默认关闭。
 - 独立可靠控制通道 `OPENUUYC_VR_CONTROL_V1`，独立不重传、不排序的追踪通道 `OPENUUYC_VR_TRACKING_V1`，使用现有 UU WebRTC 身份验证和加密链路。
 - 追踪头部及左右手 **grip pose**，不是菜单相对位置或 aim 射线。使用 OpenXR LOCAL 空间，窗口拖动/跟随不改变追踪坐标；带有效位、预测显示时间、线/角速度和两个数字按键位。暂不注入手柄按键或骨骼。

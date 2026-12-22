@@ -22,6 +22,8 @@ pub struct Probe {
     pub reason: Option<String>,
     #[serde(default)]
     pub mode: Option<String>,
+    #[serde(default)]
+    pub own_hmd: bool,
 }
 fn install_helper() -> Result<PathBuf> {
     use sha2::{Digest, Sha256};
@@ -152,6 +154,8 @@ struct Attached {
     scene_pid: u32,
     #[serde(default)]
     _renderer_pid: u32,
+    #[serde(default)]
+    own_hmd: bool,
 }
 /// The helper writes exactly one failure line; map it instead of forwarding
 /// English internals. Anything unknown stays a generic failure.
@@ -180,11 +184,13 @@ pub(crate) struct Attach {
     child: std::process::Child,
     stderr: Option<std::process::ChildStderr>,
     scene_pid: u32,
+    own_hmd: bool,
     failure: Option<&'static str>,
     /// Last "why no frame arrives yet" notice from the still-running helper.
     wait: std::sync::Arc<std::sync::Mutex<Option<(String, Instant)>>>,
 }
 impl Attach {
+    #[allow(dead_code)]
     pub(crate) fn start(export: &std::path::Path) -> Result<Self> {
         ensure!(
             export.is_absolute() && export.is_file(),
@@ -195,12 +201,36 @@ impl Attach {
             .arg("--library")
             .arg(client_library()?)
             .env("OPENUUYC_STEREO_CAPTURE", export);
-        Self::spawn(command, Duration::from_secs(10))
+        Self::spawn_with_mode(command, Duration::from_secs(10), false)
+    }
+    /// Attach continuously in follow-scene mode (SteamVR Home, dashboard, and
+    /// game transitions stay live; when our own Virtual HMD is active, frames
+    /// export directly in LOCAL space without rigid alignment drift).
+    pub(crate) fn start_follow_scene(export: &std::path::Path) -> Result<Self> {
+        ensure!(
+            export.is_absolute() && export.is_file(),
+            "host stereo export must exist before attaching"
+        );
+        let mut command = std::process::Command::new(install_helper()?);
+        command
+            .arg("--library")
+            .arg(client_library()?)
+            .arg("--follow-scene")
+            .env("OPENUUYC_STEREO_CAPTURE", export);
+        Self::spawn_with_mode(command, Duration::from_secs(10), true)
+    }
+    #[cfg(test)]
+    fn spawn(command: std::process::Command, handshake: Duration) -> Result<Self> {
+        Self::spawn_with_mode(command, handshake, false)
     }
     /// Spawn a prepared helper and wait for its attach handshake. Kept apart
     /// from [`Self::start`] so tests can drive the real process protocol with
     /// a script instead of a SteamVR install.
-    fn spawn(mut command: std::process::Command, handshake: Duration) -> Result<Self> {
+    fn spawn_with_mode(
+        mut command: std::process::Command,
+        handshake: Duration,
+        allow_idle_scene: bool,
+    ) -> Result<Self> {
         let mut child = command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -234,6 +264,7 @@ impl Attach {
             child,
             stderr,
             scene_pid: 0,
+            own_hmd: false,
             failure: None,
             wait,
         };
@@ -249,8 +280,12 @@ impl Attach {
                 Ok(line) => {
                     if let Ok(attached) = serde_json::from_str::<Attached>(&line) {
                         ensure!(attached.attached, "SteamVR 镜像拒绝了附加请求");
-                        ensure!(attached.scene_pid != 0, "SteamVR 镜像没有附加到具体场景");
+                        ensure!(
+                            allow_idle_scene || attached.scene_pid != 0,
+                            "SteamVR 镜像没有附加到具体场景"
+                        );
                         attach.scene_pid = attached.scene_pid;
+                        attach.own_hmd = attached.own_hmd;
                         return Ok(attach);
                     }
                     if let Ok(probe) = serde_json::from_str::<Probe>(&line) {
@@ -277,6 +312,9 @@ impl Attach {
     }
     pub(crate) fn scene_pid(&self) -> u32 {
         self.scene_pid
+    }
+    pub(crate) fn own_hmd(&self) -> bool {
+        self.own_hmd
     }
     /// `None` while the helper still runs; otherwise the reason it ended,
     /// cached so every loop iteration reports the same real failure.
@@ -432,6 +470,20 @@ mod tests {
         // before start() returned, and the helper is still alive.
         assert_eq!(attach.observe_wait(), Some("等待 SteamVR 场景提交新帧"));
         assert!(attach.observe_failure().is_none());
+        attach.stop();
+    }
+    #[test]
+    fn follow_scene_accepts_idle_scene_and_own_hmd_flag() {
+        let mut attach = Attach::spawn_with_mode(
+            script(
+                r#"printf '{"available":true,"own_hmd":true}\n{"attached":true,"scene_pid":0,"own_hmd":true}\n'; exec sleep 30"#,
+            ),
+            Duration::from_secs(5),
+            true,
+        )
+        .unwrap();
+        assert_eq!(attach.scene_pid(), 0);
+        assert!(attach.own_hmd());
         attach.stop();
     }
 }

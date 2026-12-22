@@ -803,17 +803,232 @@ impl ControlCenter {
                                     .on_click(cx.listener(|_, _, _, _| {
                                         gpui_bridge::dispatch(Action::CopySteamOptions);
                                     })),
-                            )
-                            .child(
-                                material_button("mr-install-driver-btn", ButtonVariant::Outlined)
-                                    .icon(sym("download"))
-                                    .child("安装 / 更新内置 OpenVR 驱动")
-                                    .on_click(cx.listener(|_, _, _, _| {
-                                        gpui_bridge::dispatch(Action::InstallPcvrDriver);
-                                    })),
                             ),
                     ),
             ))
+            .child(self.render_steamvr_driver_card(cx))
+    }
+
+    fn render_steamvr_driver_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let d = &self.snap.steamvr_driver;
+        let mode_labels = [
+            "虚拟头显 + 双手柄（完整串流）",
+            "仅追踪器（不抢占物理头显）",
+        ];
+        let active_mode = usize::from(d.tracker_only);
+
+        let mut card = div()
+            .p(px(22.0))
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .child(section_title("mr-steamvr-drv-title", "SteamVR 驱动管理"))
+            .child(
+                div()
+                    .text_size(TEXT_BODY)
+                    .text_color(if d.blocked_by_safe_mode {
+                        color(ColorRole::ERROR)
+                    } else {
+                        color(ColorRole::ON_SURFACE_VARIANT)
+                    })
+                    .child(d.summary.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(8.0))
+                    .children(mode_labels.iter().enumerate().map(|(i, label)| {
+                        FilterChip::new(("steamvr-drv-mode", i), *label)
+                            .selected(i == active_mode)
+                            .on_toggle(cx.listener(move |_, _, _, _| {
+                                gpui_bridge::dispatch(Action::SetSteamVrDriverMode(i == 1));
+                            }))
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(TEXT_BODY)
+                                    .text_color(color(ColorRole::ON_SURFACE))
+                                    .child("允许 SteamVR 多驱动共存"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(TEXT_AUX)
+                                    .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                                    .child("写入 steamvr.activateMultipleDrivers，避免与其他追踪驱动冲突"),
+                            ),
+                    )
+                    .child(
+                        MaterialSwitch::new("steamvr-multi-driver", "允许 SteamVR 多驱动共存")
+                            .checked(d.activate_multiple_drivers)
+                            .disabled(!d.steamvr_detected)
+                            .on_change(cx.listener(|_, checked: &bool, _, _| {
+                                gpui_bridge::dispatch(Action::SetSteamVrMultiDriver(*checked));
+                            })),
+                    ),
+            );
+
+        let mut actions = div()
+            .flex()
+            .flex_wrap()
+            .gap(px(10.0))
+            .child(
+                material_button("mr-install-driver-btn", ButtonVariant::Filled)
+                    .icon(sym("download"))
+                    .child("安装 / 更新 SteamVR 驱动")
+                    .on_click(cx.listener(|_, _, _, _| {
+                        gpui_bridge::dispatch(Action::InstallPcvrDriver);
+                    })),
+            )
+            .child(
+                material_button("mr-uninstall-driver-btn", ButtonVariant::Outlined)
+                    .icon(sym("delete"))
+                    .child("卸载并反注册")
+                    .on_click(cx.listener(|_, _, _, _| {
+                        gpui_bridge::dispatch(Action::UninstallPcvrDriver);
+                    })),
+            )
+            .child(
+                material_button("mr-refresh-driver-btn", ButtonVariant::Tonal)
+                    .icon(sym("refresh"))
+                    .child("刷新状态")
+                    .on_click(cx.listener(|_, _, _, _| {
+                        gpui_bridge::dispatch(Action::RefreshSteamVrDriver);
+                    })),
+            );
+        if d.blocked_by_safe_mode {
+            actions = actions.child(
+                material_button("mr-unblock-driver-btn", ButtonVariant::Filled)
+                    .icon(sym("check_circle"))
+                    .child("解除安全模式屏蔽")
+                    .on_click(cx.listener(|_, _, _, _| {
+                        gpui_bridge::dispatch(Action::UnblockSteamVrDriver("openuuyc".into()));
+                    })),
+            );
+        }
+        if d.backup_exists {
+            actions = actions.child(
+                material_button("mr-restore-backup-btn", ButtonVariant::Outlined)
+                    .icon(sym("restore"))
+                    .child("恢复配置备份")
+                    .on_click(cx.listener(|_, _, _, _| {
+                        gpui_bridge::dispatch(Action::RestoreSteamVrBackup);
+                    })),
+            );
+        }
+        card = card.child(actions);
+
+        if !d.external_drivers.is_empty() {
+            let mut list = div()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .pt(px(8.0))
+                .child(
+                    div()
+                        .text_size(TEXT_AUX)
+                        .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                        .child("已注册的外部驱动（openvrpaths.vrpath）"),
+                );
+            for (idx, item) in d.external_drivers.iter().enumerate() {
+                let mut meta = format!("{} · {}", item.name, item.kind);
+                if !item.exists {
+                    meta.push_str(" · 目录缺失");
+                }
+                if item.blocked_by_safe_mode {
+                    meta.push_str(" · 安全模式已屏蔽");
+                } else if !item.enabled {
+                    meta.push_str(" · 已禁用");
+                }
+                if item.potential_conflict && item.enabled {
+                    meta.push_str(" · 可能与 OpenUUYC 冲突");
+                }
+                let name_toggle = item.name.clone();
+                let next_enabled = !item.enabled;
+                let name_unblock = item.name.clone();
+                let path_remove = item.path.clone();
+
+                let mut row_actions = div().flex().gap(px(8.0)).child(
+                    material_button(("steamvr-ext-toggle", idx), ButtonVariant::Outlined)
+                        .child(if item.enabled { "禁用" } else { "启用" })
+                        .on_click(cx.listener(move |_, _, _, _| {
+                            gpui_bridge::dispatch(Action::SetSteamVrDriverEnabled(
+                                name_toggle.clone(),
+                                next_enabled,
+                            ));
+                        })),
+                );
+                if item.blocked_by_safe_mode {
+                    row_actions = row_actions.child(
+                        material_button(("steamvr-ext-unblock", idx), ButtonVariant::Tonal)
+                            .child("解除屏蔽")
+                            .on_click(cx.listener(move |_, _, _, _| {
+                                gpui_bridge::dispatch(Action::UnblockSteamVrDriver(
+                                    name_unblock.clone(),
+                                ));
+                            })),
+                    );
+                }
+                row_actions = row_actions.child(
+                    material_button(("steamvr-ext-remove", idx), ButtonVariant::Outlined)
+                        .child("移除")
+                        .on_click(cx.listener(move |_, _, _, _| {
+                            gpui_bridge::dispatch(Action::RemoveSteamVrExternalDriver(
+                                path_remove.clone(),
+                            ));
+                        })),
+                );
+
+                list = list.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .p(px(10.0))
+                        .rounded(RADIUS_MEDIUM)
+                        .bg(color(ColorRole::SURFACE_CONTAINER))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.0))
+                                .child(
+                                    div()
+                                        .text_size(TEXT_BODY)
+                                        .text_color(if item.potential_conflict && item.enabled {
+                                            color(ColorRole::ERROR)
+                                        } else {
+                                            color(ColorRole::ON_SURFACE)
+                                        })
+                                        .child(meta),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(TEXT_AUX)
+                                        .text_color(color(ColorRole::ON_SURFACE_VARIANT))
+                                        .child(item.path.clone()),
+                                ),
+                        )
+                        .child(row_actions),
+                );
+            }
+            card = card.child(list);
+        }
+
+        m3_card("mr-steamvr-drv-card", CardVariant::Outlined, RADIUS_LARGE, card)
     }
 
     pub(super) fn render_settings_page(&self, cx: &mut Context<Self>) -> impl IntoElement {

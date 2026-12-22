@@ -178,6 +178,108 @@ fn video_recent(last: Option<(u32, Instant)>, generation: u32) -> bool {
 }
 static NEXT_GENERATION: AtomicU32 = AtomicU32::new(1);
 static OWNED: AtomicBool = AtomicBool::new(false);
+const OUCF_BYTES: usize = 120;
+
+fn encode_oucf(generation: u64, calibration: Option<&super::device::Calibration>) -> [u8; OUCF_BYTES] {
+    let mut buf = [0u8; OUCF_BYTES];
+    buf[..4].copy_from_slice(b"OUCF");
+    buf[4..8].copy_from_slice(&1u32.to_le_bytes());
+    buf[8..16].copy_from_slice(&generation.to_le_bytes());
+    let (w, h, hz, views) = match calibration.filter(|c| c.validate().is_ok()) {
+        Some(c) => (c.eye_width, c.eye_height, c.refresh_hz, c.views),
+        None => {
+            let mut v = [0f32; 22];
+            // Default PICO 4-like symmetric calibration when headset hasn't sent one.
+            v[0] = -0.0315;
+            v[6] = 1.0;
+            v[7] = -0.90;
+            v[8] = 0.90;
+            v[9] = 0.90;
+            v[10] = -0.90;
+            v[11] = 0.0315;
+            v[17] = 1.0;
+            v[18] = -0.90;
+            v[19] = 0.90;
+            v[20] = 0.90;
+            v[21] = -0.90;
+            (2160u32, 2160u32, 90.0f32, v)
+        }
+    };
+    buf[16..20].copy_from_slice(&w.to_le_bytes());
+    buf[20..24].copy_from_slice(&h.to_le_bytes());
+    buf[24..28].copy_from_slice(&hz.to_le_bytes());
+    for (i, val) in views.iter().enumerate() {
+        let start = 28 + i * 4;
+        buf[start..start + 4].copy_from_slice(&val.to_le_bytes());
+    }
+    // reserved [116..120] stays 0
+    buf
+}
+
+fn apply_controller_offsets_to_v2(frame: &mut [u8], device_model: Option<&str>) {
+    if frame.len() < protocol::FRAME_V2_BYTES {
+        return;
+    }
+    let model = super::controller_offset::ControllerModel::from_device_name(
+        device_model.unwrap_or("PICO 4"),
+    );
+    // Apply pose offsets to grip (devices[1..3] at 96, 160) and aim (224, 288).
+    for (offset, left) in [(96usize, true), (160, false), (224, true), (288, false)] {
+        let flags = u32::from_le_bytes(frame[offset..offset + 4].try_into().unwrap());
+        if (flags & 3) != 3 {
+            continue;
+        }
+        let mut pos = [
+            f32::from_le_bytes(frame[offset + 8..offset + 12].try_into().unwrap()),
+            f32::from_le_bytes(frame[offset + 12..offset + 16].try_into().unwrap()),
+            f32::from_le_bytes(frame[offset + 16..offset + 20].try_into().unwrap()),
+        ];
+        let mut rot = [
+            f32::from_le_bytes(frame[offset + 20..offset + 24].try_into().unwrap()),
+            f32::from_le_bytes(frame[offset + 24..offset + 28].try_into().unwrap()),
+            f32::from_le_bytes(frame[offset + 28..offset + 32].try_into().unwrap()),
+            f32::from_le_bytes(frame[offset + 32..offset + 36].try_into().unwrap()),
+        ];
+        super::controller_offset::apply(&model.offset(left), &mut pos, &mut rot);
+        for (i, val) in pos.iter().enumerate() {
+            let s = offset + 8 + i * 4;
+            frame[s..s + 4].copy_from_slice(&val.to_le_bytes());
+        }
+        for (i, val) in rot.iter().enumerate() {
+            let s = offset + 20 + i * 4;
+            frame[s..s + 4].copy_from_slice(&val.to_le_bytes());
+        }
+    }
+}
+
+fn try_connect_steamvr_driver(
+    root: &std::path::Path,
+    generation: u64,
+    calibration: Option<&super::device::Calibration>,
+) -> Option<(UnixDatagram, Option<super::haptics::Endpoint>)> {
+    let base = root.join("openuuyc-pcvr");
+    let dir_meta = std::fs::symlink_metadata(&base).ok()?;
+    let uid = unsafe { libc::getuid() };
+    if !dir_meta.is_dir() || dir_meta.uid() != uid || dir_meta.mode() & 0o077 != 0 {
+        return None;
+    }
+    let path = base.join("tracking.sock");
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !meta.file_type().is_socket() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
+        return None;
+    }
+    let socket = UnixDatagram::unbound().ok()?;
+    socket.set_nonblocking(true).ok()?;
+    socket.connect(&path).ok()?;
+    let cfg = encode_oucf(generation, calibration);
+    let _ = socket.send(&cfg);
+    let haptics_dir = base.join("steamvr");
+    let haptics = super::device::private_dir(&haptics_dir)
+        .and_then(|()| super::haptics::Endpoint::bind(&haptics_dir))
+        .ok();
+    Some((socket, haptics))
+}
+
 #[derive(Default)]
 struct State {
     socket: Option<UnixDatagram>,
@@ -185,6 +287,8 @@ struct State {
     export: Option<super::capture::Export>,
     /// Live background attach to an existing SteamVR scene, if any.
     attach: Option<super::steamvr::Attach>,
+    /// Haptics return socket bound when driving our own SteamVR virtual controllers.
+    steamvr_haptics: Option<super::haptics::Endpoint>,
     generation: u32,
     publisher_lock: Option<std::fs::File>,
     sequence: u64,
@@ -553,14 +657,19 @@ impl Session {
                 }
                 let (generation, pulses) = {
                     let state = lock(&session.state);
-                    (
-                        state.generation,
-                        state
-                            .broker
-                            .as_ref()
-                            .map(|b| b.haptics())
-                            .unwrap_or([None, None]),
-                    )
+                    let generation = state.generation;
+                    let pulses = state
+                        .broker
+                        .as_ref()
+                        .map(|b| b.haptics())
+                        .or_else(|| {
+                            state
+                                .steamvr_haptics
+                                .as_ref()
+                                .map(|h| h.latest(u64::from(generation)))
+                        })
+                        .unwrap_or([None, None]);
+                    (generation, pulses)
                 };
                 let channel = lock(&session.control)
                     .as_ref()
@@ -710,7 +819,7 @@ impl Session {
                 Running::Replace => {
                     // The helper ended; a repeated request swaps in a new one.
                     drop(state);
-                    return self.start_mirror(MirrorStart::Replace);
+                    return self.start_mirror(MirrorStart::Replace, calibration);
                 }
             }
         }
@@ -718,7 +827,7 @@ impl Session {
             // The helper handshake runs outside the state lock: a slow or
             // absent SteamVR must not stall tracking, status or the worker.
             drop(state);
-            return self.start_mirror(MirrorStart::Fresh);
+            return self.start_mirror(MirrorStart::Fresh, calibration);
         }
         let root = std::path::PathBuf::from(
             std::env::var_os("XDG_RUNTIME_DIR").context("缺少 XDG_RUNTIME_DIR")?,
@@ -778,6 +887,16 @@ impl Session {
             preference != super::runtime::Preference::OpenXrOnly,
             "PICO OpenXR 设备组件尚未安装；仅 OpenXR 模式不会回退 SteamVR"
         );
+        // Under SteamVR preference (or OpenXrFirst fallback), attempt full
+        // SteamVR streaming (virtual HMD/controllers + follow-scene stereo) first.
+        drop(state);
+        if self.start_mirror(MirrorStart::Fresh, calibration).is_ok() {
+            return Ok(());
+        }
+        let mut state = lock(&self.state);
+        if started(&state) {
+            return Ok(());
+        }
         let path = super::runtime::steam_tracking_socket(&root)?;
         let backend = "steamvr-tracking-fallback";
         let directory = std::fs::symlink_metadata(path.parent().unwrap())?;
@@ -830,11 +949,14 @@ impl Session {
         state.last = None;
         Ok(())
     }
-    /// Attach the background mirror to a running SteamVR scene as this
-    /// session's stereo producer. The helper handshake and the cross-process
-    /// ownership lock are taken first, without the state lock; only a session
-    /// that is still live and tracked installs the attach.
-    fn start_mirror(&self, mode: MirrorStart) -> Result<()> {
+    /// Attach the background mirror (in continuous follow-scene mode) to a
+    /// running SteamVR runtime as this session's stereo producer, and connect
+    /// to our OpenVR HMD/controller driver socket + haptics return when live.
+    fn start_mirror(
+        &self,
+        mode: MirrorStart,
+        calibration: Option<&super::device::Calibration>,
+    ) -> Result<()> {
         ensure!(
             super::runtime::preference()? != super::runtime::Preference::OpenXrOnly,
             "当前策略为仅内置 OpenXR；先在「此连接的 VR 后端」选择 SteamVR 再来附加"
@@ -853,11 +975,14 @@ impl Session {
             let ended = state.attach.take();
             state.export = None;
             state.publisher_lock = None;
+            state.socket = None;
+            state.steamvr_haptics = None;
             drop(state);
             drop(ended);
         }
         let setup = super::steamvr::open_export().and_then(|(export, ownership)| {
-            super::steamvr::Attach::start(export.path()).map(|attach| (export, ownership, attach))
+            super::steamvr::Attach::start_follow_scene(export.path())
+                .map(|attach| (export, ownership, attach))
         });
         let (export, ownership, attach) = match setup {
             Ok(setup) => setup,
@@ -865,18 +990,14 @@ impl Session {
                 if mode == MirrorStart::Fresh {
                     OWNED.store(false, Ordering::Release);
                 } else {
-                    // The request was explicit: never leave the running
-                    // session attached to a half-torn-down bridge. The
-                    // headset sees the same failure the caller returns.
                     self.stop();
                 }
                 return Err(error);
             }
         };
+        let root = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from);
         let mut state = lock(&self.state);
         let installing = match mode {
-            // A first attach must not meet a session that already started;
-            // a replacement needs the very session it is repairing.
             MirrorStart::Fresh => !started(&state),
             MirrorStart::Replace => started(&state),
         };
@@ -897,15 +1018,31 @@ impl Session {
             OWNED.store(false, Ordering::Release);
             anyhow::bail!("stereo generation exhausted");
         }
+        let driver_link = root
+            .as_deref()
+            .and_then(|r| try_connect_steamvr_driver(r, u64::from(generation), calibration));
+        let (socket, steamvr_haptics) = match driver_link {
+            Some((s, h)) => (Some(s), h),
+            None => (None, None),
+        };
+        let refresh = calibration
+            .filter(|c| c.validate().is_ok())
+            .map_or(90.0, |c| c.refresh_hz);
         state.generation = generation;
         state.export = Some(export);
         state.publisher_lock = Some(ownership);
+        state.socket = socket;
+        state.steamvr_haptics = steamvr_haptics;
+        state.backend = Some(if attach.own_hmd() {
+            "steamvr-hmd"
+        } else if state.socket.is_some() {
+            "steamvr-mirror-with-driver"
+        } else {
+            "steamvr-mirror"
+        });
         state.attach = Some(attach);
-        // A mirror has no calibrated headset cadence: 90 Hz only budgets the
-        // latest-only reader, it is not a claim about the scene's own rate.
-        state.video_rate = super::pacing::Rate::new(90.0)?;
+        state.video_rate = super::pacing::Rate::new(refresh)?;
         state.tracking_version = 2;
-        state.backend = Some("steamvr-mirror");
         Ok(())
     }
     fn frame(&self, data: &[u8]) {
@@ -946,21 +1083,33 @@ impl Session {
         let accepted = if let Some(broker) = state.broker.as_mut() {
             broker.publish(data, true).is_ok()
         } else if let Some(socket) = state.socket.as_ref() {
-            // The legacy SteamVR tracker protocol remains v1, never send its v2 tail.
-            let mut legacy = [0u8; protocol::FRAME_BYTES];
-            legacy.copy_from_slice(&data[..protocol::FRAME_BYTES]);
-            legacy[4..8].copy_from_slice(&1u32.to_le_bytes());
-            for offset in [32, 96, 160] {
-                legacy[offset] &= 15;
-            }
-            match socket.send(&legacy) {
-                Ok(protocol::FRAME_BYTES) => true,
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => false,
-                _ => {
+            let sent = if data.len() == protocol::FRAME_V2_BYTES {
+                let mut v2 = [0u8; protocol::FRAME_V2_BYTES];
+                v2.copy_from_slice(data);
+                apply_controller_offsets_to_v2(&mut v2, state.device_model.as_deref());
+                socket.send(&v2).map(|n| n == protocol::FRAME_V2_BYTES)
+            } else {
+                let mut legacy = [0u8; protocol::FRAME_BYTES];
+                legacy.copy_from_slice(&data[..protocol::FRAME_BYTES]);
+                legacy[4..8].copy_from_slice(&1u32.to_le_bytes());
+                for offset in [32, 96, 160] {
+                    legacy[offset] &= 15;
+                }
+                socket.send(&legacy).map(|n| n == protocol::FRAME_BYTES)
+            };
+            match sent {
+                Ok(ok) => ok || state.attach.is_some(),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => state.attach.is_some(),
+                Err(_) => {
                     state.socket = None;
-                    state.publisher_lock = None;
-                    OWNED.store(false, Ordering::Release);
-                    false
+                    state.steamvr_haptics = None;
+                    if state.attach.is_some() {
+                        true
+                    } else {
+                        state.publisher_lock = None;
+                        OWNED.store(false, Ordering::Release);
+                        false
+                    }
                 }
             }
         } else {
@@ -1362,6 +1511,9 @@ impl Session {
                         "external": state.external,
                         "scene_pid": state.attach.as_ref().map_or(0, |a| a.scene_pid()),
                         "mirror": mirror,
+                        "hmd_driver": state.socket.is_some(),
+                        "own_hmd": state.attach.as_ref().is_some_and(|a| a.own_hmd()),
+                        "haptics_bridge": state.broker.is_some() || state.steamvr_haptics.is_some(),
                         "decoder_ready": this.video_ack.load(Ordering::Acquire) == state.generation && state.generation > 0,
                         "head_valid": state.head_valid,
                         "message": if streaming {
@@ -1515,5 +1667,33 @@ mod stereo_async_tests {
         assert!(queue_limit_bytes(true) > queue_limit_bytes(false));
         assert!(send_deadline_for(Duration::from_millis(11), true) >= Duration::from_millis(32));
         assert!(send_deadline_for(Duration::from_millis(11), false) >= Duration::from_millis(16));
+    }
+    #[test]
+    fn encode_oucf_produces_valid_120_byte_packet() {
+        let packet = encode_oucf(42, None);
+        assert_eq!(packet.len(), OUCF_BYTES);
+        assert_eq!(&packet[..4], b"OUCF");
+        assert_eq!(u32::from_le_bytes(packet[4..8].try_into().unwrap()), 1);
+        assert_eq!(u64::from_le_bytes(packet[8..16].try_into().unwrap()), 42);
+        assert_eq!(u32::from_le_bytes(packet[16..20].try_into().unwrap()), 2160);
+        assert_eq!(u32::from_le_bytes(packet[20..24].try_into().unwrap()), 2160);
+        assert_eq!(u32::from_le_bytes(packet[116..120].try_into().unwrap()), 0);
+    }
+    #[test]
+    fn controller_offsets_apply_to_valid_v2_poses() {
+        let mut frame = vec![0u8; protocol::FRAME_V2_BYTES];
+        frame[..4].copy_from_slice(b"OUVR");
+        frame[4..8].copy_from_slice(&2u32.to_le_bytes());
+        frame[8..16].copy_from_slice(&1u64.to_le_bytes());
+        // Left grip at offset 96: flags=3, identity quaternion.
+        frame[96..100].copy_from_slice(&3u32.to_le_bytes());
+        frame[128..132].copy_from_slice(&1.0f32.to_le_bytes());
+        apply_controller_offsets_to_v2(&mut frame, Some("PICO 4 Ultra"));
+        let x = f32::from_le_bytes(frame[104..108].try_into().unwrap());
+        let y = f32::from_le_bytes(frame[108..112].try_into().unwrap());
+        let z = f32::from_le_bytes(frame[112..116].try_into().unwrap());
+        assert!((f64::from(x) - 0.00122).abs() < 1e-4, "x={x}");
+        assert!((f64::from(y) - 0.04356).abs() < 1e-4, "y={y}");
+        assert!((f64::from(z) + 0.06147).abs() < 1e-4, "z={z}");
     }
 }

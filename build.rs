@@ -140,6 +140,9 @@ fn build_neteq(windows: bool) {
 fn build_pcvr_driver() {
     for path in [
         "drivers/pcvr/driver.cpp",
+        "drivers/pcvr/driver_ipc.h",
+        "drivers/pcvr/resources/input/openuuyc_controller_profile.json",
+        "drivers/pcvr/resources/settings/default.vrsettings",
         "pico-android/app/src/main/cpp/pcvr_protocol.h",
         "drivers/pcvr/vendor/openvr_driver.h",
         "drivers/pcvr/driver.vrdrivermanifest",
