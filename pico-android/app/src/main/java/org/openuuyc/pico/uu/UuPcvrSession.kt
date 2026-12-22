@@ -50,8 +50,10 @@ internal class UuPcvrSession {
         localFailure="OpenXR 双眼 Surface 创建失败（$code）；VR 已停止，可重试连接"
         status=localFailure!!
     }
+    @Volatile var maxBitrateMbps = 60; private set
     fun stereoSurface(surface: android.view.Surface?,width: Int,height: Int) {
-        stereoDecoder?.surface(surface,width,height,if(stereoCodec==1) "video/avc" else "video/hevc")
+        val mime=UuStereoDecoder.mimeForCodec(stereoCodec) ?: "video/avc"
+        stereoDecoder?.surface(surface,width,height,mime)
         synchronized(this) {
             if(surface!=null && stereoDecoder?.isReady()==true) {acknowledgeStereo();requestKeyframe()}
         }
@@ -60,18 +62,33 @@ internal class UuPcvrSession {
         synchronized(stereoFrames) {stereoFrames.lost()}
         val now=android.os.SystemClock.elapsedRealtime()
         synchronized(this) {
-            if(!active || now-lastKeyframeRequest<500) return
+            if(!active || now-lastKeyframeRequest<200) return
             lastKeyframeRequest=now
             control?.send(DataChannel.Buffer(ByteBuffer.wrap(JSONObject().put("id",0).put("op","video-keyframe").toString().toByteArray()),false))
         }
     }
+    fun recenter(): Boolean {
+        val c=control
+        if(!active || c?.state()!=DataChannel.State.OPEN) return false
+        return c.send(DataChannel.Buffer(ByteBuffer.wrap(UuPcvrRequests.recenter().toString().toByteArray()),false))
+    }
+    fun setMaxBitrateMbps(mbps: Int): Boolean {
+        val clamped=mbps.coerceIn(10,120)
+        maxBitrateMbps=clamped
+        val c=control
+        if(!active || c?.state()!=DataChannel.State.OPEN) return true
+        return c.send(DataChannel.Buffer(ByteBuffer.wrap(UuPcvrRequests.setBitrate(clamped*1_000_000).toString().toByteArray()),false))
+    }
     fun video(bytes: ByteArray) {
         if(!active || stereoGeneration==0) return
         val frame=runCatching {synchronized(stereoFrames) {stereoFrames.accept(bytes,android.os.SystemClock.elapsedRealtime())}}.getOrElse {requestKeyframe();return}
-        if(frame!=null) {
-            if(frame.generation!=stereoGeneration || frame.width!=stereoWidth || frame.height!=stereoHeight || frame.codec!=stereoCodec) {requestKeyframe();return}
-            stereoDecoder?.frame(frame)
+        if(frame==null) {
+            val lostFrame=synchronized(stereoFrames) {stereoFrames.needsKeyframe}
+            if(lostFrame) requestKeyframe()
+            return
         }
+        if(frame.generation!=stereoGeneration || frame.width!=stereoWidth || frame.height!=stereoHeight || frame.codec!=stereoCodec) {requestKeyframe();return}
+        stereoDecoder?.frame(frame)
     }
     private fun stopStereo() {
         decodedFrames.set(0);lastDecoded.set(0)
@@ -89,7 +106,7 @@ internal class UuPcvrSession {
         if(generation==stereoGeneration && width==stereoWidth && height==stereoHeight && codec==stereoCodec) {
             acknowledgeStereo();return
         }
-        require(generation>stereoGeneration && width in 128..8192 && width%4==0 && height in 64..4096 && height%2==0 && codec in 1..2)
+        require(generation>stereoGeneration && width in 128..8192 && width%4==0 && height in 64..4096 && height%2==0 && codec in 1..3)
         stopStereo();stereoGeneration=generation;stereoWidth=width;stereoHeight=height;stereoCodec=codec
         stereoDecoder=UuStereoDecoder({frame->
             if(frame.generation==stereoGeneration) {
@@ -194,7 +211,10 @@ internal class UuPcvrSession {
         active=false;stopStereo()
         val id=state.request(start)
         if(!start) owner.compareAndSet(this,null)
-        val request=UuPcvrRequests.control(id,start,if(start) eyeCalibration else null,backend)
+        val codecs=if(start) UuStereoDecoder.supportedCodecs() else emptyList()
+        val maxBps=if(start) maxBitrateMbps.coerceIn(10,120)*1_000_000 else null
+        val model=if(start) android.os.Build.MODEL else null
+        val request=UuPcvrRequests.control(id,start,if(start) eyeCalibration else null,backend,codecs,maxBps,model)
         val sent=c.send(DataChannel.Buffer(ByteBuffer.wrap(request.toString().toByteArray()),false))
         if(!sent) {revoke();status="VR 请求未发送";return false}
         status="等待远端确认（仅追踪，无远端双眼画面）"
@@ -231,8 +251,17 @@ internal class UuPcvrSession {
             if(!active) stopStereo()
             if(!state.desired) owner.compareAndSet(this,null)
             val targetBitrate=value.optInt("target_bitrate_bps",0).coerceAtLeast(0)
+            val encoder=value.optString("encoder","").takeIf {it.isNotBlank() && it!="pending"}
+            val encodeMs=value.optDouble("encode_ms",0.0).takeIf {it.isFinite() && it>0.0}
+            val droppedBp=value.optLong("dropped_backpressure",0L).coerceAtLeast(0L)
+            val encoderInfo=buildString {
+                if(encoder!=null) append("$encoder ")
+                if(encodeMs!=null) append("${String.format(java.util.Locale.ROOT,"%.1f",encodeMs)}ms ")
+                if(droppedBp>0) append("跳帧$droppedBp ")
+                if(isNotEmpty()) append("· ")
+            }
             val bitrate=if(targetBitrate>0) "自适应码率 ${String.format(java.util.Locale.ROOT,"%.1f",targetBitrate/1_000_000.0)} Mbps · " else ""
-            val cadence=bitrate+if(value.has("target_fps")) "目标 ${value.optDouble("target_fps")} Hz · ${if(value.isNull("send_fps")) "发送统计中" else "发送 ${String.format(java.util.Locale.ROOT,"%.1f",value.optDouble("send_fps"))} fps"} · " else ""
+            val cadence=encoderInfo+bitrate+if(value.has("target_fps")) "目标 ${value.optDouble("target_fps")} Hz · ${if(value.isNull("send_fps")) "发送统计中" else "发送 ${String.format(java.util.Locale.ROOT,"%.1f",value.optDouble("send_fps"))} fps"} · " else ""
             status=localFailure ?: if(!value.isNull("error")) value.optString("error") else
                 if(active) "${value.optString("backend","追踪")} · ${cadence}已转发 ${value.optLong("frames")} 帧 · ${if(value.optBoolean("fresh")) "近期发送" else "等待头显"} · ${if(lastDecoded.get()>0 && android.os.SystemClock.elapsedRealtime()-lastDecoded.get()<1000) "双眼解码输出 ${decodedFrames.get()} 帧" else if(value.optBoolean("stereo")) "远端正在发送双眼视频，等待本机解码输出" else if(!value.isNull("video_error")) value.optString("video_error") else if(!value.optBoolean("stage",true)) "未获得真实地面；请在 PICO 设置地面后重连，OpenVR 当前不可用" else if(!value.optBoolean("fresh") || !value.optBoolean("head_valid",true)) "等待有效头部追踪" else if(value.optLong("captured_frames")==0L) "等待合成器双眼画面" else if(value.optLong("encoded_frames")==0L) "等待双眼视频编码" else if(!value.optBoolean("decoder_ready")) "等待本机解码器就绪" else "等待双眼视频传输"}" else "内置 VR 追踪已停止"
         }.onFailure {revoke();status="VR 状态无效"}
@@ -240,7 +269,7 @@ internal class UuPcvrSession {
     private var trackingVersion=1
     @Synchronized fun frame(bytes: ByteArray) {
         val c=poses
-        if(!active || c?.state()!=DataChannel.State.OPEN || c.bufferedAmount()>800) return
+        if(!active || c?.state()!=DataChannel.State.OPEN || c.bufferedAmount()>2048) return
         val packet=UuPcvrTracking.packet(bytes,trackingVersion,gazeVersion) ?: return
         c.send(DataChannel.Buffer(ByteBuffer.wrap(packet),true))
     }

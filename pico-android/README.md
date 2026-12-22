@@ -1,5 +1,21 @@
 # OpenUUYC PICO — UU 协议直连开发版
 
+## 0.4.0：PCVR 串流优化、协议 v2 与 UU 4.51.0 对齐
+
+- OS 5：`0.4.0`（构建号 7）；OS 6：`0.4.0-spatial-preview`（构建号 8）。
+- 对齐桌面端 UU 协议基线：`UuContract.VERSION = "4.51.0"`、`X-Param-VC: 451000`、`streamer_version: V5.1.6`（统一在 `UuNrdApi.kt`、`UuDirectSession.kt`、`UuAccountPush.kt`、`UuRoomRelease.kt` 使用）。
+- PCVR 协议 v2（向后兼容 v1）：
+  - `start` 支持携带 `protocol_version: 2`、`codecs`（按硬件解码能力优先 `[HEVC, H.264, AV1]`）、`max_bitrate_bps`（10–120 Mbps）和 `device_model`。
+  - 新增 `recenter`（重对齐外部 SteamVR 坐标）与 `set-bitrate`（在线调整码率上限），并在沉浸菜单「附加已有 VR 应用」提供入口；修复 VR 后端切换菜单的偏好键名（`open_xr_first` / `open_xr_only` / `steam_vr`）。
+- 串流稳定性与延迟修复（参考 `pico-connect-linux`）：
+  - 修复丢包/分片超时后未主动触发 `video-keyframe` 导致的画面冻结问题，关键帧请求冷却从 500 ms 降至 200 ms，不完整分片超时从 120 ms 收紧至 80 ms。
+  - `UuStereoDecoder` 支持 H.264/HEVC/AV1 硬件解码选择，优先 low-latency 解码器，仅在 runtime 支持 `FEATURE_LowLatency`（API 30+）时启用低延迟键，并启用 `KEY_OPERATING_RATE`；入队后立即 drain 并按需调度 1 ms 跟进，使用 `takeThrough` 清理被 Surface 合并的旧帧元数据。
+  - 触觉反馈对齐 PICO 马达下限（非零脉冲时长 ≥ 40 ms、频率 ≥ 5 Hz，显式停止保持 0）。
+  - Linux 宿主侧接入低延迟 NVENC（P1 + ULL + CBR + 4s GOP + 2-frame VBV + repeatSPSPPS）、VA-API H.264 与软件 H.264 自动回退、单飞背压跳帧（不破坏参考帧链）、SHM `Reader` 缓冲复用、OpenXR `stereo_capture.c` `mmap` 缓存、眼动注视死区滞回、IDR 队列余量（1 MiB）与 `video-config` 250 ms 节流。
+  - `driver.cpp` 抑制重复姿态提交以消除 SteamVR 速度外推微抖动，同时支持接受 OUVR v1/v2 帧并对四元数归一化。
+
+> 实机验证边界：以上版本/协议对齐与 PCVR 串流优化均通过本地单元/回归测试与编译检查；端到端真实 PICO 头显与 UU 4.51.0 服务端联测仍待在物理设备上完成。
+
 ## 0.3.1：UU Android 设备注册
 
 - OS 5：`0.3.1`（构建号 5）；OS 6：`0.3.1-spatial-preview`（构建号 6）。

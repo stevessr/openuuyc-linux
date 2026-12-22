@@ -73,9 +73,23 @@ struct Access {
     ~Access(){mirror.compositor->UnlockGLSharedTextureForAccess(mirror.shared);}
 };
 struct Readback {
-    GLuint source=0,target=0,texture=0;uint32_t texture_width=0,texture_height=0;bool unsupported_extent=false;
-    Readback(){glGenFramebuffers(1,&source);glGenFramebuffers(1,&target);glGenTextures(1,&texture);}
-    ~Readback(){glDeleteTextures(1,&texture);glDeleteFramebuffers(1,&source);glDeleteFramebuffers(1,&target);}
+    GLuint source=0,target=0,texture=0,pbo=0;
+    uint32_t texture_width=0,texture_height=0;
+    size_t pbo_bytes=0;
+    bool unsupported_extent=false;
+    bool use_pbo=true;
+    Readback(){
+        glGenFramebuffers(1,&source);
+        glGenFramebuffers(1,&target);
+        glGenTextures(1,&texture);
+        glGenBuffers(1,&pbo);
+    }
+    ~Readback(){
+        if(pbo) glDeleteBuffers(1,&pbo);
+        glDeleteTextures(1,&texture);
+        glDeleteFramebuffers(1,&source);
+        glDeleteFramebuffers(1,&target);
+    }
     bool read(Mirror &mirror,uint32_t &width,uint32_t &height,std::vector<unsigned char> &rgba) {
         unsupported_extent=false;
         Access access(mirror);
@@ -93,7 +107,32 @@ struct Readback {
         if(glCheckFramebufferStatus(GL_READ_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE || glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER)!=GL_FRAMEBUFFER_COMPLETE) return false;
         glBlitFramebuffer(0,h,w,0,0,0,width,height,GL_COLOR_BUFFER_BIT,GL_NEAREST);
         glBindFramebuffer(GL_READ_FRAMEBUFFER,target);glReadBuffer(GL_COLOR_ATTACHMENT0);
-        rgba.resize(size_t(width)*height*4);glReadPixels(0,0,width,height,GL_RGBA,GL_UNSIGNED_BYTE,rgba.data());
+        const size_t needed=size_t(width)*height*4;
+        if(rgba.size()!=needed) rgba.resize(needed);
+        if(use_pbo && pbo) {
+            glBindBuffer(GL_PIXEL_PACK_BUFFER,pbo);
+            if(pbo_bytes!=needed) {
+                glBufferData(GL_PIXEL_PACK_BUFFER,GLsizeiptr(needed),nullptr,GL_STREAM_READ);
+                if(glGetError()==GL_NO_ERROR) pbo_bytes=needed;
+                else {
+                    glBindBuffer(GL_PIXEL_PACK_BUFFER,0);
+                    use_pbo=false;
+                }
+            }
+        }
+        if(use_pbo && pbo && pbo_bytes==needed) {
+            glReadPixels(0,0,width,height,GL_RGBA,GL_UNSIGNED_BYTE,nullptr);
+            void *mapped=glMapBufferRange(GL_PIXEL_PACK_BUFFER,0,GLsizeiptr(needed),GL_MAP_READ_BIT);
+            if(mapped) {
+                std::memcpy(rgba.data(),mapped,needed);
+                glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+                glBindBuffer(GL_PIXEL_PACK_BUFFER,0);
+                return glGetError()==GL_NO_ERROR;
+            }
+            glBindBuffer(GL_PIXEL_PACK_BUFFER,0);
+            use_pbo=false;
+        }
+        glReadPixels(0,0,width,height,GL_RGBA,GL_UNSIGNED_BYTE,rgba.data());
         return glGetError()==GL_NO_ERROR;
     }
 };

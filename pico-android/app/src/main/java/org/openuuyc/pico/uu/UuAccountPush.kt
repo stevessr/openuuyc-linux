@@ -25,7 +25,7 @@ internal class UuAccountPush(private val room: UuRoom,
         if(stopped.get()) return
         val ticket=++generation
         val request=Request.Builder().url(endpoints.current).header("X-NRD-AUTH",room.token)
-            .header("X-NRD-CONTROLLING","0").header("streamer_version","V4.7.3").build()
+            .header("X-NRD-CONTROLLING","0").header("streamer_version",UuContract.STREAMER_VERSION).build()
         val listener=object: WebSocketListener() {
             override fun onOpen(ws: WebSocket,response: Response) {
                 if(stopped.get() || ticket!=generation) ws.cancel() else ws.send("40")

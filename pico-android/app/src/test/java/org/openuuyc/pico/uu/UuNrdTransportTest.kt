@@ -92,7 +92,7 @@ class UuNrdTransportTest {
         val packet = requireNotNull(server.takeRequest(2, TimeUnit.SECONDS))
         assertEquals("/api/v1/device/android/init", packet.path)
         assertEquals("2", packet.getHeader("X-Param-PLAT"))
-        assertEquals("449000", packet.getHeader("X-Param-VC"))
+        assertEquals("451000", packet.getHeader("X-Param-VC"))
         assertEquals(identity.clientId, packet.getHeader("X-Param-client-id"))
         val registered = JSONObject(packet.body.readUtf8())
         assertEquals(17, registered.length())

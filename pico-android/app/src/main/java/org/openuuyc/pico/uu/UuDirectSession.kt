@@ -379,7 +379,7 @@ internal class UuDirectSession(
         val request = Request.Builder().url(signalEndpoints.current)
             .header("X-NRD-AUTH", room.token)
             .header("X-NRD-CONTROLLING", "0")
-            .header("streamer_version", "V4.7.3")
+            .header("streamer_version", UuContract.STREAMER_VERSION)
             .header("streamer_flag", """{"sdp_flags":{"gzip_sdp":true}}""")
             .build()
         emit("UU 信令服务器连接中 (${signalEndpoints.position}/${signalEndpoints.count})")

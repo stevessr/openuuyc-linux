@@ -14,7 +14,17 @@ def apply(root):
     replace(header,"struct comp_mirror_to_debug_gui\n{","struct comp_mirror_to_debug_gui\n{\n bool oust_enabled;\n uint32_t oust_eye;")
     source=main/"comp_mirror_to_debug_gui.c"
     replace(source,'#include "xrt/xrt_results.h"','#include "xrt/xrt_results.h"\n#include "stereo_capture.h"\n#include <stdlib.h>')
-    replace(source,"double target_height = 1080;","double target_height = getenv(\"OPENUUYC_STEREO_CAPTURE\") ? 512 : 1080;")
+    replace(source,"double target_height = 1080;",
+        """double target_height = 1080;
+    if (getenv("OPENUUYC_STEREO_CAPTURE")) {
+        int requested = 1024;
+        const char *env_h = getenv("OPENUUYC_STEREO_HEIGHT");
+        if (env_h) {
+            int parsed = atoi(env_h);
+            if (parsed >= 512 && parsed <= 2048) requested = parsed & ~1;
+        }
+        target_height = (double)requested;
+    }""")
     replace(source,"u_sink_debug_push_frame(&m->debug_sink, frame);",
         """if (m->oust_enabled) {
         oust_capture_eye(m->oust_eye, frame_id, predicted_display_time_ns,

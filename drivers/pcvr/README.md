@@ -19,7 +19,15 @@ OpenXR Monado 与现有 SteamVR 场景都已有受授权会话的 GPU 帧出口�
 
 ## 协议与检查
 
-`pico-android/app/src/main/cpp/pcvr_protocol.h` 是原生端与驱动共用的 v1 wire 定义。小端、固定 224 字节；头 32 字节 + 三组 64 字节设备状态。米、右手坐标、xyzw 四元数。远端 XrTime 不直接与 Linux monotonic 时钟相减；当前不是延迟测量或完整预测实现。Linux 按序号拒绝重放/乱序帧，校验尺寸、版本、有效位、有限值、四元数范数和范围。
+`pico-android/app/src/main/cpp/pcvr_protocol.h` 是原生端与驱动共用的 v1/v2/v3 wire 定义（v1 固定 224 字节，v2 为 400 字节含 aim 姿态与模拟控制，v3 为 444 字节含可选眼动注视）。米、右手坐标、xyzw 四元数。远端 XrTime 不直接与 Linux monotonic 时钟相减；Linux 按序号拒绝重放/乱序帧，校验尺寸、版本、有效位、有限值、四元数范数和范围。
+
+控制通道协议已扩展至 v2（保持 `version: 1` 向后兼容，新增 `protocol_version: 2`）：
+- `start` 支持可选 `codecs`（HEVC/H.264/AV1）、`max_bitrate_bps`（2–120 Mbps）、`device_model`。
+- 新增 `recenter`（清除外部 SteamVR 配准以重新对齐）与 `set-bitrate`（在线调整 ABR 码率上限）。
+- 编码管线优先尝试低延迟 NVENC（P1 + ULL + CBR + 4s GOP + 2-frame VBV + repeatSPSPPS），其次 VA-API H.264，最后回退软件 H.264（保留眼动注视宏块 QP 滞回控制）。
+- 宿主使用单飞发送背压：发送端忙碌时直接跳过编码并回收 SBS 缓冲，避免破坏参考链引发 IDR 风暴；关键帧享有 1 MiB 队列余量，状态 JSON 上报 `encoder`、`codec`、`encode_ms`、`dropped_backpressure`、`dropped_stale`。
+- OpenVR 驱动 `driver.cpp` 抑制重复姿态提交以消除 SteamVR 速度外推微抖动，同时接收 OUVR v1/v2 帧并归一化有效四元数。
+- OpenXR 导出 `stereo_capture.c` 按 inode 缓存 `mmap`，避免每眼每帧反复映射/解除映射带来的 TLB 抖动。
 
 ```sh
 cargo +1.95.0 check --lib --bin OpenUUYC --offline

@@ -4,6 +4,8 @@ use std::path::PathBuf;
 #[cfg(target_os = "linux")]
 mod bitrate;
 #[cfg(target_os = "linux")]
+pub(crate) mod controller_offset;
+#[cfg(target_os = "linux")]
 mod foveation;
 
 #[cfg(target_os = "linux")]

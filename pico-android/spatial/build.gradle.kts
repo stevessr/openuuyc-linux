@@ -13,8 +13,8 @@ android {
         applicationId = "org.openuuyc.pico"
         minSdk = 35
         targetSdk = 35
-        versionCode = 6
-        versionName = "0.3.1-spatial-preview"
+        versionCode = 8
+        versionName = "0.4.0-spatial-preview"
         ndk { abiFilters.add("arm64-v8a") }
     }
     sourceSets.getByName("main") {

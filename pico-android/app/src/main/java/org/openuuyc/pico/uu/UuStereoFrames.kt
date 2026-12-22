@@ -28,7 +28,7 @@ internal class UuStereoFrames {
         val width=b.short.toInt() and 65535;val height=b.short.toInt() and 65535;val codec=b.get().toInt()
         require(b.get()==0.toByte() && b.get()==0.toByte() && b.get()==0.toByte())
         val total=b.int;val offset=b.int;val count=b.int
-        require(gen>0 && id>0 && time>0 && codec in 1..2 && width in 128..8192 && width%4==0 && height in 64..4096 && height%2==0)
+        require(gen>0 && id>0 && time>0 && codec in 1..3 && width in 128..8192 && width%4==0 && height in 64..4096 && height%2==0)
         require(total in 1..MAX && offset>=0 && offset<total && offset%CHUNK==0 && count==minOf(CHUNK,total-offset) && packet.size==HEADER+count)
         // Pose validation runs once per packet (dozens per frame), so read into
         // the reusable scratch array and validate with plain loops: no per-packet
@@ -45,7 +45,7 @@ internal class UuStereoFrames {
         }
         if(gen!=generation) {require(gen>generation);reset();generation=gen}
         if(id<highest || (id==highest && assembling==null)) return null
-        if(assembling!=null && (id!=highest || nowMs-started>120)) lost()
+        if(assembling!=null && (id!=highest || nowMs-started>80)) lost()
         if(id>highest || assembling==null) {
             if(highest!=0L && id!=highest+1) needsKeyframe=true
             highest=id;started=nowMs

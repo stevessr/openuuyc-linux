@@ -11,6 +11,39 @@ const CENTER_QP_OFFSET: i8 = -4;
 const PERIPHERY_QP_OFFSET: i8 = 8;
 const CENTER_RADIUS: f32 = 0.08;
 const PERIPHERY_RADIUS: f32 = 0.38;
+const GAZE_HOLD_DEADBAND: f32 = 0.02;
+
+/// Hysteretic per-eye gaze center inspired by `pico-connect-linux`'s `HoldStreamGaze`.
+/// Small microsaccades inside the deadband keep the previous QP center so peripheral
+/// macroblocks do not shimmer or inflate bitrate between frames.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct GazeHold {
+    held: [Option<[f32; 2]>; 2],
+}
+
+impl GazeHold {
+    pub(crate) fn update(&mut self, eye: usize, sample: [f32; 2]) -> [f32; 2] {
+        if eye >= 2 || !sample[0].is_finite() || !sample[1].is_finite() {
+            return sample;
+        }
+        match self.held[eye] {
+            Some(prev)
+                if (sample[0] - prev[0]).abs() <= GAZE_HOLD_DEADBAND
+                    && (sample[1] - prev[1]).abs() <= GAZE_HOLD_DEADBAND =>
+            {
+                prev
+            }
+            _ => {
+                self.held[eye] = Some(sample);
+                sample
+            }
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.held = [None, None];
+    }
+}
 
 /// Fill an existing macroblock map. Positive offsets spend fewer bits; negative
 /// offsets improve detail. Returns true only when at least one eye projected.
@@ -20,6 +53,29 @@ pub(crate) fn fill_qp_offsets(
     views: &[f32; 22],
     gaze: Option<Gaze>,
     offsets: &mut [i8],
+) -> bool {
+    fill_qp_offsets_inner(width, height, views, gaze, offsets, None)
+}
+
+#[allow(dead_code)]
+pub(crate) fn fill_qp_offsets_held(
+    width: u16,
+    height: u16,
+    views: &[f32; 22],
+    gaze: Option<Gaze>,
+    offsets: &mut [i8],
+    hold: &mut GazeHold,
+) -> bool {
+    fill_qp_offsets_inner(width, height, views, gaze, offsets, Some(hold))
+}
+
+fn fill_qp_offsets_inner(
+    width: u16,
+    height: u16,
+    views: &[f32; 22],
+    gaze: Option<Gaze>,
+    offsets: &mut [i8],
+    mut hold: Option<&mut GazeHold>,
 ) -> bool {
     let width = usize::from(width);
     let height = usize::from(height);
@@ -34,7 +90,12 @@ pub(crate) fn fill_qp_offsets(
     {
         return false;
     }
-    let Some(gaze) = gaze else { return false };
+    let Some(gaze) = gaze else {
+        if let Some(hold) = hold.as_deref_mut() {
+            hold.clear();
+        }
+        return false;
+    };
     if !valid_pose(&gaze.pose) {
         return false;
     }
@@ -43,8 +104,12 @@ pub(crate) fn fill_qp_offsets(
     let mut projected = false;
     for eye in 0..2 {
         let view = &views[eye * 11..eye * 11 + 11];
-        let Some(center) = project_gaze(view, gaze.pose) else {
+        let Some(raw_center) = project_gaze(view, gaze.pose) else {
             continue;
+        };
+        let center = match hold.as_deref_mut() {
+            Some(hold) => hold.update(eye, raw_center),
+            None => raw_center,
         };
         projected = true;
         let x_start = eye * eye_width;
@@ -210,5 +275,16 @@ mod tests {
         };
         assert!(!fill_qp_offsets(256, 64, &views, Some(outside), &mut map));
         assert!(map.iter().all(|v| *v == 0));
+    }
+
+    #[test]
+    fn gaze_hold_suppresses_microsaccades_but_tracks_real_saccades() {
+        let mut hold = GazeHold::default();
+        assert_eq!(hold.update(0, [0.5, 0.5]), [0.5, 0.5]);
+        assert_eq!(hold.update(0, [0.515, 0.49]), [0.5, 0.5]);
+        assert_eq!(hold.update(0, [0.525, 0.5]), [0.525, 0.5]);
+        assert_eq!(hold.update(1, [0.4, 0.6]), [0.4, 0.6]);
+        hold.clear();
+        assert_eq!(hold.update(0, [0.51, 0.51]), [0.51, 0.51]);
     }
 }

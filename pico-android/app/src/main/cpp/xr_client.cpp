@@ -439,7 +439,7 @@ static void process_pcvr_haptics(XrSession session,Actions& actions,bool allowed
             std::lock_guard<std::mutex> lock(pcvr_haptic_mutex);pcvr_haptic_requests[hand].active=false;continue;
         }
         if(decision!=PcvrHapticDecision::Apply)continue;
-        XrHapticVibration pulse{XR_TYPE_HAPTIC_VIBRATION};pulse.amplitude=request.amplitude;pulse.frequency=request.frequency;pulse.duration=int64_t(request.duration_ms)*1000000;
+        XrHapticVibration pulse{XR_TYPE_HAPTIC_VIBRATION};pulse.amplitude=request.amplitude;pulse.frequency=pcvr_haptic_clamp_frequency(request.frequency);pulse.duration=int64_t(pcvr_haptic_clamp_duration_ms(request.duration_ms))*1000000;
         const bool active=XR_SUCCEEDED(xrApplyHapticFeedback(session,&info,reinterpret_cast<const XrHapticBaseHeader*>(&pulse)));
         std::lock_guard<std::mutex> lock(pcvr_haptic_mutex);pcvr_haptic_requests[hand].active=active;
     }

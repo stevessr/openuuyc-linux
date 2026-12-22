@@ -30,8 +30,23 @@ class UuStereoFramesTest {
     }
     @Test fun staleIncompleteFramesAreDropped() {
         val receiver=UuStereoFrames();assertNull(receiver.accept(packet(),0))
-        assertNull(receiver.accept(packet(id=2,total=4,key=false),130))
+        assertNull(receiver.accept(packet(id=2,total=4,key=false),90))
         assertTrue(receiver.needsKeyframe)
+    }
+    @Test fun acceptsCodecsOneToThreeAndRejectsUnknown() {
+        for(codec in 1..3) {
+            val pkt=packet(total=4)
+            pkt[32]=codec.toByte()
+            assertNotNull(UuStereoFrames().accept(pkt,0))
+        }
+        val bad=packet(total=4);bad[32]=4
+        assertTrue(runCatching {UuStereoFrames().accept(bad,0)}.isFailure)
+    }
+    @Test fun mimeMappingCoversAllStereoCodecs() {
+        assertEquals("video/avc",UuStereoDecoder.mimeForCodec(1))
+        assertEquals("video/hevc",UuStereoDecoder.mimeForCodec(2))
+        assertEquals("video/av01",UuStereoDecoder.mimeForCodec(3))
+        assertNull(UuStereoDecoder.mimeForCodec(4))
     }
     @Test fun rejectsOversizeAndNonfiniteViewsBeforeAllocatingFrame() {
         val oversized=packet(total=4);ByteBuffer.wrap(oversized).order(ByteOrder.LITTLE_ENDIAN).putInt(36,UuStereoFrames.MAX+1)

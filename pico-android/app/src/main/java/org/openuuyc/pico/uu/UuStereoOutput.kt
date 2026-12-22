@@ -19,4 +19,13 @@ internal class UuStereoOutput {
         entries[frame.id]=Entry(frame,arrived);return true
     }
     fun take(id:Long,now:Long):UuStereoFrames.Frame?=entries.remove(id)?.takeIf {withinDeadline(it.arrived,now)}?.frame
+    /** Prune earlier coalesced frames when Android's Surface skips straight to a newer PTS. */
+    fun takeThrough(id:Long,now:Long):UuStereoFrames.Frame? {
+        val iterator=entries.entries.iterator()
+        while(iterator.hasNext()) {
+            val entry=iterator.next()
+            if(entry.key<id) iterator.remove() else break
+        }
+        return take(id,now)
+    }
 }

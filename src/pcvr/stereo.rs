@@ -35,7 +35,7 @@ impl Frame {
                 && self.height % 2 == 0,
             "invalid stereo dimensions"
         );
-        ensure!((1..=2).contains(&self.codec), "unsupported stereo codec");
+        ensure!((1..=3).contains(&self.codec), "unsupported stereo codec");
         ensure!(
             !self.annex_b.is_empty() && self.annex_b.len() <= MAX_FRAME,
             "invalid stereo access unit size"
@@ -83,6 +83,92 @@ impl Frame {
         Ok(result)
     }
 }
+
+/// Verify that an encoded access unit carries a real random-access picture
+/// (not merely parameter sets like SPS/PPS/VPS).
+///
+/// Codecs: `1` = H.264 Annex-B, `2` = H.265/HEVC Annex-B, `3` = AV1 OBU.
+pub(crate) fn is_keyframe_au(codec: u8, data: &[u8]) -> bool {
+    match codec {
+        1 => annexb_nal_types(data).any(|header| (header & 0x1f) == 5),
+        2 => annexb_nal_types(data).any(|header| {
+            let nal_type = (header >> 1) & 0x3f;
+            (16..=21).contains(&nal_type)
+        }),
+        3 => av1_has_keyframe_obu(data),
+        _ => false,
+    }
+}
+
+fn annexb_nal_types(data: &[u8]) -> impl Iterator<Item = u8> + '_ {
+    let mut pos = 0;
+    std::iter::from_fn(move || {
+        while pos + 3 < data.len() {
+            if data[pos] == 0 && data[pos + 1] == 0 {
+                if data[pos + 2] == 1 {
+                    let header = data[pos + 3];
+                    pos += 4;
+                    return Some(header);
+                }
+                if pos + 4 < data.len() && data[pos + 2] == 0 && data[pos + 3] == 1 {
+                    let header = data[pos + 4];
+                    pos += 5;
+                    return Some(header);
+                }
+            }
+            pos += 1;
+        }
+        None
+    })
+}
+
+fn av1_has_keyframe_obu(data: &[u8]) -> bool {
+    if data.is_empty() {
+        return false;
+    }
+    let mut pos = 0;
+    let mut saw_sequence_header = false;
+    while pos < data.len() {
+        let header = data[pos];
+        pos += 1;
+        let obu_type = (header >> 3) & 0x0f;
+        let has_extension = (header & 0x04) != 0;
+        let has_size_field = (header & 0x02) != 0;
+        if has_extension {
+            if pos >= data.len() {
+                return false;
+            }
+            pos += 1;
+        }
+        if obu_type == 1 {
+            saw_sequence_header = true;
+        }
+        if !has_size_field {
+            // Without an explicit size field we can only trust a sequence header
+            // at the start or a keyframe frame_header/frame OBU.
+            return saw_sequence_header || matches!(obu_type, 3 | 6);
+        }
+        let mut size = 0usize;
+        let mut shift = 0u32;
+        let mut done = false;
+        while pos < data.len() && shift < 35 {
+            let byte = data[pos];
+            pos += 1;
+            size |= usize::from(byte & 0x7f) << shift;
+            if byte & 0x80 == 0 {
+                done = true;
+                break;
+            }
+            shift += 7;
+        }
+        if !done || size > data.len().saturating_sub(pos) {
+            return false;
+        }
+        pos += size;
+    }
+    saw_sequence_header
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -134,5 +220,30 @@ mod tests {
         f = frame();
         f.annex_b = vec![0; MAX_FRAME + 1];
         assert!(f.validate().is_err());
+    }
+    #[test]
+    fn accepts_codecs_one_to_three_and_verifies_real_keyframe_nals() {
+        let mut f = frame();
+        for codec in 1..=3 {
+            f.codec = codec;
+            assert!(f.validate().is_ok());
+        }
+        for codec in [0, 4] {
+            f.codec = codec;
+            assert!(f.validate().is_err());
+        }
+        // H.264: SPS/PPS alone is not a keyframe; IDR slice (NAL 5) is.
+        assert!(!is_keyframe_au(1, &[0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x68, 0xce]));
+        assert!(is_keyframe_au(1, &[0, 0, 0, 1, 0x67, 0x42, 0, 0, 1, 0x65, 0x88]));
+        assert!(!is_keyframe_au(1, &[0, 0, 0, 1, 0x41, 0x9a]));
+        // H.265: VPS/SPS alone is not a keyframe; IDR_W_RADL (NAL 19) is.
+        assert!(!is_keyframe_au(2, &[0, 0, 0, 1, 0x40, 0x01, 0, 0, 0, 1, 0x42, 0x01]));
+        assert!(is_keyframe_au(2, &[0, 0, 0, 1, 0x26, 0x01, 0xaf])); // (19 << 1) = 0x26
+        assert!(!is_keyframe_au(2, &[0, 0, 0, 1, 0x02, 0x01, 0xaf])); // TRAIL_R (1)
+        // AV1: sequence header OBU (type 1) with size field.
+        assert!(is_keyframe_au(3, &[0x0a, 0x02, 0x00, 0x00]));
+        assert!(!is_keyframe_au(3, &[]));
+        assert!(!is_keyframe_au(3, &[0x1a, 0x01, 0x00])); // frame OBU only, no seq hdr
+        assert!(!is_keyframe_au(4, &[0, 0, 0, 1, 0x65, 0x88]));
     }
 }

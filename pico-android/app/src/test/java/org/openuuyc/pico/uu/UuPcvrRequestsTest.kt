@@ -22,4 +22,14 @@ class UuPcvrRequestsTest {
         assertEquals("stop",stop.getString("op"))
         assertFalse(stop.has("calibration"));assertFalse(stop.has("backend"))
     }
+    @Test fun protocolV2StartCarriesCodecsBitrateAndModel() {
+        val req=UuPcvrRequests.control(5,true,null,UuPcvrRequests.BACKEND_STEAMVR,listOf(2,1),60_000_000,"PICO 4 Ultra")
+        assertEquals(2,req.getInt("protocol_version"))
+        assertEquals(2,req.getJSONArray("codecs").getInt(0))
+        assertEquals(1,req.getJSONArray("codecs").getInt(1))
+        assertEquals(60_000_000,req.getInt("max_bitrate_bps"))
+        assertEquals("PICO 4 Ultra",req.getString("device_model"))
+        assertEquals("recenter",UuPcvrRequests.recenter().getString("op"))
+        assertEquals(80_000_000,UuPcvrRequests.setBitrate(80_000_000).getInt("max_bitrate_bps"))
+    }
 }

@@ -17,6 +17,12 @@ use tokio_util::sync::CancellationToken;
 use webrtc::data_channel::RTCDataChannel;
 pub(crate) const CONTROL: &str = "OPENUUYC_VR_CONTROL_V1";
 pub(crate) const TRACKING: &str = "OPENUUYC_VR_TRACKING_V1";
+const PROTOCOL_VERSION: u32 = 2;
+const VIDEO_CONFIG_RETRY_INTERVAL: Duration = Duration::from_millis(250);
+const PFRAME_QUEUE_LIMIT_BYTES: usize = 384 * 1024;
+const KEYFRAME_QUEUE_LIMIT_BYTES: usize = 1024 * 1024;
+const MILD_QUEUE_BYTES: usize = 160 * 1024;
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ControlRequest {
@@ -28,6 +34,79 @@ struct ControlRequest {
     generation: u32,
     #[serde(default)]
     backend: Option<String>,
+    #[serde(default)]
+    protocol_version: u32,
+    #[serde(default)]
+    codecs: Vec<u8>,
+    #[serde(default)]
+    max_bitrate_bps: Option<u32>,
+    #[serde(default)]
+    device_model: Option<String>,
+}
+
+fn sanitize_device_model(raw: Option<&str>) -> Option<String> {
+    let text = raw?
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(64)
+        .collect::<String>();
+    (!text.is_empty()).then_some(text)
+}
+
+fn sanitize_codecs(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for &codec in raw {
+        if matches!(codec, 1..=3) && !out.contains(&codec) {
+            out.push(codec);
+        }
+    }
+    if out.is_empty() {
+        vec![2, 1]
+    } else {
+        out
+    }
+}
+
+fn queue_limit_bytes(keyframe: bool) -> usize {
+    if keyframe {
+        KEYFRAME_QUEUE_LIMIT_BYTES
+    } else {
+        PFRAME_QUEUE_LIMIT_BYTES
+    }
+}
+
+fn send_deadline_for(period: Duration, keyframe: bool) -> Duration {
+    if keyframe {
+        period.saturating_mul(2).max(Duration::from_millis(32))
+    } else {
+        period
+            .saturating_mul(3)
+            .checked_div(2)
+            .unwrap_or(Duration::from_millis(16))
+            .max(Duration::from_millis(16))
+    }
+}
+
+fn should_send_video_config(
+    configured_matches: bool,
+    acked: bool,
+    last_sent: Option<Instant>,
+    now: Instant,
+) -> bool {
+    if configured_matches && acked {
+        return false;
+    }
+    if !configured_matches {
+        return true;
+    }
+    last_sent.is_none_or(|t| now.saturating_duration_since(t) >= VIDEO_CONFIG_RETRY_INTERVAL)
+}
+
+struct SenderBusyGuard(Arc<AtomicBool>);
+impl Drop for SenderBusyGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 /// What a `start` request asks for. The default keeps the configured backend
 /// policy; `steamvr` is an explicit attach to a running SteamVR scene and
@@ -124,6 +203,15 @@ struct State {
     tracking_version: u32,
     captured_frames: u64,
     encoded_frames: u64,
+    dropped_backpressure: u64,
+    dropped_stale: u64,
+    preferred_codecs: Vec<u8>,
+    client_max_bitrate_bps: Option<u32>,
+    max_bitrate_bps: u32,
+    device_model: Option<String>,
+    codec: u8,
+    encoder_name: &'static str,
+    encode_ms: f32,
     producer_error: Option<&'static str>,
 }
 pub(crate) struct Session {
@@ -133,11 +221,13 @@ pub(crate) struct Session {
     tracking_ready: AtomicBool,
     video: Mutex<Option<std::sync::Weak<RTCDataChannel>>>,
     control: Mutex<Option<std::sync::Weak<RTCDataChannel>>>,
-    configured_video: Mutex<Option<(u32, u16, u16)>>,
+    configured_video: Mutex<Option<(u32, u16, u16, u8)>>,
+    last_config_sent: Mutex<Option<Instant>>,
     video_ack: AtomicU32,
     video_bitrate: AtomicU32,
     bitrate_feedback: Mutex<super::bitrate::Controller>,
     keyframe_requested: AtomicBool,
+    sender_busy: Arc<AtomicBool>,
     video_send: tokio::sync::Mutex<()>,
     producer: tokio::sync::mpsc::Sender<super::stereo::Frame>,
     sent_video_frames: AtomicU64,
@@ -145,7 +235,7 @@ pub(crate) struct Session {
 }
 impl Session {
     pub(crate) fn new(lease: Lease, connected: Arc<AtomicBool>) -> Arc<Self> {
-        let (producer, mut frames) = tokio::sync::mpsc::channel::<super::stereo::Frame>(2);
+        let (producer, mut frames) = tokio::sync::mpsc::channel::<super::stereo::Frame>(1);
         let session = Arc::new(Self {
             lease,
             connected,
@@ -154,10 +244,12 @@ impl Session {
             video: Mutex::new(None),
             control: Mutex::new(None),
             configured_video: Mutex::new(None),
+            last_config_sent: Mutex::new(None),
             video_ack: AtomicU32::new(0),
             video_bitrate: AtomicU32::new(super::bitrate::INITIAL_BPS),
             bitrate_feedback: Mutex::new(super::bitrate::Controller::default()),
             keyframe_requested: AtomicBool::new(true),
+            sender_busy: Arc::new(AtomicBool::new(false)),
             video_send: tokio::sync::Mutex::new(()),
             producer,
             sent_video_frames: AtomicU64::new(0),
@@ -167,6 +259,7 @@ impl Session {
         tokio::spawn(async move {
             while let Some(frame) = frames.recv().await {
                 let Some(session) = weak.upgrade() else { break };
+                let _guard = SenderBusyGuard(Arc::clone(&session.sender_busy));
                 if let Err(error) = session.send_stereo(&frame).await {
                     session.keyframe_requested.store(true, Ordering::Release);
                     tracing::debug!(%error,"stereo producer frame dropped");
@@ -178,11 +271,21 @@ impl Session {
             let mut generation = 0;
             let mut previous = 0;
             let mut encoder: Option<super::encode::Encoder> = None;
+            let mut reader = super::capture::Reader::default();
             // When the last real export frame arrived, for stall diagnostics.
             let mut last_export = Instant::now();
             while let Some(session) = weak.upgrade() {
                 let began = Instant::now();
-                let (rate, source, attach_failure, epoch, mirrored, gaze) = {
+                let (
+                    rate,
+                    source,
+                    attach_failure,
+                    epoch,
+                    mirrored,
+                    gaze,
+                    preferred_codecs,
+                    client_max_bps,
+                ) = {
                     let mut state = lock(&session.state);
                     // A dead helper reports its real failure; a live one that
                     // cannot produce frames yet reports why, instead of leaving
@@ -206,6 +309,11 @@ impl Session {
                         .gaze
                         .filter(|(_, received)| received.elapsed() <= Duration::from_millis(50))
                         .map(|(sample, _)| super::foveation::Gaze { pose: sample.pose });
+                    let codecs = if state.preferred_codecs.is_empty() {
+                        vec![2, 1]
+                    } else {
+                        state.preferred_codecs.clone()
+                    };
                     (
                         state.video_rate,
                         source,
@@ -213,6 +321,8 @@ impl Session {
                         state.generation,
                         mirrored,
                         gaze,
+                        codecs,
+                        state.client_max_bitrate_bps,
                     )
                 };
                 if let Some(reason) = attach_failure {
@@ -224,7 +334,20 @@ impl Session {
                             generation = epoch;
                             previous = 0;
                             last_export = Instant::now();
-                            encoder = match super::encode::Encoder::new(epoch, rate.fps) {
+                            let ceiling = client_max_bps
+                                .unwrap_or(super::bitrate::DEFAULT_HW_CEILING_BPS)
+                                .clamp(2_000_000, super::bitrate::MAX_CONFIGURABLE_BPS);
+                            let initial = super::bitrate::DEFAULT_HW_INITIAL_BPS.min(ceiling);
+                            encoder = match super::encode::Encoder::new_with_options(
+                                epoch,
+                                rate.fps,
+                                super::encode::Options {
+                                    preferred_codecs,
+                                    initial_bitrate: initial,
+                                    max_bitrate: ceiling,
+                                    force_software: false,
+                                },
+                            ) {
                                 Ok(encoder) => Some(encoder),
                                 Err(error) => {
                                     tracing::warn!(%error,"PCVR encoder initialization failed");
@@ -239,10 +362,21 @@ impl Session {
                             };
                         }
                         let mut new_frame = false;
-                        let raw = match super::capture::read_latest(&file, previous) {
-                            Ok(Some(raw)) if !super::capture::fresh(raw.predicted_time) => {
+                        let period_ns = i64::try_from(rate.period.as_nanos()).unwrap_or(16_666_667);
+                        let raw = match reader.read_latest(&file, previous) {
+                            Ok(Some(raw))
+                                if !super::capture::fresh_for_budget(
+                                    raw.predicted_time,
+                                    period_ns,
+                                ) =>
+                            {
                                 previous = raw.sequence;
-                                session.keyframe_requested.store(true, Ordering::Release);
+                                reader.recycle(raw.bgra);
+                                let mut state = lock(&session.state);
+                                if state.generation == epoch {
+                                    state.dropped_stale += 1;
+                                }
+                                drop(state);
                                 session.producer_status(
                                     epoch,
                                     Some("合成器双眼帧已过期，等待新画面"),
@@ -283,51 +417,115 @@ impl Session {
                         let raw = raw.and_then(|raw| session.aligned_frame(epoch, raw));
                         if let Some(raw) = raw {
                             previous = raw.sequence;
-                            session.producer_status(epoch, None, true, false);
-                            let cancel = Arc::new(AtomicBool::new(false));
-                            if let Some(encoder) = encoder.as_mut() {
-                                match encoder
-                                    .set_bitrate(session.video_bitrate.load(Ordering::Acquire))
-                                {
-                                    // A rejected reconfigure must not skip the
-                                    // frame pacing below: the producer loop would
-                                    // otherwise hot-spin on failed updates.
-                                    Err(error) => {
-                                        session.producer_status(
-                                            epoch,
-                                            Some("双眼编码器码率更新失败"),
-                                            false,
-                                            false,
+                            // Non-blocking single-flight backpressure: skip before
+                            // encoding so reference chains stay intact (no IDR storm).
+                            if session.sender_busy.load(Ordering::Acquire) {
+                                reader.recycle(raw.bgra);
+                                let mut state = lock(&session.state);
+                                if state.generation == epoch {
+                                    state.dropped_backpressure += 1;
+                                }
+                                drop(state);
+                            } else {
+                                session.producer_status(epoch, None, true, false);
+                                let cancel = Arc::new(AtomicBool::new(false));
+                                if let Some(encoder) = encoder.as_mut() {
+                                    let was_uninitialized =
+                                        encoder.backend_name() == "pending";
+                                    if let Some(requested_max) = client_max_bps {
+                                        let clamped = requested_max.clamp(
+                                            2_000_000,
+                                            if encoder.is_hardware() || was_uninitialized {
+                                                super::bitrate::MAX_CONFIGURABLE_BPS
+                                            } else {
+                                                super::bitrate::INITIAL_BPS
+                                            },
                                         );
-                                        tracing::debug!(%error,"stereo encoder bitrate update failed");
+                                        encoder.set_max_bitrate(clamped);
                                     }
-                                    Ok(()) => {
-                                        match encoder.encode(
-                                            raw,
-                                            session.stereo_keyframe_requested(),
-                                            gaze,
-                                            &cancel,
-                                        ) {
-                                            Ok(Some(frame)) => {
-                                                session.producer_status(epoch, None, false, true);
-                                                let _ = session.submit_stereo(frame);
-                                            }
-                                            Ok(None) => {}
-                                            Err(error) => {
-                                                session
-                                                    .keyframe_requested
-                                                    .store(true, Ordering::Release);
-                                                session.producer_status(
-                                                    epoch,
-                                                    Some("双眼视频编码失败"),
-                                                    false,
-                                                    false,
-                                                );
-                                                tracing::debug!(%error,"stereo encode failed");
+                                    let desired_bps = session
+                                        .video_bitrate
+                                        .load(Ordering::Acquire)
+                                        .clamp(2_000_000, encoder.max_bitrate());
+                                    match encoder.set_bitrate(desired_bps) {
+                                        // A rejected reconfigure must not skip the
+                                        // frame pacing below: the producer loop would
+                                        // otherwise hot-spin on failed updates.
+                                        Err(error) => {
+                                            session.producer_status(
+                                                epoch,
+                                                Some("双眼编码器码率更新失败"),
+                                                false,
+                                                false,
+                                            );
+                                            tracing::debug!(%error,"stereo encoder bitrate update failed");
+                                        }
+                                        Ok(()) => {
+                                            let force_idr = session.stereo_keyframe_requested();
+                                            match encoder.encode(&raw, force_idr, gaze, &cancel) {
+                                                Ok(Some(frame)) => {
+                                                    if was_uninitialized {
+                                                        let hw = encoder.is_hardware();
+                                                        let ceiling = if hw {
+                                                            client_max_bps
+                                                                .unwrap_or(super::bitrate::DEFAULT_HW_CEILING_BPS)
+                                                                .clamp(2_000_000, super::bitrate::MAX_CONFIGURABLE_BPS)
+                                                        } else {
+                                                            client_max_bps
+                                                                .unwrap_or(super::bitrate::INITIAL_BPS)
+                                                                .clamp(2_000_000, super::bitrate::INITIAL_BPS)
+                                                        };
+                                                        let initial = if hw {
+                                                            super::bitrate::DEFAULT_HW_INITIAL_BPS.min(ceiling)
+                                                        } else {
+                                                            super::bitrate::INITIAL_BPS.min(ceiling)
+                                                        };
+                                                        let mut fb = lock(&session.bitrate_feedback);
+                                                        *fb = super::bitrate::Controller::with_bounds(
+                                                            initial, ceiling,
+                                                        );
+                                                        session
+                                                            .video_bitrate
+                                                            .store(fb.target(), Ordering::Release);
+                                                        drop(fb);
+                                                        let mut state = lock(&session.state);
+                                                        if state.generation == epoch {
+                                                            state.max_bitrate_bps = ceiling;
+                                                        }
+                                                    }
+                                                    {
+                                                        let mut state = lock(&session.state);
+                                                        if state.generation == epoch {
+                                                            state.codec = encoder.codec();
+                                                            state.encoder_name =
+                                                                encoder.backend_name();
+                                                            state.encode_ms =
+                                                                encoder.last_encode_ms();
+                                                        }
+                                                    }
+                                                    session.producer_status(
+                                                        epoch, None, false, true,
+                                                    );
+                                                    let _ = session.submit_stereo(frame);
+                                                }
+                                                Ok(None) => {}
+                                                Err(error) => {
+                                                    session
+                                                        .keyframe_requested
+                                                        .store(true, Ordering::Release);
+                                                    session.producer_status(
+                                                        epoch,
+                                                        Some("双眼视频编码失败"),
+                                                        false,
+                                                        false,
+                                                    );
+                                                    tracing::debug!(%error,"stereo encode failed");
+                                                }
                                             }
                                         }
                                     }
                                 }
+                                reader.recycle(raw.bgra);
                             }
                         }
                     } else {
@@ -372,6 +570,7 @@ impl Session {
                         if !session.allowed() || lock(&session.state).generation != generation {
                             break;
                         }
+                        let pulse = super::haptics::clamp_for_pico(pulse);
                         let request = serde_json::json!({"type":"haptic","generation":generation,"hand":pulse.hand,"amplitude":pulse.amplitude,"frequency":pulse.frequency,"duration_ms":pulse.duration_ms});
                         let _ = tokio::time::timeout(
                             Duration::from_millis(16),
@@ -392,6 +591,19 @@ impl Session {
     fn note_video_congestion(&self) {
         let rate = lock(&self.bitrate_feedback).congested(Instant::now());
         self.video_bitrate.store(rate, Ordering::Release);
+    }
+    fn note_mild_pressure(&self) {
+        let rate = lock(&self.bitrate_feedback).mild_pressure(Instant::now());
+        self.video_bitrate.store(rate, Ordering::Release);
+    }
+    fn apply_bitrate_ceiling(&self, requested_bps: u32) -> u32 {
+        let clamped = requested_bps.clamp(2_000_000, super::bitrate::MAX_CONFIGURABLE_BPS);
+        let rate = lock(&self.bitrate_feedback).set_ceiling(clamped);
+        self.video_bitrate.store(rate, Ordering::Release);
+        let mut state = lock(&self.state);
+        state.client_max_bitrate_bps = Some(clamped);
+        state.max_bitrate_bps = clamped;
+        rate
     }
     fn producer_status(
         &self,
@@ -424,6 +636,7 @@ impl Session {
             self.keyframe_requested.store(true, Ordering::Release);
             anyhow::bail!("stereo producer queue is full or closed");
         }
+        self.sender_busy.store(true, Ordering::Release);
         Ok(())
     }
     pub(crate) fn stereo_keyframe_requested(&self) -> bool {
@@ -451,8 +664,10 @@ impl Session {
             .store(super::bitrate::INITIAL_BPS, Ordering::Release);
         *lock(&self.last_video) = None;
         *lock(&self.configured_video) = None;
+        *lock(&self.last_config_sent) = None;
         self.video_ack.store(0, Ordering::Release);
         self.keyframe_requested.store(true, Ordering::Release);
+        self.sender_busy.store(false, Ordering::Release);
         let mut state = lock(&self.state);
         let socket = state.socket.take().is_some();
         let broker = state.broker.take().is_some();
@@ -841,17 +1056,37 @@ impl Session {
             lock(&self.state).generation == frame.generation,
             "stale stereo sender generation"
         );
-        let config = (frame.generation, frame.width, frame.height);
-        let needs_config = *lock(&self.configured_video) != Some(config)
-            || self.video_ack.load(Ordering::Acquire) != frame.generation;
-        if needs_config {
+        let (period, encoder_name) = {
+            let state = lock(&self.state);
+            (state.video_rate.period, state.encoder_name)
+        };
+        let config = (frame.generation, frame.width, frame.height, frame.codec);
+        let configured_matches = *lock(&self.configured_video) == Some(config);
+        let acked = self.video_ack.load(Ordering::Acquire) == frame.generation;
+        let now = Instant::now();
+        let last_sent = *lock(&self.last_config_sent);
+        if should_send_video_config(configured_matches, acked, last_sent, now) {
             let control = lock(&self.control)
                 .as_ref()
                 .and_then(std::sync::Weak::upgrade)
                 .context("VR control channel unavailable for decoder configuration")?;
-            control.send_text(serde_json::json!({"type":"video-config","version":1,
-                "generation":frame.generation,"width":frame.width,"height":frame.height,"codec":frame.codec}).to_string()).await?;
+            control
+                .send_text(
+                    serde_json::json!({
+                        "type": "video-config",
+                        "version": 1,
+                        "protocol_version": PROTOCOL_VERSION,
+                        "generation": frame.generation,
+                        "width": frame.width,
+                        "height": frame.height,
+                        "codec": frame.codec,
+                        "encoder": encoder_name,
+                    })
+                    .to_string(),
+                )
+                .await?;
             *lock(&self.configured_video) = Some(config);
+            *lock(&self.last_config_sent) = Some(now);
         }
         ensure!(
             self.video_ack.load(Ordering::Acquire) == frame.generation,
@@ -861,7 +1096,8 @@ impl Session {
         if frame.keyframe {
             self.keyframe_requested.store(false, Ordering::Release);
         }
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(16);
+        let queue_limit = queue_limit_bytes(frame.keyframe);
+        let deadline = tokio::time::Instant::now() + send_deadline_for(period, frame.keyframe);
         for packet in packets {
             let live = {
                 let state = lock(&self.state);
@@ -876,8 +1112,12 @@ impl Session {
                 anyhow::bail!("stereo deadline/backpressure drop");
             }
             let queued_bytes = video.buffered_amount().await;
-            self.observe_video_queue(queued_bytes);
-            if queued_bytes > 256 * 1024 {
+            if !frame.keyframe && queued_bytes > MILD_QUEUE_BYTES && queued_bytes <= queue_limit {
+                self.note_mild_pressure();
+            } else {
+                self.observe_video_queue(queued_bytes);
+            }
+            if queued_bytes > queue_limit {
                 self.note_video_congestion();
                 self.keyframe_requested.store(true, Ordering::Release);
                 anyhow::bail!("stereo deadline/backpressure drop");
@@ -987,6 +1227,25 @@ impl Session {
                             match Requested::parse(parsed) {
                                 Ok(backend) => {
                                     let calibration = parsed.and_then(|r| r.calibration.clone());
+                                    if let Some(req) = parsed {
+                                        let mut state = lock(&this.state);
+                                        if req.protocol_version >= 2 || !req.codecs.is_empty() {
+                                            state.preferred_codecs = sanitize_codecs(&req.codecs);
+                                        }
+                                        if let Some(max_bps) = req.max_bitrate_bps {
+                                            let clamped = max_bps.clamp(
+                                                2_000_000,
+                                                super::bitrate::MAX_CONFIGURABLE_BPS,
+                                            );
+                                            state.client_max_bitrate_bps = Some(clamped);
+                                            state.max_bitrate_bps = clamped;
+                                        }
+                                        if req.device_model.is_some() {
+                                            state.device_model = sanitize_device_model(
+                                                req.device_model.as_deref(),
+                                            );
+                                        }
+                                    }
                                     let this = this.clone();
                                     // The SteamVR attach handshake is blocking;
                                     // never run it on the async control task.
@@ -1002,6 +1261,22 @@ impl Session {
                                 }
                                 Err(error) => Some(error.to_string()),
                             }
+                        }
+                        Some("recenter") => {
+                            let mut state = lock(&this.state);
+                            state.align = None;
+                            None
+                        }
+                        Some("set-bitrate") => {
+                            if let Some(max_bps) = request
+                                .as_ref()
+                                .ok()
+                                .and_then(|r| r.as_ref())
+                                .and_then(|r| r.max_bitrate_bps)
+                            {
+                                this.apply_bitrate_ceiling(max_bps);
+                            }
+                            None
                         }
                         Some("video-configured") => {
                             let generation = request
@@ -1057,7 +1332,44 @@ impl Session {
                     // `stage` is a demand of the OpenXR device bridge only
                     // (xrizer needs a floor); the mirror backend never asks.
                     let stage = state.broker.as_ref().map_or(true, |b| b.has_stage());
-                    serde_json::json!({"version":1,"id":id,"send_fps":observed,"tracking":started(&state),"tracking_version":state.tracking_version.max(1),"gaze_version":3,"target_bitrate_bps":this.video_bitrate.load(Ordering::Acquire),"stage":stage,"generation":state.generation,"backend":state.backend,"stereo":streaming,"video_frames":this.sent_video_frames.load(Ordering::Relaxed),"frames":state.frames,"fresh":state.last.is_some_and(|t|t.elapsed()<Duration::from_millis(250)),"error":last_error,"video_error":state.producer_error,"target_fps":state.video_rate.refresh_hz,"captured_frames":state.captured_frames,"encoded_frames":state.encoded_frames,"external":state.external,"scene_pid":state.attach.as_ref().map_or(0,|a|a.scene_pid()),"mirror":mirror,"decoder_ready":this.video_ack.load(Ordering::Acquire)==state.generation && state.generation>0,"head_valid":state.head_valid,"message":if streaming {"双眼编码帧正在发送；仍需头显确认解码与显示"} else {"等待真实合成器双眼编码帧；当前不能宣称 PCVR 可用"}})
+                    serde_json::json!({
+                        "version": 1,
+                        "protocol_version": PROTOCOL_VERSION,
+                        "id": id,
+                        "send_fps": observed,
+                        "tracking": started(&state),
+                        "tracking_version": state.tracking_version.max(1),
+                        "gaze_version": 3,
+                        "target_bitrate_bps": this.video_bitrate.load(Ordering::Acquire),
+                        "max_bitrate_bps": state.max_bitrate_bps,
+                        "codec": state.codec,
+                        "encoder": state.encoder_name,
+                        "encode_ms": state.encode_ms,
+                        "dropped_backpressure": state.dropped_backpressure,
+                        "dropped_stale": state.dropped_stale,
+                        "stage": stage,
+                        "generation": state.generation,
+                        "backend": state.backend,
+                        "stereo": streaming,
+                        "video_frames": this.sent_video_frames.load(Ordering::Relaxed),
+                        "frames": state.frames,
+                        "fresh": state.last.is_some_and(|t| t.elapsed() < Duration::from_millis(250)),
+                        "error": last_error,
+                        "video_error": state.producer_error,
+                        "target_fps": state.video_rate.refresh_hz,
+                        "captured_frames": state.captured_frames,
+                        "encoded_frames": state.encoded_frames,
+                        "external": state.external,
+                        "scene_pid": state.attach.as_ref().map_or(0, |a| a.scene_pid()),
+                        "mirror": mirror,
+                        "decoder_ready": this.video_ack.load(Ordering::Acquire) == state.generation && state.generation > 0,
+                        "head_valid": state.head_valid,
+                        "message": if streaming {
+                            "双眼编码帧正在发送；仍需头显确认解码与显示"
+                        } else {
+                            "等待真实合成器双眼编码帧；当前不能宣称 PCVR 可用"
+                        }
+                    })
                 };
                 let Some(ch) = weak.upgrade() else { break };
                 if ch.ready_state()
@@ -1162,5 +1474,46 @@ mod stereo_async_tests {
         assert_eq!(running(SteamVr, Some(true)), Running::Confirm);
         assert_eq!(running(SteamVr, Some(false)), Running::Replace);
         assert_eq!(running(SteamVr, None), Running::Refuse);
+    }
+    #[test]
+    fn protocol_v2_fields_and_ops_parse_strictly() {
+        let req: ControlRequest = serde_json::from_str(
+            r#"{"id":2,"op":"start","protocol_version":2,"codecs":[2,1],"max_bitrate_bps":60000000,"device_model":"PICO 4 Ultra"}"#,
+        )
+        .unwrap();
+        assert_eq!(req.protocol_version, 2);
+        assert_eq!(sanitize_codecs(&req.codecs), vec![2, 1]);
+        assert_eq!(req.max_bitrate_bps, Some(60_000_000));
+        assert_eq!(
+            sanitize_device_model(req.device_model.as_deref()),
+            Some("PICO 4 Ultra".into())
+        );
+        let recenter: ControlRequest =
+            serde_json::from_str(r#"{"id":0,"op":"recenter"}"#).unwrap();
+        assert_eq!(recenter.op, "recenter");
+        let bitrate: ControlRequest =
+            serde_json::from_str(r#"{"id":0,"op":"set-bitrate","max_bitrate_bps":80000000}"#)
+                .unwrap();
+        assert_eq!(bitrate.max_bitrate_bps, Some(80_000_000));
+        assert!(
+            serde_json::from_str::<ControlRequest>(r#"{"id":0,"op":"recenter","extra":true}"#)
+                .is_err()
+        );
+    }
+    #[test]
+    fn video_config_rate_limit_and_idr_headroom() {
+        let now = Instant::now();
+        assert!(should_send_video_config(false, false, None, now));
+        assert!(!should_send_video_config(true, true, Some(now), now));
+        assert!(!should_send_video_config(true, false, Some(now), now));
+        assert!(should_send_video_config(
+            true,
+            false,
+            Some(now - VIDEO_CONFIG_RETRY_INTERVAL),
+            now
+        ));
+        assert!(queue_limit_bytes(true) > queue_limit_bytes(false));
+        assert!(send_deadline_for(Duration::from_millis(11), true) >= Duration::from_millis(32));
+        assert!(send_deadline_for(Duration::from_millis(11), false) >= Duration::from_millis(16));
     }
 }

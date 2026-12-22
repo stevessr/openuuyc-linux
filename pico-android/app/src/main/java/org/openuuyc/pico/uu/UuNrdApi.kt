@@ -21,9 +21,10 @@ import javax.crypto.spec.SecretKeySpec
  */
 internal object UuContract {
     const val BASE = "https://api.nrd.nie.163.com"
-    const val VERSION = "4.46.0"
-    // NRD HTTP client version, independent of the tested peer/ConnectOptions version.
-    const val NRD_VERSION_CODE = "449000"
+    const val VERSION = "4.51.0"
+    // Aligned with desktop client protocol baseline (4.51.0 / V5.1.6).
+    const val NRD_VERSION_CODE = "451000"
+    const val STREAMER_VERSION = "V5.1.6"
     const val ANDROID_INIT = "/api/v1/device/android/init"
     private const val CHANNEL = "gwqd"
     private const val PACKAGE = "com.netease.uuremote"

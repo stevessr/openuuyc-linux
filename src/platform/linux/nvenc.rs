@@ -43,18 +43,49 @@ impl Encoder {
         format: Format,
         rate: Rate,
     ) -> Result<Self> {
+        Self::open(context, size, format, rate, false)
+    }
+
+    pub fn new_vr(
+        context: &Arc<Context>,
+        size: (u32, u32),
+        format: Format,
+        rate: Rate,
+    ) -> Result<Self> {
+        Self::open(context, size, format, rate, true)
+    }
+
+    fn open(
+        context: &Arc<Context>,
+        size: (u32, u32),
+        format: Format,
+        rate: Rate,
+        vr_low_latency: bool,
+    ) -> Result<Self> {
         ensure!(Self::accepts(format), "NVENC 的 CUDA 输入只支持 8 位格式");
         let stream = Stream::new(context)?;
         let _current = context.enter()?;
-        let mut session = Session::open(
-            NV_ENC_DEVICE_TYPE::NV_ENC_DEVICE_TYPE_CUDA,
-            context.raw(),
-            size.0,
-            size.1,
-            rate,
-            format,
-            Color::Sdr,
-        )?;
+        let mut session = if vr_low_latency {
+            Session::open_vr_low_latency(
+                NV_ENC_DEVICE_TYPE::NV_ENC_DEVICE_TYPE_CUDA,
+                context.raw(),
+                size.0,
+                size.1,
+                rate,
+                format,
+                Color::Sdr,
+            )?
+        } else {
+            Session::open(
+                NV_ENC_DEVICE_TYPE::NV_ENC_DEVICE_TYPE_CUDA,
+                context.raw(),
+                size.0,
+                size.1,
+                rate,
+                format,
+                Color::Sdr,
+            )?
+        };
         let io_streams_bound = session
             .set_io_cuda_streams(stream.raw(), stream.raw())
             .unwrap_or(false);

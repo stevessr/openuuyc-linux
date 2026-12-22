@@ -38,7 +38,7 @@ pub(crate) mod terminal;
 pub(crate) mod text_focus;
 pub(crate) mod transfer;
 pub(crate) mod unattended;
-mod vaapi_encoder;
+pub(crate) mod vaapi_encoder;
 mod video_layer;
 pub(crate) mod virtual_audio;
 pub(crate) mod virtual_display;

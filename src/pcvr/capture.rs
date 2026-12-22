@@ -33,6 +33,35 @@ pub(crate) fn fresh_at(predicted_time: i64, now: i64) -> bool {
         && predicted_time.saturating_sub(now) <= 100_000_000
         && now.saturating_sub(predicted_time) <= 250_000_000
 }
+/// Frame-period-scaled staleness gate (1.5 frames, clamped to 40..=250 ms)
+/// matching `pico-connect-linux`'s pre-encode age check.
+pub(crate) fn fresh_at_budget(predicted_time: i64, now: i64, frame_period_ns: i64) -> bool {
+    let max_age = frame_period_ns
+        .saturating_mul(3)
+        .checked_div(2)
+        .unwrap_or(250_000_000)
+        .clamp(40_000_000, 250_000_000);
+    predicted_time > 0
+        && now > 0
+        && predicted_time.saturating_sub(now) <= 100_000_000
+        && now.saturating_sub(predicted_time) <= max_age
+}
+pub(crate) fn fresh_for_budget(predicted_time: i64, frame_period_ns: i64) -> bool {
+    let mut now = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) } != 0 {
+        return false;
+    }
+    fresh_at_budget(
+        predicted_time,
+        now.tv_sec
+            .saturating_mul(1_000_000_000)
+            .saturating_add(now.tv_nsec),
+        frame_period_ns,
+    )
+}
 pub(crate) fn fresh(predicted_time: i64) -> bool {
     let mut now = libc::timespec {
         tv_sec: 0,
@@ -48,6 +77,126 @@ pub(crate) fn fresh(predicted_time: i64) -> bool {
             .saturating_add(now.tv_nsec),
     )
 }
+/// Reusable buffers for reading the compositor export without reallocating
+/// 32-64 MiB per frame on the producer hot path.
+#[derive(Default)]
+pub(crate) struct Reader {
+    eye_scratch: Vec<u8>,
+    bgra_pool: Vec<u8>,
+}
+impl Reader {
+    pub(crate) fn recycle(&mut self, bgra: Vec<u8>) {
+        if bgra.capacity() > 0 && bgra.capacity() <= EYE_BYTES * 2 {
+            self.bgra_pool = bgra;
+        }
+    }
+    pub(crate) fn read_latest(&mut self, file: &File, previous: u64) -> Result<Option<RawFrame>> {
+        let mut header = [0u8; HEADER];
+        file.read_exact_at(&mut header, 0)?;
+        let u32_at = |offset| u32::from_le_bytes(header[offset..offset + 4].try_into().unwrap());
+        let u64_at = |offset| u64::from_le_bytes(header[offset..offset + 8].try_into().unwrap());
+        let guard = u64_at(0);
+        if guard == 0 || guard & 1 != 0 {
+            return Ok(None);
+        }
+        let version = u32_at(12);
+        ensure!(
+            &header[8..12] == b"OUST" && matches!(version, 2 | 3),
+            "invalid compositor export version"
+        );
+        let origin = u32_at(44);
+        ensure!(origin <= 1, "invalid compositor coordinate space");
+        let head = if version == 3 {
+            let mut pose = [0f32; 7];
+            for (i, value) in pose.iter_mut().enumerate() {
+                *value = f32::from_le_bytes(header[136 + i * 4..140 + i * 4].try_into().unwrap());
+            }
+            ensure!(
+                pose.iter().all(|v| v.is_finite())
+                    && pose[..3].iter().all(|v| v.abs() <= 1000.)
+                    && (0.98..=1.02).contains(&pose[3..].iter().map(|v| v * v).sum::<f32>()),
+                "invalid compositor head pose"
+            );
+            Some(pose)
+        } else {
+            None
+        };
+        ensure!(
+            origin == 0 || head.is_some(),
+            "external compositor export lacks the rendering head pose"
+        );
+        // Producer frame IDs restart at one when an attached application restarts.
+        // The export inode's seqlock serial persists across producer ownership, so
+        // use completed publications as the transport sequence (same generation).
+        ensure!(u64_at(16) > 0, "invalid compositor source frame id");
+        let sequence = guard / 2;
+        if sequence <= previous {
+            return Ok(None);
+        }
+        let timestamp = u64_at(24);
+        let w = u32_at(32) as usize;
+        let h = u32_at(36) as usize;
+        ensure!(
+            valid_eye_geometry(w, h)
+                && u32_at(40) == 1
+                && timestamp > 0
+                && timestamp <= i64::MAX as u64,
+            "invalid compositor frame geometry/time"
+        );
+        let mut views = [0f32; 22];
+        for (i, v) in views.iter_mut().enumerate() {
+            *v = f32::from_le_bytes(header[48 + i * 4..52 + i * 4].try_into().unwrap());
+        }
+        for eye in views.chunks_exact(11) {
+            ensure!(eye.iter().all(|v| v.is_finite()), "invalid compositor view");
+            let norm: f32 = eye[3..7].iter().map(|v| v * v).sum();
+            ensure!(
+                (0.98..=1.02).contains(&norm)
+                    && eye[..3].iter().all(|v| v.abs() <= 1000.)
+                    && eye[7..].iter().all(|v| v.abs() < 1.56)
+                    && eye[8] - eye[7] > 0.05
+                    && eye[9] - eye[10] > 0.05,
+                "invalid compositor pose/FOV"
+            );
+        }
+        let eye_bytes = w * h * 4;
+        let sbs_bytes = w * h * 8;
+        let mut bgra = std::mem::take(&mut self.bgra_pool);
+        if bgra.len() != sbs_bytes {
+            bgra.resize(sbs_bytes, 0);
+        }
+        if self.eye_scratch.len() != eye_bytes {
+            self.eye_scratch.resize(eye_bytes, 0);
+        }
+        // Exported eye pixels are tightly packed. One read per eye avoids a
+        // syscall for every scanline at headset frame rates; reuse both buffers.
+        for eye in 0..2 {
+            file.read_exact_at(&mut self.eye_scratch, (HEADER + eye * EYE_BYTES) as u64)?;
+            for (y, row) in self.eye_scratch.chunks_exact(w * 4).enumerate() {
+                let output = &mut bgra[y * w * 8 + eye * w * 4..y * w * 8 + (eye + 1) * w * 4];
+                for (src, dst) in row.chunks_exact(4).zip(output.chunks_exact_mut(4)) {
+                    dst.copy_from_slice(&[src[2], src[1], src[0], 255]);
+                }
+            }
+        }
+        let mut after = [0; 8];
+        file.read_exact_at(&mut after, 0)?;
+        if u64::from_le_bytes(after) != guard {
+            self.recycle(bgra);
+            return Ok(None);
+        }
+        Ok(Some(RawFrame {
+            sequence,
+            predicted_time: timestamp as i64,
+            width: (w * 2) as u16,
+            height: h as u16,
+            views,
+            bgra,
+            origin,
+            head,
+        }))
+    }
+}
 /// An export whose seqlock guard is still zero has never been published:
 /// distinguishing "no new frame yet" from "no producer ever wrote here".
 /// Read errors answer `false`, so a claim is never made from a failed read.
@@ -56,102 +205,7 @@ pub(crate) fn never_published(file: &File) -> bool {
     file.read_exact_at(&mut guard, 0).is_ok() && u64::from_le_bytes(guard) == 0
 }
 pub(crate) fn read_latest(file: &File, previous: u64) -> Result<Option<RawFrame>> {
-    let mut header = [0u8; HEADER];
-    file.read_exact_at(&mut header, 0)?;
-    let u32_at = |offset| u32::from_le_bytes(header[offset..offset + 4].try_into().unwrap());
-    let u64_at = |offset| u64::from_le_bytes(header[offset..offset + 8].try_into().unwrap());
-    let guard = u64_at(0);
-    if guard == 0 || guard & 1 != 0 {
-        return Ok(None);
-    }
-    let version = u32_at(12);
-    ensure!(
-        &header[8..12] == b"OUST" && matches!(version, 2 | 3),
-        "invalid compositor export version"
-    );
-    let origin = u32_at(44);
-    ensure!(origin <= 1, "invalid compositor coordinate space");
-    let head = if version == 3 {
-        let mut pose = [0f32; 7];
-        for (i, value) in pose.iter_mut().enumerate() {
-            *value = f32::from_le_bytes(header[136 + i * 4..140 + i * 4].try_into().unwrap());
-        }
-        ensure!(
-            pose.iter().all(|v| v.is_finite())
-                && pose[..3].iter().all(|v| v.abs() <= 1000.)
-                && (0.98..=1.02).contains(&pose[3..].iter().map(|v| v * v).sum::<f32>()),
-            "invalid compositor head pose"
-        );
-        Some(pose)
-    } else {
-        None
-    };
-    ensure!(
-        origin == 0 || head.is_some(),
-        "external compositor export lacks the rendering head pose"
-    );
-    // Producer frame IDs restart at one when an attached application restarts.
-    // The export inode's seqlock serial persists across producer ownership, so
-    // use completed publications as the transport sequence (same generation).
-    ensure!(u64_at(16) > 0, "invalid compositor source frame id");
-    let sequence = guard / 2;
-    if sequence <= previous {
-        return Ok(None);
-    }
-    let timestamp = u64_at(24);
-    let w = u32_at(32) as usize;
-    let h = u32_at(36) as usize;
-    ensure!(
-        valid_eye_geometry(w, h)
-            && u32_at(40) == 1
-            && timestamp > 0
-            && timestamp <= i64::MAX as u64,
-        "invalid compositor frame geometry/time"
-    );
-    let mut views = [0f32; 22];
-    for (i, v) in views.iter_mut().enumerate() {
-        *v = f32::from_le_bytes(header[48 + i * 4..52 + i * 4].try_into().unwrap());
-    }
-    for eye in views.chunks_exact(11) {
-        ensure!(eye.iter().all(|v| v.is_finite()), "invalid compositor view");
-        let norm: f32 = eye[3..7].iter().map(|v| v * v).sum();
-        ensure!(
-            (0.98..=1.02).contains(&norm)
-                && eye[..3].iter().all(|v| v.abs() <= 1000.)
-                && eye[7..].iter().all(|v| v.abs() < 1.56)
-                && eye[8] - eye[7] > 0.05
-                && eye[9] - eye[10] > 0.05,
-            "invalid compositor pose/FOV"
-        );
-    }
-    let mut bgra = vec![0; w * h * 8];
-    // Exported eye pixels are tightly packed. One read per eye avoids a
-    // syscall for every scanline at headset frame rates; reuse the eye buffer.
-    let mut pixels = vec![0; w * h * 4];
-    for eye in 0..2 {
-        file.read_exact_at(&mut pixels, (HEADER + eye * EYE_BYTES) as u64)?;
-        for (y, row) in pixels.chunks_exact(w * 4).enumerate() {
-            let output = &mut bgra[y * w * 8 + eye * w * 4..y * w * 8 + (eye + 1) * w * 4];
-            for (src, dst) in row.chunks_exact(4).zip(output.chunks_exact_mut(4)) {
-                dst.copy_from_slice(&[src[2], src[1], src[0], 255]);
-            }
-        }
-    }
-    let mut after = [0; 8];
-    file.read_exact_at(&mut after, 0)?;
-    if u64::from_le_bytes(after) != guard {
-        return Ok(None);
-    }
-    Ok(Some(RawFrame {
-        sequence,
-        predicted_time: timestamp as i64,
-        width: (w * 2) as u16,
-        height: h as u16,
-        views,
-        bgra,
-        origin,
-        head,
-    }))
+    Reader::default().read_latest(file, previous)
 }
 
 /// The headset can only project views it can place in its own LOCAL space.
@@ -182,6 +236,24 @@ mod tests {
         assert!(!fresh_at(now + 100_000_001, now));
         assert!(!fresh_at(0, now));
         assert!(!fresh_at(i64::MAX, now));
+        // 90 Hz (~11.1 ms) gets clamped to the 40 ms minimum budget.
+        let period_90 = 11_111_111;
+        assert!(fresh_at_budget(now - 40_000_000, now, period_90));
+        assert!(!fresh_at_budget(now - 40_000_001, now, period_90));
+        // 30 Hz (~33.3 ms) gets a 1.5x (~50 ms) age budget.
+        assert!(fresh_at_budget(now - 50_000_000, now, 33_333_334));
+        assert!(!fresh_at_budget(now - 50_000_002, now, 33_333_334));
+    }
+    #[test]
+    fn reader_reuses_recycled_sbs_buffer() {
+        let file = fixture();
+        let mut reader = Reader::default();
+        let first = reader.read_latest(&file, 0).unwrap().unwrap();
+        let ptr = first.bgra.as_ptr();
+        reader.recycle(first.bgra);
+        file.write_all_at(&4u64.to_le_bytes(), 0).unwrap();
+        let second = reader.read_latest(&file, 1).unwrap().unwrap();
+        assert_eq!(second.bgra.as_ptr(), ptr);
     }
     #[test]
     fn accepts_native_eye_sizes_up_to_the_sbs_decoder_limit() {

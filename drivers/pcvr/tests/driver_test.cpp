@@ -54,10 +54,23 @@ int main() {
     transmit();assert(context.host.added==3 && context.host.updated==3);
     assert(context.host.poses[0].poseIsValid && context.host.poses[0].deviceIsConnected);
     assert(context.host.poses[0].vecPosition[1]>1.59 && context.host.poses[0].vecVelocity[0]==.25);
+    // Repeated RunFrame() with no new packet must not re-submit duplicate poses.
+    provider.RunFrame();provider.RunFrame();
+    assert(context.host.updated==3);
+    // Valid v2 tracking frame (400 bytes) updates poses normally.
+    OuvrFrameV2 frame_v2{};
+    frame_v2.base=frame;frame_v2.base.version=2;frame_v2.base.sequence=2;
+    assert(ouvr_valid(frame_v2));
+    assert(sendto(sender,&frame_v2,sizeof(frame_v2),0,reinterpret_cast<sockaddr*>(&addr),sizeof(addr))==sizeof(frame_v2));
+    provider.RunFrame();
+    assert(context.host.updated==6);
     frame.devices[0].orientation[3]=std::numeric_limits<float>::quiet_NaN();assert(!ouvr_valid(frame));
-    transmit();assert(context.host.poses[0].poseIsValid); // invalid packet did not replace last pose
+    transmit();assert(context.host.poses[0].poseIsValid && context.host.updated==6); // invalid packet did not replace last pose
     std::this_thread::sleep_for(std::chrono::milliseconds(275));provider.RunFrame();
     assert(!context.host.poses[0].poseIsValid && !context.host.poses[0].deviceIsConnected);
+    assert(context.host.updated==9);
+    provider.RunFrame();
+    assert(context.host.updated==9);
     close(sender);provider.Cleanup();assert(access(socket_path.c_str(),F_OK)!=0);
     assert(provider.Init(&context)==vr::VRInitError_None);provider.Cleanup();
     // A crashed previous provider leaves a socket; the new lock owner can reclaim it.

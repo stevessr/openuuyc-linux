@@ -7,12 +7,30 @@ use std::{
     },
     path::{Path, PathBuf},
 };
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Pulse {
     pub hand: u32,
     pub amplitude: f32,
     pub frequency: f32,
     pub duration_ms: u32,
+}
+
+/// Apply PICO actuator minimums (matching `pico-connect-linux`): SteamVR UI
+/// ticks of a few ms are imperceptible on PICO motors, so nonzero pulses are
+/// clamped to at least 40 ms and nonzero frequency to at least 5 Hz. Explicit
+/// stop requests (amplitude == 0 or duration == 0) remain untouched.
+pub(crate) fn clamp_for_pico(mut pulse: Pulse) -> Pulse {
+    if pulse.amplitude <= 0.0 || pulse.duration_ms == 0 {
+        pulse.amplitude = 0.0;
+        pulse.duration_ms = 0;
+        return pulse;
+    }
+    pulse.amplitude = pulse.amplitude.clamp(0.0, 1.0);
+    pulse.duration_ms = pulse.duration_ms.clamp(40, 1000);
+    if pulse.frequency > 0.0 {
+        pulse.frequency = pulse.frequency.clamp(5.0, 1000.0);
+    }
+    pulse
 }
 fn decode(bytes: &[u8], generation: u64, now: u64) -> Result<Pulse> {
     ensure!(
@@ -182,5 +200,35 @@ mod tests {
         assert!(root.join("haptics.sock").exists());
         assert!(Endpoint::bind(&root).is_err());
         std::fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn clamp_for_pico_raises_tiny_pulses_and_preserves_stops() {
+        let short = clamp_for_pico(Pulse {
+            hand: 0,
+            amplitude: 0.6,
+            frequency: 2.0,
+            duration_ms: 5,
+        });
+        assert_eq!(short.duration_ms, 40);
+        assert_eq!(short.frequency, 5.0);
+        assert_eq!(short.amplitude, 0.6);
+
+        let stop = clamp_for_pico(Pulse {
+            hand: 1,
+            amplitude: 0.0,
+            frequency: 120.0,
+            duration_ms: 50,
+        });
+        assert_eq!(stop.amplitude, 0.0);
+        assert_eq!(stop.duration_ms, 0);
+
+        let zero_dur = clamp_for_pico(Pulse {
+            hand: 1,
+            amplitude: 0.8,
+            frequency: 100.0,
+            duration_ms: 0,
+        });
+        assert_eq!(zero_dur.amplitude, 0.0);
+        assert_eq!(zero_dur.duration_ms, 0);
     }
 }

@@ -59,18 +59,21 @@ void oust_capture_eye(uint32_t eye,uint64_t id,uint64_t ts,uint32_t w,uint32_t h
     if(fstat(fd,&st) || !S_ISREG(st.st_mode) || st.st_uid!=getuid() ||
        (st.st_mode&077)!=0 || st.st_size!=OUST_MAP_BYTES) {close(fd);return;}
     /* One compositor process owns a producer inode for its lifetime. A new
-     * host session creates a new inode, so a stale game cannot retain its lock. */
+     * host session creates a new inode, so a stale game cannot retain its lock.
+     * Keep the mapping cached for the inode lifetime to avoid per-eye 134 MiB
+     * mmap/munmap TLB shootdowns on every frame. */
     static int producer_fd=-1;
+    static unsigned char *producer_map=NULL;
     static dev_t producer_dev;
     static ino_t producer_ino;
     if(producer_fd<0 || producer_dev!=st.st_dev || producer_ino!=st.st_ino) {
+        if(producer_map) {munmap(producer_map,OUST_MAP_BYTES);producer_map=NULL;}
         if(producer_fd>=0) close(producer_fd);
         producer_fd=-1;pending_left=0;
         if(flock(fd,LOCK_EX|LOCK_NB)) {close(fd);return;}
-        producer_fd=fd;producer_dev=st.st_dev;producer_ino=st.st_ino;
+        unsigned char *mapped=mmap(NULL,OUST_MAP_BYTES,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);
+        if(mapped==MAP_FAILED) {close(fd);return;}
+        producer_fd=fd;producer_map=mapped;producer_dev=st.st_dev;producer_ino=st.st_ino;
     } else {close(fd);}
-    unsigned char *map=mmap(NULL,OUST_MAP_BYTES,PROT_READ|PROT_WRITE,MAP_SHARED,producer_fd,0);
-    if(map==MAP_FAILED) return;
-    oust_copy_eye(map,OUST_MAP_BYTES,eye,id,ts,w,h,stride,rgba);
-    munmap(map,OUST_MAP_BYTES);
+    oust_copy_eye(producer_map,OUST_MAP_BYTES,eye,id,ts,w,h,stride,rgba);
 }

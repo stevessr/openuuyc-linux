@@ -15,7 +15,7 @@ internal object UuRoomRelease {
         try {
             val request=Request.Builder().url(UuSignalEndpoints(room.endpoints).current)
                 .header("X-NRD-AUTH",room.token).header("X-NRD-CONTROLLING","0")
-                .header("streamer_version","V4.7.3").build()
+                .header("streamer_version",UuContract.STREAMER_VERSION).build()
             val socket=client.newWebSocket(request,object: WebSocketListener(){
                 override fun onOpen(ws: WebSocket,response: Response){ws.send("40")}
                 override fun onMessage(ws: WebSocket,text: String){

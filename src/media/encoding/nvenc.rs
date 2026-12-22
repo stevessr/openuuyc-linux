@@ -198,6 +198,14 @@ impl Api {
         lock_bitstream_version_for(self.level, self.version)
     }
     fn preset_for(&self, codec: Codec, quality: i32) -> (nv::GUID, nv::NV_ENC_TUNING_INFO) {
+        self.preset_for_mode(codec, quality, false)
+    }
+    fn preset_for_mode(
+        &self,
+        codec: Codec,
+        quality: i32,
+        vr_low_latency: bool,
+    ) -> (nv::GUID, nv::NV_ENC_TUNING_INFO) {
         if self.level < 0xa0 {
             (
                 nv::GUID {
@@ -207,6 +215,13 @@ impl Api {
                     Data4: [0xbe, 0xc2, 0xbf, 0x78, 0xa7, 0x4f, 0xd1, 0x05],
                 },
                 nv::NV_ENC_TUNING_INFO(0),
+            )
+        } else if vr_low_latency {
+            // Dual-eye VR requires ~3-4ms per stereo pair on 90 Hz headsets; P1 + ULL
+            // avoids the ~9.7ms P4/AQ stall measured in pico-connect-linux.
+            (
+                nv::NV_ENC_PRESET_P1_GUID,
+                nv::NV_ENC_TUNING_INFO::NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY,
             )
         } else if codec == Codec::Av1 {
             // AV1 benefits from P3 while keeping ultra-low-latency tuning.
@@ -271,6 +286,7 @@ pub(crate) struct Session {
     maximum: (u32, u32),
     format: Format,
     color: Color,
+    vr_low_latency: bool,
 }
 
 // The session is owned and driven by one capture thread at a time.
@@ -286,6 +302,38 @@ impl Session {
         rate: Rate,
         format: Format,
         color: Color,
+    ) -> Result<Self> {
+        Self::open_inner(device_type, device, width, height, rate, format, color, false)
+    }
+
+    /// Open a low-latency VR stereo session tuned like `pico-connect-linux`
+    /// (P1 + ULL, CBR, 4s GOP, zero B-frames, 2-frame VBV, repeat SPS/PPS).
+    #[cfg_attr(
+        not(target_os = "linux"),
+        allow(dead_code, reason = "Used by the Linux built-in PCVR encoder.")
+    )]
+    pub fn open_vr_low_latency(
+        device_type: nv::NV_ENC_DEVICE_TYPE,
+        device: *mut c_void,
+        width: u32,
+        height: u32,
+        rate: Rate,
+        format: Format,
+        color: Color,
+    ) -> Result<Self> {
+        Self::open_inner(device_type, device, width, height, rate, format, color, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_inner(
+        device_type: nv::NV_ENC_DEVICE_TYPE,
+        device: *mut c_void,
+        width: u32,
+        height: u32,
+        rate: Rate,
+        format: Format,
+        color: Color,
+        vr_low_latency: bool,
     ) -> Result<Self> {
         let Rate {
             target: bitrate,
@@ -307,7 +355,7 @@ impl Session {
         );
         // Query the actual codec-specific preset; changing only its GUID on
         // reconfigure would leave the old preset configuration in place.
-        let (preset_guid, tuning) = api.preset_for(format.codec, rate.quality);
+        let (preset_guid, tuning) = api.preset_for_mode(format.codec, rate.quality, vr_low_latency);
         let mut encoder = Self {
             diagnostics: timing::Diagnostics::default(),
             rate_control: super::rate::Controller::new(rate),
@@ -325,6 +373,7 @@ impl Session {
             maximum: (0, 0),
             format,
             color,
+            vr_low_latency,
         };
         unsafe {
             let mut open = nv::NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS::default();
@@ -386,6 +435,7 @@ impl Session {
                 tuning,
                 rate,
                 (width, height),
+                vr_low_latency,
             )?;
             let mut init = nv::NV_ENC_INITIALIZE_PARAMS::default();
             init.version = encoder.api.init_version();
@@ -585,7 +635,9 @@ impl Session {
         let fps = update.rate.fps;
         let quality = update.rate.quality;
         let changed_quality = update.quality_changed || self.quality != quality;
-        let (preset_guid, tuning) = self.api.preset_for(self.format.codec, quality);
+        let (preset_guid, tuning) =
+            self.api
+                .preset_for_mode(self.format.codec, quality, self.vr_low_latency);
         let preset_changed = preset_guid != self.init.presetGUID || tuning != self.init.tuningInfo;
         let size = (self.init.encodeWidth, self.init.encodeHeight);
         let mut config = if preset_changed {
@@ -599,11 +651,18 @@ impl Session {
                     tuning,
                     update.rate,
                     size,
+                    self.vr_low_latency,
                 )?
             }
         } else {
             let mut config = self.config;
-            set_rate(&mut config, self.format.codec, update.rate, size);
+            set_rate(
+                &mut config,
+                self.format.codec,
+                update.rate,
+                size,
+                self.vr_low_latency,
+            );
             config
         };
         let mut params = nv::NV_ENC_RECONFIGURE_PARAMS::default();
@@ -799,6 +858,7 @@ unsafe fn build_codec_config(
     tuning: nv::NV_ENC_TUNING_INFO,
     rate: Rate,
     size: (u32, u32),
+    vr_low_latency: bool,
 ) -> Result<nv::NV_ENC_CONFIG> {
     let f = &api.functions;
     let mut preset = nv::NV_ENC_PRESET_CONFIG::default();
@@ -842,26 +902,39 @@ unsafe fn build_codec_config(
             nv::NV_ENC_HEVC_PROFILE_MAIN_GUID
         };
     }
-    config.gopLength = u32::MAX;
+    let gop_period = if vr_low_latency {
+        rate.fps.max(1).saturating_mul(4)
+    } else {
+        u32::MAX
+    };
+    config.gopLength = gop_period;
     config.frameIntervalP = 1;
     config.frameFieldMode =
         nv::NV_ENC_PARAMS_FRAME_FIELD_MODE::NV_ENC_PARAMS_FRAME_FIELD_MODE_FRAME;
     config.mvPrecision = nv::NV_ENC_MV_PRECISION::NV_ENC_MV_PRECISION_QUARTER_PEL;
-    config.rcParams.rateControlMode = nv::NV_ENC_PARAMS_RC_MODE::NV_ENC_PARAMS_RC_VBR;
-    config.rcParams.set_enableAQ(1);
+    config.rcParams.rateControlMode = if vr_low_latency {
+        nv::NV_ENC_PARAMS_RC_MODE::NV_ENC_PARAMS_RC_CBR
+    } else {
+        nv::NV_ENC_PARAMS_RC_MODE::NV_ENC_PARAMS_RC_VBR
+    };
+    config.rcParams.set_enableAQ(u32::from(!vr_low_latency));
     config.rcParams.set_enableTemporalAQ(0);
     config.rcParams.set_enableLookahead(0);
     config.rcParams.set_disableIadapt(1);
     config.rcParams.set_zeroReorderDelay(1);
     config.rcParams.lookaheadDepth = 0;
     config.rcParams.multiPass = nv::NV_ENC_MULTI_PASS::NV_ENC_MULTI_PASS_DISABLED;
-    config.rcParams.lowDelayKeyFrameScale = u8::from(api.level >= 0xa0);
-    set_rate(&mut config, format.codec, rate, size);
+    config.rcParams.lowDelayKeyFrameScale = if vr_low_latency {
+        2
+    } else {
+        u8::from(api.level >= 0xa0)
+    };
+    set_rate(&mut config, format.codec, rate, size, vr_low_latency);
     let color = color_mode.space(None);
     if format.codec == Codec::Av1 {
         config.profileGUID = nv::NV_ENC_AV1_PROFILE_MAIN_GUID;
         let av1 = unsafe { &mut config.encodeCodecConfig.av1Config };
-        av1.idrPeriod = u32::MAX;
+        av1.idrPeriod = gop_period;
         av1.maxNumRefFramesInDPB = 1;
         av1.numFwdRefs = nv::NV_ENC_NUM_REF_FRAMES::NV_ENC_NUM_REF_FRAMES_1;
         av1.numBwdRefs = nv::NV_ENC_NUM_REF_FRAMES::NV_ENC_NUM_REF_FRAMES_1;
@@ -884,13 +957,14 @@ unsafe fn build_codec_config(
         let vui = if format.codec == Codec::H264 {
             let h264 = unsafe { &mut config.encodeCodecConfig.h264Config };
             h264.level = 0;
-            h264.idrPeriod = u32::MAX;
+            h264.idrPeriod = gop_period;
             h264.maxNumRefFrames = 1;
             h264.chromaFormatIDC = u32::from(format.chroma);
             h264.sliceMode = 3;
             h264.sliceModeData = 1;
             // Official 4.51 bit clear mask (`0xFFF5FC8F`): disable all redundant SEI/AUD/Filler.
-            h264.set_repeatSPSPPS(0);
+            // VR streaming enables repeatSPSPPS so packet-loss recovery never drops headers.
+            h264.set_repeatSPSPPS(u32::from(vr_low_latency));
             h264.set_outputBufferingPeriodSEI(0);
             h264.set_outputPictureTimingSEI(0);
             h264.set_outputAUD(0);
@@ -905,7 +979,7 @@ unsafe fn build_codec_config(
         } else {
             let hevc = unsafe { &mut config.encodeCodecConfig.hevcConfig };
             hevc.level = 0;
-            hevc.idrPeriod = u32::MAX;
+            hevc.idrPeriod = gop_period;
             hevc.maxNumRefFramesInDPB = 1;
             hevc.set_chromaFormatIDC(u32::from(format.chroma));
             // Official 4.51 (`nvenc_451_init.c:1442-1455`): API >= 12.2 replaces
@@ -922,7 +996,7 @@ unsafe fn build_codec_config(
             hevc.sliceMode = 3;
             hevc.sliceModeData = 1;
             // Official 4.51 bit clear mask (`0xFFFEBFE3`): disable all redundant SEI/AUD/Filler.
-            hevc.set_repeatSPSPPS(0);
+            hevc.set_repeatSPSPPS(u32::from(vr_low_latency));
             hevc.set_outputBufferingPeriodSEI(0);
             hevc.set_outputPictureTimingSEI(0);
             hevc.set_outputAUD(0);
@@ -939,17 +1013,26 @@ unsafe fn build_codec_config(
     }
     Ok(config)
 }
-fn set_rate(config: &mut nv::NV_ENC_CONFIG, codec: Codec, rate: Rate, size: (u32, u32)) {
+fn set_rate(
+    config: &mut nv::NV_ENC_CONFIG,
+    codec: Codec,
+    rate: Rate,
+    size: (u32, u32),
+    vr_low_latency: bool,
+) {
     config.rcParams.averageBitRate = rate.target;
     config.rcParams.maxBitRate = rate.peak.max(rate.target);
     let buffer_fps = rate.buffer_fps();
-    let vbv = if codec == Codec::Av1 {
+    let vbv = if vr_low_latency {
+        (u64::from(rate.target) * 2 / u64::from(buffer_fps.max(1)))
+            .clamp(1, u64::from(u32::MAX)) as u32
+    } else if codec == Codec::Av1 {
         (u64::from(rate.target) / u64::from(buffer_fps)).clamp(1, u64::from(u32::MAX)) as u32
     } else {
         Rate::vbv_bits(rate.target, buffer_fps)
     };
     config.rcParams.vbvBufferSize = vbv.max(1);
-    config.rcParams.vbvInitialDelay = 0;
+    config.rcParams.vbvInitialDelay = if vr_low_latency { vbv.max(1) } else { 0 };
     if codec == Codec::Av1 {
         let qp = av1_minimum_qp(rate.quality_target.bitrate, size, rate.quality_target.fps);
         config.rcParams.set_enableMinQP(u32::from(qp != 0));

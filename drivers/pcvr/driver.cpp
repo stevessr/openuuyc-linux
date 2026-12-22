@@ -40,8 +40,18 @@ public:
             pose.vecVelocity[i]=(d.flags&4)?d.linear[i]:0;
             pose.vecAngularVelocity[i]=(d.flags&8)?d.angular[i]:0;
         }
-        pose.qRotation={d.orientation[3],d.orientation[0],d.orientation[1],d.orientation[2]};
-        if(!(d.flags&1)) pose.qRotation={1,0,0,0};
+        if(d.flags&1) {
+            float norm=std::sqrt(d.orientation[0]*d.orientation[0]+d.orientation[1]*d.orientation[1]+
+                                 d.orientation[2]*d.orientation[2]+d.orientation[3]*d.orientation[3]);
+            if(std::isfinite(norm) && norm>.5f) {
+                pose.qRotation={d.orientation[3]/norm,d.orientation[0]/norm,
+                                d.orientation[1]/norm,d.orientation[2]/norm};
+            } else {
+                pose.qRotation={1,0,0,0};
+            }
+        } else {
+            pose.qRotation={1,0,0,0};
+        }
         // Do not compare remote XrTime to the Linux clock or invent prediction offsets.
         pose.poseTimeOffset=0;
         if(index!=vr::k_unTrackedDeviceIndexInvalid)
@@ -52,6 +62,7 @@ class Provider final:public vr::IServerTrackedDeviceProvider {
     int fd=-1,lock_fd=-1;std::string socket_path;
     std::array<Tracker,3> trackers{{Tracker("openuuyc-head-preview"),Tracker("openuuyc-left-preview"),Tracker("openuuyc-right-preview")}};
     OuvrFrame latest{};Clock::time_point received{};bool added=false;
+    uint64_t last_submitted_seq=0;bool last_submitted_fresh=false;
 public:
     vr::EVRInitError Init(vr::IVRDriverContext* context) override {
         VR_INIT_SERVER_DRIVER_CONTEXT(context);
@@ -88,17 +99,21 @@ public:
         if(fd>=0) {close(fd);fd=-1;unlink(socket_path.c_str());}
         if(lock_fd>=0) {close(lock_fd);lock_fd=-1;}
         for(auto& t:trackers) t.Deactivate();
-        added=false;latest={};received={};
+        added=false;latest={};received={};last_submitted_seq=0;last_submitted_fresh=false;
         VR_CLEANUP_SERVER_DRIVER_CONTEXT();
     }
     const char* const* GetInterfaceVersions() override {return vr::k_InterfaceVersions;}
     void RunFrame() override {
         if(fd<0) return;
-        OuvrFrame frame{};
+        OuvrFrameV2 incoming{};
         for(int i=0;i<128;++i) {
-            const auto n=recv(fd,&frame,sizeof(frame),MSG_TRUNC);
+            const auto n=recv(fd,&incoming,sizeof(incoming),MSG_TRUNC);
             if(n<0) break;
-            if(n==sizeof(frame) && ouvr_valid(frame)) {latest=frame;received=Clock::now();}
+            if(n==static_cast<ssize_t>(sizeof(OuvrFrame)) && incoming.base.version==1 && ouvr_valid(incoming.base)) {
+                latest=incoming.base;received=Clock::now();
+            } else if(n==static_cast<ssize_t>(sizeof(OuvrFrameV2)) && ouvr_valid(incoming)) {
+                latest=incoming.base;received=Clock::now();
+            }
         }
         const bool fresh=received!=Clock::time_point{} && Clock::now()-received<std::chrono::milliseconds(250);
         if(fresh && !added) {
@@ -106,8 +121,16 @@ public:
             // never a fake HMD that steals the user's active SteamVR headset.
             for(auto& t:trackers) vr::VRServerDriverHost()->TrackedDeviceAdded(t.serial,vr::TrackedDeviceClass_GenericTracker,&t);
             added=true;
+            last_submitted_seq=0;
+            last_submitted_fresh=false;
         }
-        if(added) for(int i=0;i<3;++i) trackers[i].update(latest.devices[i],fresh);
+        // Suppress duplicate pose updates between network packets so SteamVR
+        // does not extrapolate an old pose as "now" (stop-go micro-jitter).
+        if(added && ((fresh && latest.sequence!=last_submitted_seq) || (fresh!=last_submitted_fresh))) {
+            for(int i=0;i<3;++i) trackers[i].update(latest.devices[i],fresh);
+            last_submitted_seq=fresh?latest.sequence:0;
+            last_submitted_fresh=fresh;
+        }
     }
     bool ShouldBlockStandbyMode() override {return false;}
     void EnterStandby() override {}

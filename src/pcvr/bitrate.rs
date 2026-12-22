@@ -4,29 +4,56 @@
 use std::time::{Duration, Instant};
 
 pub(crate) const INITIAL_BPS: u32 = 20_000_000;
+pub(crate) const DEFAULT_HW_INITIAL_BPS: u32 = 35_000_000;
+pub(crate) const DEFAULT_HW_CEILING_BPS: u32 = 60_000_000;
+pub(crate) const MAX_CONFIGURABLE_BPS: u32 = 120_000_000;
 const MINIMUM_BPS: u32 = 2_000_000;
-const MAXIMUM_BPS: u32 = INITIAL_BPS;
 const HIGH_WATER_BYTES: usize = 128 * 1024;
 const LOW_WATER_BYTES: usize = 32 * 1024;
 const DECREASE_COOLDOWN: Duration = Duration::from_millis(100);
+const MILD_DECREASE_COOLDOWN: Duration = Duration::from_millis(150);
 const RECOVERY_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Debug)]
 pub(crate) struct Controller {
     target_bps: u32,
+    ceiling_bps: u32,
     last_decrease: Option<Instant>,
     healthy_since: Option<Instant>,
 }
 impl Default for Controller {
     fn default() -> Self {
+        Self::with_bounds(INITIAL_BPS, INITIAL_BPS)
+    }
+}
+impl Controller {
+    pub(crate) fn with_bounds(initial_bps: u32, ceiling_bps: u32) -> Self {
+        let ceiling_bps = ceiling_bps.clamp(MINIMUM_BPS, MAX_CONFIGURABLE_BPS);
         Self {
-            target_bps: INITIAL_BPS,
+            target_bps: initial_bps.clamp(MINIMUM_BPS, ceiling_bps),
+            ceiling_bps,
             last_decrease: None,
             healthy_since: None,
         }
     }
-}
-impl Controller {
+
+    pub(crate) fn target(&self) -> u32 {
+        self.target_bps
+    }
+
+    pub(crate) fn ceiling(&self) -> u32 {
+        self.ceiling_bps
+    }
+
+    pub(crate) fn set_ceiling(&mut self, ceiling_bps: u32) -> u32 {
+        let ceiling = ceiling_bps.clamp(MINIMUM_BPS, MAX_CONFIGURABLE_BPS);
+        self.ceiling_bps = ceiling;
+        if self.target_bps > ceiling {
+            self.target_bps = ceiling;
+        }
+        self.target_bps
+    }
+
     /// Apply one latest-only channel queue sample and return the encoder rate.
     pub(crate) fn observe(&mut self, queued_bytes: usize, now: Instant) -> u32 {
         if queued_bytes > HIGH_WATER_BYTES {
@@ -42,11 +69,27 @@ impl Controller {
             let healthy = *self.healthy_since.get_or_insert(now);
             if now.saturating_duration_since(healthy) >= RECOVERY_INTERVAL {
                 let increment = (self.target_bps / 10).max(250_000);
-                self.target_bps = self.target_bps.saturating_add(increment).min(MAXIMUM_BPS);
+                self.target_bps = self
+                    .target_bps
+                    .saturating_add(increment)
+                    .min(self.ceiling_bps);
                 self.healthy_since = Some(now);
             }
         } else {
             self.healthy_since = None;
+        }
+        self.target_bps
+    }
+
+    /// Mild queue buildup backoff (90%, 150 ms cooldown) before hitting hard drops.
+    pub(crate) fn mild_pressure(&mut self, now: Instant) -> u32 {
+        self.healthy_since = None;
+        if self
+            .last_decrease
+            .is_none_or(|last| now.saturating_duration_since(last) >= MILD_DECREASE_COOLDOWN)
+        {
+            self.target_bps = (self.target_bps * 9 / 10).max(MINIMUM_BPS);
+            self.last_decrease = Some(now);
         }
         self.target_bps
     }
@@ -121,7 +164,31 @@ mod tests {
         for step in 4..100 {
             controller.observe(0, start + RECOVERY_INTERVAL * step);
         }
-        assert_eq!(controller.target_bps, MAXIMUM_BPS);
+        assert_eq!(controller.target_bps, INITIAL_BPS);
+    }
+
+    #[test]
+    fn custom_bounds_mild_backoff_and_live_ceiling_updates() {
+        let start = Instant::now();
+        let mut controller =
+            Controller::with_bounds(DEFAULT_HW_INITIAL_BPS, DEFAULT_HW_CEILING_BPS);
+        assert_eq!(controller.target(), DEFAULT_HW_INITIAL_BPS);
+        assert_eq!(controller.ceiling(), DEFAULT_HW_CEILING_BPS);
+        assert_eq!(controller.mild_pressure(start), 31_500_000);
+        assert_eq!(
+            controller.mild_pressure(start + Duration::from_millis(100)),
+            31_500_000
+        );
+        assert_eq!(
+            controller.mild_pressure(start + Duration::from_millis(150)),
+            28_350_000
+        );
+        assert_eq!(controller.set_ceiling(15_000_000), 15_000_000);
+        assert_eq!(controller.target(), 15_000_000);
+        for step in 1..40 {
+            controller.observe(0, start + RECOVERY_INTERVAL * step);
+        }
+        assert_eq!(controller.target(), 15_000_000);
     }
 
     #[test]

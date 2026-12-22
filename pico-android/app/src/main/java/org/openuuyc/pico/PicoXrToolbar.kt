@@ -946,8 +946,8 @@ internal class PicoXrToolbar(
                                     if(direct==null) {status("先连接 Linux OpenUUYC");return@post}
                                     direct.quickApps.runtime {value,error->
                                         if(value==null) status(error ?: "远端不支持后端设置") else {
-                                            val keys=listOf("open_xr_first","steam_vr_first","steam_vr","open_xr_only")
-                                            options("VR 后端 · 下次连接生效",listOf("OpenVR → SteamVR","SteamVR → OpenVR","仅 SteamVR","仅 OpenVR"),keys.indexOf(value.optString("preference"))) {choice->
+                                            val keys=listOf("open_xr_first","open_xr_only","steam_vr")
+                                            options("VR 后端 · 下次连接生效",listOf("内置 OpenXR 优先（SteamVR 备用）","仅内置 OpenXR","SteamVR（备用）"),keys.indexOf(value.optString("preference"))) {choice->
                                                 direct.quickApps.setRuntime(keys[choice],::status)
                                             };draw()
                                         }
@@ -955,7 +955,7 @@ internal class PicoXrToolbar(
                                 }
                                 if(entry==1 && direct==null) {status("请先连接 Linux OpenUUYC");return@post}
                                 if(entry==1 && direct!=null) {
-                                    options("附加已有 VR 应用",listOf("附加当前应用 · 不启动或重启游戏","停止连接 · 不关闭游戏","状态：${direct.vr.status}","附加 SteamVR 运行中场景 · 双眼镜像","眼动注视点编码 · ${direct.vr.gazeStatus}"),-1) {choice ->
+                                    options("附加已有 VR 应用",listOf("附加当前应用 · 不启动或重启游戏","停止连接 · 不关闭游戏","状态：${direct.vr.status}","附加 SteamVR 运行中场景 · 双眼镜像","眼动注视点编码 · ${direct.vr.gazeStatus}","重新对齐 VR 视角","VR 码率上限 · ${direct.vr.maxBitrateMbps} Mbps"),-1) {choice ->
                                         if(choice==0) direct.quickApps.runningVr {apps,error->
                                             if(apps.isNullOrEmpty()) {
                                                 val reason=error ?: "未检测到运行中的内置 OpenXR 应用；本操作不会自动启动游戏"
@@ -978,6 +978,17 @@ internal class PicoXrToolbar(
                                                     draw()
                                                 }
                                             }
+                                        }
+                                        else if(choice==5) {
+                                            val ok=direct.vr.recenter()
+                                            status(if(ok) "已请求重新对齐 VR 空间坐标" else "当前 VR 会话未就绪")
+                                        }
+                                        else if(choice==6) {
+                                            val tiers=listOf(20,40,60,80,100)
+                                            val current=tiers.indexOf(direct.vr.maxBitrateMbps)
+                                            val next=tiers[(current+1)%tiers.size]
+                                            direct.vr.setMaxBitrateMbps(next)
+                                            status("VR 码率上限已设为 ${next} Mbps")
                                         }
                                         else status(direct.vr.status)
                                     };draw()
