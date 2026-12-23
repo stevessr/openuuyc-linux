@@ -174,6 +174,7 @@ struct Api {
     context_new: unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> *mut c_void,
     context_destroy: unsafe extern "C" fn(*mut c_void),
     context_connect_fd: unsafe extern "C" fn(*mut c_void, c_int, *mut c_void, usize) -> *mut c_void,
+    context_connect: unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> *mut c_void,
     core_disconnect: unsafe extern "C" fn(*mut c_void) -> c_int,
     properties_new: unsafe extern "C" fn(*const c_char, ...) -> *mut c_void,
     stream_new: unsafe extern "C" fn(*mut c_void, *const c_char, *mut c_void) -> *mut c_void,
@@ -221,6 +222,7 @@ fn load() -> Result<Api> {
             context_new: symbol!("pw_context_new"),
             context_destroy: symbol!("pw_context_destroy"),
             context_connect_fd: symbol!("pw_context_connect_fd"),
+            context_connect: symbol!("pw_context_connect"),
             core_disconnect: symbol!("pw_core_disconnect"),
             properties_new: symbol!("pw_properties_new"),
             stream_new: symbol!("pw_stream_new"),
@@ -406,7 +408,7 @@ fn enum_format_shm(fps: u32) -> Pod {
     })
 }
 
-fn buffers() -> Pod {
+fn buffers(dmabuf: bool) -> Pod {
     Pod::object(OBJECT_PARAM_BUFFERS, PARAM_BUFFERS, |p| {
         p.key(BUFFERS_DATA_TYPE);
         // A flags choice holds one value: the mask. The count `SPA_CHOICE_FLAGS`
@@ -415,12 +417,7 @@ fn buffers() -> Pod {
         // The first flag is the preferred one. Offering shared memory next to
         // DMA-BUF keeps a compositor that cannot hand out a dmabuf working
         // instead of failing the stream.
-        p.choice(
-            CHOICE_FLAGS,
-            TYPE_INT,
-            1,
-            &[dmabuf_mask(dmabuf_requested())],
-        );
+        p.choice(CHOICE_FLAGS, TYPE_INT, 1, &[dmabuf_mask(dmabuf)]);
     })
 }
 
@@ -591,7 +588,8 @@ fn read_dmabuf_picture(
         // On by default: the converter writes the final geometry straight into
         // the encoder's frame, so neither a resize nor a readback touches the
         // CPU. A driver that cannot import falls back once, on this thread.
-        if std::env::var("OPENUUYC_GPU_CONVERT").as_deref() != Ok("0")
+        if super::gpu_frames_wanted()
+            && std::env::var("OPENUUYC_GPU_CONVERT").as_deref() != Ok("0")
             && !GPU_FAILED.with(|failed|failed.get()) {
 
             thread_local! {
@@ -653,9 +651,15 @@ fn read_dmabuf_picture(
             .map_err(|e| anyhow!(e.to_string()))?;
         let info = image.image();
         let pixel_format = match info.format.fourcc {
-            cros_libva::VA_FOURCC_BGRA | cros_libva::VA_FOURCC_BGRX => VIDEO_BGRA,
-            cros_libva::VA_FOURCC_RGBA | cros_libva::VA_FOURCC_RGBX => VIDEO_RGBA,
-            _ => bail!("导入后未提供 packed RGB 图像"),
+            cros_libva::VA_FOURCC_BGRA
+            | cros_libva::VA_FOURCC_BGRX
+            | cros_libva::VA_FOURCC_ABGR
+            | cros_libva::VA_FOURCC_XBGR => VIDEO_BGRA,
+            cros_libva::VA_FOURCC_RGBA
+            | cros_libva::VA_FOURCC_RGBX
+            | cros_libva::VA_FOURCC_ARGB
+            | cros_libva::VA_FOURCC_XRGB => VIDEO_RGBA,
+            other => bail!("导入后未提供 packed RGB 图像（fourcc={other:#x}）"),
         };
         copy_picture_pixels(
             buffer,
@@ -746,6 +750,8 @@ struct State {
     streaming: bool,
     error: Option<String>,
     buffers_sent: bool,
+    /// Whether this stream negotiated DMA-BUF buffers (Niri requires them).
+    dmabuf: bool,
     /// Buffers the compositor delivered, readable or not; with `unreadable`,
     /// what [`Stream::stage`] tells a user whose first picture never came.
     delivered: u64,
@@ -821,10 +827,11 @@ unsafe extern "C" fn on_param_changed(data: *mut c_void, id: u32, param: *const 
         return;
     }
     state.buffers_sent = true;
+    let dmabuf = state.dmabuf;
     drop(state);
     // The portal must fixate the format before it receives a buffer request.
     // Submit allocation and metadata parameters once after Format is received.
-    let buffers = buffers().aligned();
+    let buffers = buffers(dmabuf).aligned();
     let meta = crop_meta().aligned();
     let mut params = [
         buffers.as_ptr().cast::<c_void>(),
@@ -1140,10 +1147,32 @@ unsafe impl Send for Stream {}
 impl Stream {
     /// Connect to `node` on the PipeWire remote behind `fd` (from the portal).
     pub fn connect(fd: std::os::fd::OwnedFd, node: u32, fps: u32) -> Result<Self> {
+        Self::connect_inner(Some(fd), node, fps, false)
+    }
+
+    /// Connect to `node` on this session's default PipeWire daemon (Niri's
+    /// ScreenCast service exports its stream there; no portal fd is needed).
+    /// Niri's producer only allocates DMA-BUF buffers and makes the modifier a
+    /// mandatory format property, so this path always offers DMA-BUF first.
+    pub fn connect_default(node: u32, fps: u32) -> Result<Self> {
+        Self::connect_inner(None, node, fps, true)
+    }
+
+    fn connect_inner(
+        fd: Option<std::os::fd::OwnedFd>,
+        node: u32,
+        fps: u32,
+        force_dmabuf: bool,
+    ) -> Result<Self> {
         use std::os::fd::IntoRawFd;
         let api = api()?;
+        let want_dmabuf = force_dmabuf || dmabuf_requested();
+        let state = State {
+            dmabuf: want_dmabuf,
+            ..State::default()
+        };
         let shared = Arc::new(Shared {
-            state: Mutex::new(State::default()),
+            state: Mutex::new(state),
             changed: Condvar::new(),
         });
         let name = CString::new("openuuyc-capture")?;
@@ -1193,9 +1222,13 @@ impl Stream {
             );
             (api.thread_loop_lock)(thread_loop);
             let result = (|| -> Result<()> {
-                this.core =
-                    (api.context_connect_fd)(context, fd.into_raw_fd(), std::ptr::null_mut(), 0);
-                ensure!(!this.core.is_null(), "无法连接屏幕共享的 PipeWire 远端");
+                this.core = match fd {
+                    Some(fd) => {
+                        (api.context_connect_fd)(context, fd.into_raw_fd(), std::ptr::null_mut(), 0)
+                    }
+                    None => (api.context_connect)(context, std::ptr::null_mut(), 0),
+                };
+                ensure!(!this.core.is_null(), "无法连接 PipeWire");
                 let key = |s: &str| CString::new(s).unwrap();
                 let (media_type, video, category, capture, role, screen) = (
                     key("media.type"),
@@ -1230,7 +1263,7 @@ impl Stream {
                 // Format pods are alternatives: the portal picks the first one
                 // it can serve, so the DMA-BUF enumeration leads and the
                 // shared-memory one keeps Mutter and KWin working unchanged.
-                let mut formats = if dmabuf_requested() {
+                let mut formats = if want_dmabuf {
                     vec![enum_format(fps).aligned(), enum_format_shm(fps).aligned()]
                 } else {
                     vec![enum_format_shm(fps).aligned()]
@@ -1519,7 +1552,7 @@ mod tests {
         // The portal only offers DMA-BUF when the mask reaches it intact, and
         // the value count is derived from the body size rather than stored, so
         // a wrong word count silently produces a different number of values.
-        let pod = buffers().aligned();
+        let pod = buffers(true).aligned();
         let words: Vec<u32> = (0..14)
             .map(|index| unsafe { pod.as_ptr().cast::<u32>().add(index).read() })
             .collect();
@@ -1535,8 +1568,8 @@ mod tests {
         let mask = words[12];
         // DMA-BUF is the preferred flag, and shared memory stays on offer so a
         // compositor that cannot hand out a dmabuf still delivers frames.
-        let expected = dmabuf_mask(dmabuf_requested());
+        let expected = dmabuf_mask(true);
         assert_eq!(mask, expected);
-        assert_eq!(mask & (1 << DATA_MEM_DMABUF) != 0, dmabuf_requested());
+        assert_ne!(mask & (1 << DATA_MEM_DMABUF), 0);
     }
 }

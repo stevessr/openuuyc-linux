@@ -7,6 +7,9 @@
 //! - wlroots screencopy (`wlr`): Wayland sessions on wlroots, niri, Sway and
 //!   their relatives; frames come through the compositor itself, and nobody is
 //!   asked for consent.
+//! - Niri ScreenCast (`niri`): Niri's own `org.gnome.Mutter.ScreenCast`
+//!   service pushes monitor frames over PipeWire, avoiding wlr-screencopy's
+//!   per-frame request/copy/ready round trip.
 //! - XDG ScreenCast portal + PipeWire (`portal`): Wayland sessions, and any
 //!   desktop whose portal offers it; asks the local user once.
 //!
@@ -17,6 +20,7 @@
 //!
 //! Frames are BGRA, in system memory or, from NvFBC, in CUDA device memory.
 mod gbm;
+mod niri;
 mod nvfbc;
 mod pipewire;
 mod portal;
@@ -313,6 +317,7 @@ pub(crate) fn refresh(selected: &Screen) -> Result<Screen> {
 enum Kind {
     NvFbc,
     X11,
+    Niri,
     Wlr,
     Portal,
     Window,
@@ -322,6 +327,7 @@ impl Kind {
         match self {
             Self::NvFbc => "NvFBC",
             Self::X11 => "X11",
+            Self::Niri => "Niri ScreenCast",
             Self::Wlr => "wlr-screencopy",
             Self::Portal => "XDG 门户",
             Self::Window => "X11 窗口",
@@ -352,6 +358,7 @@ fn candidates() -> Result<Vec<Kind>> {
             .map(|name| match name.trim() {
                 "nvfbc" => Ok(Kind::NvFbc),
                 "x11" => Ok(Kind::X11),
+                "niri" => Ok(Kind::Niri),
                 "wlr" => Ok(Kind::Wlr),
                 "portal" => Ok(Kind::Portal),
                 other => bail!("OPENUUYC_CAPTURE 中有未知的采集方式：{other}"),
@@ -361,10 +368,10 @@ fn candidates() -> Result<Vec<Kind>> {
         return Ok(kinds);
     }
     Ok(if wayland_session() {
-        // The compositor's own protocol first: it is the only one that copies
-        // without asking, and the portal stays as the fallback for compositors
-        // that do not serve it.
-        vec![Kind::Wlr, Kind::Portal]
+        // Niri's own ScreenCast service is push-based and avoids wlr's
+        // per-frame round trip; wlr-screencopy then covers other wlroots
+        // compositors, and the portal stays as the fallback.
+        vec![Kind::Niri, Kind::Wlr, Kind::Portal]
     } else {
         vec![Kind::NvFbc, Kind::X11, Kind::Portal]
     })
@@ -387,6 +394,12 @@ fn usable(kinds: &[Kind], wlr_available: bool) -> Vec<Kind> {
 /// of the list the session would really use.
 pub(crate) fn needs_consent() -> bool {
     candidates().is_ok_and(|kinds| {
+        // Niri's ScreenCast service needs no portal grant, so an available
+        // Niri backend hides the portal like an available Wlr does.
+        let kinds: Vec<Kind> = kinds
+            .into_iter()
+            .filter(|kind| *kind != Kind::Niri || niri::available())
+            .collect();
         // Only a `Wlr` head can hide the portal behind it, and the probe costs
         // a connection, so it is skipped for every other order.
         let wlr = kinds.first() == Some(&Kind::Wlr) && wlr_screencopy::available();
@@ -401,6 +414,7 @@ fn consent_needed(kinds: &[Kind], remembered: bool) -> bool {
 enum Backend {
     NvFbc(nvfbc::Grab),
     X11(x11::Grab),
+    Niri(niri::Grab),
     Wlr(wlr_screencopy::Grab),
     Portal(portal::Grab),
     Window(WindowGrab),
@@ -457,6 +471,7 @@ impl Backend {
         Ok(match kind {
             Kind::NvFbc => Self::NvFbc(nvfbc::Grab::open(screen, cursor, size)?),
             Kind::X11 => Self::X11(x11::Grab::open(screen)?),
+            Kind::Niri => Self::Niri(niri::Grab::open(screen, cursor)?),
             Kind::Wlr => Self::Wlr(wlr_screencopy::Grab::open(screen, cursor)?),
             Kind::Portal => Self::Portal(portal::Grab::open(screen, cursor)?),
             Kind::Window => Self::Window(WindowGrab::open(screen, cursor)?),
@@ -466,6 +481,7 @@ impl Backend {
         match self {
             Self::NvFbc(_) => Kind::NvFbc,
             Self::X11(_) => Kind::X11,
+            Self::Niri(_) => Kind::Niri,
             Self::Wlr(_) => Kind::Wlr,
             Self::Portal(_) => Kind::Portal,
             Self::Window(_) => Kind::Window,
@@ -500,6 +516,7 @@ impl Backend {
         match self {
             Self::NvFbc(grab) => grab.name(),
             Self::X11(grab) => grab.name(),
+            Self::Niri(grab) => grab.name(),
             Self::Wlr(grab) => grab.name(),
             Self::Portal(grab) => grab.name(),
             Self::Window(grab) => grab.name(),
@@ -584,6 +601,7 @@ impl Desktop {
     pub fn delivered(&self) -> u64 {
         match &self.backend {
             Backend::Portal(grab) => grab.delivered(),
+            Backend::Niri(grab) => grab.delivered(),
             _ => 0,
         }
     }
@@ -593,6 +611,7 @@ impl Desktop {
     pub fn drained(&self) -> u64 {
         match &self.backend {
             Backend::Portal(grab) => grab.drained(),
+            Backend::Niri(grab) => grab.drained(),
             _ => 0,
         }
     }
@@ -623,6 +642,7 @@ impl Desktop {
     pub fn waiting(&self) -> Option<String> {
         match &self.backend {
             Backend::Portal(grab) => Some(grab.stage()),
+            Backend::Niri(grab) => Some(grab.stage()),
             _ => None,
         }
     }
@@ -689,6 +709,12 @@ impl Desktop {
             self.backend = Backend::Portal(portal::Grab::open(&self.screen, cursor)?);
             self.last = None;
         }
+        if let Backend::Niri(grab) = &self.backend
+            && grab.cursor() != cursor
+        {
+            self.backend = Backend::Niri(niri::Grab::open(&self.screen, cursor)?);
+            self.last = None;
+        }
         if let Backend::Wlr(grab) = &self.backend
             && grab.cursor() != cursor
         {
@@ -708,6 +734,9 @@ impl Desktop {
         // quality that differs from the source is scaled on the GPU instead of
         // read back to the CPU.
         if let Backend::Portal(grab) = &self.backend {
+            grab.set_target(Some((quality, maximum)));
+        }
+        if let Backend::Niri(grab) = &self.backend {
             grab.set_target(Some((quality, maximum)));
         }
         if let Backend::Wlr(grab) = &mut self.backend {
@@ -856,6 +885,48 @@ impl Desktop {
                             // quality change). Scale from the frame's own size,
                             // not the source crop, and let the next frame use
                             // the refreshed target.
+                            let pixels = frame.pixels()?;
+                            let from = frame.size();
+                            Ok(Some((
+                                size,
+                                if from == size {
+                                    pixels
+                                } else {
+                                    scale(&pixels, from, size)
+                                },
+                            )))
+                        } else {
+                            let image = if size == (picture.width, picture.height) {
+                                picture.pixels
+                            } else {
+                                scale(&picture.pixels, (picture.width, picture.height), size)
+                            };
+                            Ok(Some((size, image)))
+                        }
+                    }
+                    Ok(None) => Ok(None),
+                    Err(e) => Err(e),
+                }
+            }
+            // Niri's ScreenCast PipeWire stream pushes a picture on damage,
+            // with the same frame shape as the portal path.
+            Backend::Niri(grab) => {
+                match grab.next(deadline.saturating_duration_since(Instant::now())) {
+                    Ok(Some(picture)) => {
+                        let size = output(picture.width, picture.height, quality, maximum);
+                        if let Some(frame) = picture.nv12 {
+                            if size == frame.size() {
+                                self.available = true;
+                                self.last_size = size;
+                                return Ok(Some(Frame {
+                                    width: size.0,
+                                    height: size.1,
+                                    image: Image::Nv12(frame),
+                                    captured: Instant::now(),
+                                    is_new: true,
+                                    hdr_metadata: None,
+                                }));
+                            }
                             let pixels = frame.pixels()?;
                             let from = frame.size();
                             Ok(Some((
